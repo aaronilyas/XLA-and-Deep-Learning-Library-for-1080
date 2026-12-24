@@ -4057,3 +4057,476 @@ fn verify_gemm_q4_skinny_streamk_odd_batched_canaries_and_sm52() {
         agg_2d.cases, agg_2d.max_abs, agg_batched.cases, agg_batched.max_abs
     );
 }
+
+#[test]
+fn verify_gemm_q4_gemv_batch_streamk_and_dp_variants() {
+    let ctx = DeviceContext::new(0).expect("CUDA device 0");
+    let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("64 MiB arena");
+    let canary_bytes = 256usize;
+    let canary_byte = 0xA5u8;
+
+    let mut agg_sk = AggStats::default();
+    let mut agg_batched = AggStats::default();
+    let mut agg_ep = AggStats::default();
+
+    // 1. Strict JIT & occupancy gates on sm_61 & sm_52 for BOTH NT and NN GemvBatch (DP + Stream-K)
+    for target in [TargetArch::Sm61, TargetArch::Sm52] {
+        for &t_rhs in &[true, false] {
+            for &gs in &[32u32, 128] {
+                let cfg = GemmQ4Config::baseline(gs, t_rhs, EpilogueKind::None, target);
+                let k_jit = GemmQ4Kernel::compile(&ctx, cfg).expect("compile q4 gemvb");
+                let (dp_st, dp_threads, dp_smem) = k_jit.variant_jit_stats(GemmQ4Variant::GemvBatch);
+                let (sk_st, sk_threads, sk_smem) = k_jit
+                    .gemv_batch_streamk_jit_stats()
+                    .expect("gemv_batch_streamk compiled");
+                for (label, st, threads, smem) in [
+                    ("dp", dp_st, dp_threads, dp_smem),
+                    ("streamk", sk_st, sk_threads, sk_smem),
+                ] {
+                    let regs = st.registers.unwrap();
+                    let spills =
+                        st.spill_stores_bytes.unwrap_or(0) + st.spill_loads_bytes.unwrap_or(0);
+                    let stack = st.stack_frame_bytes.unwrap_or(0);
+                    let occ = compute_occupancy(target, threads, regs, smem);
+                    assert_eq!(threads, 128);
+                    assert_eq!(
+                        spills, 0,
+                        "q4 gemvb {label} {target} tr={t_rhs} g={gs} spills={spills}"
+                    );
+                    assert_eq!(
+                        stack, 0,
+                        "q4 gemvb {label} {target} tr={t_rhs} g={gs} stack={stack}"
+                    );
+                    if t_rhs {
+                        assert!(
+                            regs <= 72,
+                            "q4 gemvb NT {label} {target} g={gs} regs={regs} > 72"
+                        );
+                        assert!(smem <= 8256, "NT smem={smem} > 8256");
+                        assert_eq!(
+                            occ.active_blocks_per_sm, 7,
+                            "q4 gemvb NT {label} {target} g={gs} expected 7 CTAs/SM ({occ:?})"
+                        );
+                    } else {
+                        assert!(
+                            regs <= 96,
+                            "q4 gemvb NN {label} {target} g={gs} regs={regs} > 96"
+                        );
+                        assert!(smem <= 16704, "NN smem={smem} > 16704");
+                        assert_eq!(
+                            occ.active_blocks_per_sm, 5,
+                            "q4 gemvb NN {label} {target} g={gs} expected 5 CTAs/SM ({occ:?})"
+                        );
+                    }
+                }
+                let zst = k_jit
+                    .gemv_batch_streamk_zero_jit_stats()
+                    .expect("gemv_batch_streamk_zero compiled");
+                assert_eq!(
+                    zst.spill_stores_bytes.unwrap_or(0) + zst.spill_loads_bytes.unwrap_or(0),
+                    0
+                );
+                assert_eq!(zst.stack_frame_bytes.unwrap_or(0), 0);
+
+                if target == TargetArch::Sm61 {
+                    if t_rhs {
+                        // Single-wave 128/140 tiles -> DP; narrow & multi-wave tail -> Stream-K
+                        assert!(!k_jit.uses_stream_k(8, 4096, 4096, 1, false));
+                        assert!(k_jit.uses_stream_k(8, 1024, 4096, 1, false));
+                        assert!(k_jit.uses_stream_k(8, 4608, 4096, 1, false));
+                        assert!(!k_jit.uses_stream_k(8, 1024, 4096, 1, true));
+                    } else {
+                        // N/256 < 80 -> Stream-K; N/256 >= 80 -> DP
+                        assert!(k_jit.uses_stream_k(8, 4096, 4096, 1, false));
+                        assert!(k_jit.uses_stream_k(4, 512, 512, 1, false));
+                        assert!(!k_jit.uses_stream_k(8, 20480, 256, 1, false));
+                        assert!(!k_jit.uses_stream_k(8, 4096, 4096, 1, true));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 2D GemvBatch Stream-K & DP (M in 2..=8): partial K-tails, odd/narrow/multi-wave N, K == 0
+    let cases_2d: &[(bool, u32, u32, u32, u32, bool)] = &[
+        // (transpose_rhs, gs, m, n, k, explicit_streamk)
+        (true, 32, 2, 33, 288, true),     // NT g32 M=2 odd N partial K-tail Stream-K
+        (true, 32, 4, 512, 544, true),    // NT g32 M=4 boundary partial K-tail Stream-K
+        (true, 32, 5, 129, 32, true),     // NT g32 M=5 K < 256 Stream-K
+        (true, 32, 7, 4608, 512, true),   // NT g32 M=7 144 tiles (>140 DP+SK hybrid!)
+        (true, 32, 8, 4096, 512, false),  // NT g32 M=8 single-wave DP auto-dispatch
+        (true, 128, 3, 65, 384, true),    // NT g128 M=3 partial K-tail Stream-K
+        (true, 128, 8, 4608, 512, true),  // NT g128 M=8 multi-wave hybrid DP+SK
+        (true, 128, 8, 4096, 512, false), // NT g128 M=8 single-wave DP
+        (true, 32, 4, 64, 0, true),       // NT K == 0
+        (false, 32, 2, 256, 68, true),    // NN g32 M=2 partial K-tail Stream-K
+        (false, 32, 4, 288, 260, true),   // NN g32 M=4 non-256 N partial K-tail Stream-K
+        (false, 32, 5, 384, 300, true),   // NN g32 M=5 partial K-tail Stream-K
+        (false, 32, 7, 512, 512, true),   // NN g32 M=7 multi-tile Stream-K
+        (false, 32, 8, 4096, 256, false), // NN g32 M=8 auto-dispatched Stream-K
+        (false, 128, 3, 384, 132, true),  // NN g128 M=3 partial K-tail Stream-K
+        (false, 128, 8, 512, 300, true),  // NN g128 M=8 partial K-tail Stream-K
+        (false, 128, 8, 4096, 256, false),// NN g128 M=8 auto-dispatched Stream-K
+        (false, 32, 4, 256, 0, true),     // NN K == 0
+    ];
+
+    for (idx, &(t_rhs, gs, m, n, k, explicit_sk)) in cases_2d.iter().enumerate() {
+        let cfg = GemmQ4Config::baseline(gs, t_rhs, EpilogueKind::None, TargetArch::Sm61);
+        let kernel = GemmQ4Kernel::compile(&ctx, cfg).expect("compile q4 gemvb 2d");
+        let a_vals = det_f32((m * k) as usize, 10200 + idx * 7, 0.75);
+        let b_vals = det_f32((k * n) as usize, 10300 + idx * 11, 0.75);
+        let b_shape = if t_rhs {
+            vec![n as usize, k as usize]
+        } else {
+            vec![k as usize, n as usize]
+        };
+        let (b_bytes, expected) = if k == 0 {
+            (vec![0u8; 64], vec![0.0f32; (m * n) as usize])
+        } else {
+            let b_td = TensorData::quantize_q4(b_shape.clone(), &b_vals, gs as usize).unwrap();
+            let mut gb = GraphBuilder::new();
+            let a_id = gb
+                .input("a", vec![m as usize, k as usize], DType::F32)
+                .unwrap();
+            let b_id = gb
+                .input("b", b_shape, DType::q4(gs as usize).unwrap())
+                .unwrap();
+            let c_id = gb
+                .gemm(a_id, b_id, false, t_rhs, GemmEpilogue::None)
+                .unwrap();
+            let graph = gb.build(vec![c_id]).unwrap();
+            let mut feeds = HashMap::new();
+            feeds.insert(
+                a_id,
+                TensorData::from_f32(vec![m as usize, k as usize], &a_vals).unwrap(),
+            );
+            feeds.insert(b_id, b_td.clone());
+            let exp = CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec();
+            (b_td.as_bytes().to_vec(), exp)
+        };
+
+        arena.reset();
+        let a_dev = arena.alloc_aligned((a_vals.len() * 4).max(16)).unwrap();
+        let b_dev = arena.alloc_aligned(b_bytes.len().max(64)).unwrap();
+        let mat_c_bytes = (m * n) as usize * 4;
+        let c_guard = arena.alloc_aligned(canary_bytes * 2 + mat_c_bytes).unwrap();
+        let c_dev = c_guard.subslice(canary_bytes, mat_c_bytes).unwrap();
+        let guard_init = vec![canary_byte; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            if !a_vals.is_empty() {
+                arena
+                    .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                    .unwrap();
+            }
+            arena
+                .copy_htod_async(b_dev, &b_bytes, ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                .unwrap();
+        }
+
+        let args = GemmQ4LaunchArgs::gemm_2d(a_dev, b_dev, c_dev, None, m, n, k);
+        if explicit_sk {
+            kernel
+                .launch_with_stream_k(&arena, ctx.compute_stream(), &args)
+                .unwrap();
+        } else {
+            kernel.launch(&arena, ctx.compute_stream(), &args).unwrap();
+        }
+
+        let mut guard_out = vec![0u8; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            arena
+                .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                .unwrap();
+        }
+        ctx.compute_stream().synchronize().unwrap();
+
+        assert!(
+            guard_out[..canary_bytes].iter().all(|&b| b == canary_byte),
+            "q4 gemvb leading canary corrupted tr={t_rhs} g={gs} {m}x{n}x{k}"
+        );
+        assert!(
+            guard_out[canary_bytes + mat_c_bytes..]
+                .iter()
+                .all(|&b| b == canary_byte),
+            "q4 gemvb trailing canary corrupted tr={t_rhs} g={gs} {m}x{n}x{k}"
+        );
+        let actual = decode_output_to_f32(
+            &guard_out[canary_bytes..canary_bytes + mat_c_bytes],
+            vec![m as usize, n as usize],
+            DType::F32,
+        );
+        let stats = compare_f32(&actual, &expected);
+        assert_epilogue_values(
+            &format!("q4_gemvb(tr={t_rhs},g={gs},sk={explicit_sk},{m}x{n}x{k})"),
+            EpilogueKind::None,
+            &actual,
+            &expected,
+            stats,
+            true,
+        );
+        agg_sk.record(stats);
+    }
+
+    // 3. Batched 3D GemvBatch Stream-K (batch = 3) with 128B strided C inter-batch gap canaries
+    for &(t_rhs, gs, m, n, k) in &[
+        (true, 32u32, 3u32, 129u32, 288u32),
+        (true, 128, 7, 256, 384),
+        (false, 32, 3, 288, 260),
+        (false, 128, 7, 384, 300),
+    ] {
+        let batch = 3u32;
+        let cfg = GemmQ4Config::baseline(gs, t_rhs, EpilogueKind::None, TargetArch::Sm61);
+        let kernel = GemmQ4Kernel::compile(&ctx, cfg).expect("compile q4 gemvb batched");
+
+        let mat_a_elems = (m * k) as usize;
+        let mat_c_elems = (m * n) as usize;
+        let mat_c_bytes = mat_c_elems * 4;
+        let gap_bytes = 128usize;
+        let bs_c = mat_c_bytes + gap_bytes;
+        let mut a_all = Vec::with_capacity(batch as usize * mat_a_elems);
+        let mut b_all_bytes = Vec::new();
+        let mut expected_all = Vec::with_capacity(batch as usize * mat_c_elems);
+        let mut b_stride = 0usize;
+
+        for b in 0..batch {
+            let a_vals = det_f32(mat_a_elems, 10500 + gs as usize + b as usize, 0.8);
+            let b_vals = det_f32((k * n) as usize, 10600 + gs as usize + b as usize, 0.8);
+            let b_shape = if t_rhs {
+                vec![n as usize, k as usize]
+            } else {
+                vec![k as usize, n as usize]
+            };
+            let b_td = TensorData::quantize_q4(b_shape.clone(), &b_vals, gs as usize).unwrap();
+            b_stride = b_td.as_bytes().len();
+
+            let mut gb = GraphBuilder::new();
+            let a_id = gb
+                .input("a", vec![m as usize, k as usize], DType::F32)
+                .unwrap();
+            let b_id = gb
+                .input("b", b_shape, DType::q4(gs as usize).unwrap())
+                .unwrap();
+            let c_id = gb
+                .gemm(a_id, b_id, false, t_rhs, GemmEpilogue::None)
+                .unwrap();
+            let graph = gb.build(vec![c_id]).unwrap();
+            let mut feeds = HashMap::new();
+            feeds.insert(
+                a_id,
+                TensorData::from_f32(vec![m as usize, k as usize], &a_vals).unwrap(),
+            );
+            feeds.insert(b_id, b_td.clone());
+            expected_all.extend(CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec());
+            a_all.extend(a_vals);
+            b_all_bytes.extend_from_slice(b_td.as_bytes());
+        }
+
+        let total_c_span = (batch as usize - 1) * bs_c + mat_c_bytes;
+        arena.reset();
+        let a_dev = arena.alloc_aligned(a_all.len() * 4).unwrap();
+        let b_dev = arena.alloc_aligned(b_all_bytes.len()).unwrap();
+        let c_guard = arena.alloc_aligned(canary_bytes * 2 + total_c_span).unwrap();
+        let c_dev = c_guard.subslice(canary_bytes, total_c_span).unwrap();
+        let guard_init = vec![canary_byte; canary_bytes * 2 + total_c_span];
+        unsafe {
+            arena
+                .copy_htod_async(a_dev, f32_as_bytes(&a_all), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(b_dev, &b_all_bytes, ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                .unwrap();
+        }
+        let args = GemmQ4LaunchArgs {
+            a: a_dev,
+            b_q4: b_dev,
+            c: c_dev,
+            bias: None,
+            m,
+            n,
+            k,
+            batch,
+            batch_stride_a_bytes: (mat_a_elems * 4) as u64,
+            batch_stride_b_bytes: b_stride as u64,
+            batch_stride_c_bytes: bs_c as u64,
+        };
+        kernel
+            .launch_with_stream_k(&arena, ctx.compute_stream(), &args)
+            .unwrap();
+
+        let mut guard_out = vec![0u8; canary_bytes * 2 + total_c_span];
+        unsafe {
+            arena
+                .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                .unwrap();
+        }
+        ctx.compute_stream().synchronize().unwrap();
+
+        assert!(guard_out[..canary_bytes].iter().all(|&b| b == canary_byte));
+        assert!(
+            guard_out[canary_bytes + total_c_span..]
+                .iter()
+                .all(|&b| b == canary_byte)
+        );
+        for b in 0..(batch as usize) {
+            let off = canary_bytes + b * bs_c;
+            if b + 1 < batch as usize {
+                assert!(
+                    guard_out[off + mat_c_bytes..off + bs_c]
+                        .iter()
+                        .all(|&byte| byte == canary_byte),
+                    "q4 gemvb streamk gap canary corrupted tr={t_rhs} g={gs} b={b}"
+                );
+            }
+            let actual = decode_output_to_f32(
+                &guard_out[off..off + mat_c_bytes],
+                vec![m as usize, n as usize],
+                DType::F32,
+            );
+            let exp_b = &expected_all[b * mat_c_elems..(b + 1) * mat_c_elems];
+            let stats = compare_f32(&actual, exp_b);
+            assert_epilogue_values(
+                &format!("q4_gemvb_streamk_batched(tr={t_rhs},g={gs},b={b},{m}x{n}x{k})"),
+                EpilogueKind::None,
+                &actual,
+                exp_b,
+                stats,
+                true,
+            );
+            agg_batched.record(stats);
+        }
+    }
+
+    // 4. All 8 epilogues on GemvBatch DP path (M <= 4 and M > 4, NT & NN, g32 & g128)
+    for &ep in &[
+        EpilogueKind::None,
+        EpilogueKind::Bias,
+        EpilogueKind::SiLU,
+        EpilogueKind::BiasSiLU,
+        EpilogueKind::CastF16,
+        EpilogueKind::CastI8,
+        EpilogueKind::BiasCastF16,
+        EpilogueKind::BiasCastI8,
+    ] {
+        for &(t_rhs, gs, m, n, k) in &[
+            (true, 32u32, 3u32, 97u32, 288u32),
+            (true, 128, 8, 128, 384),
+            (false, 32, 3, 288, 132),
+            (false, 128, 8, 384, 300),
+        ] {
+            let cfg = GemmQ4Config::baseline(gs, t_rhs, ep, TargetArch::Sm61);
+            let kernel = GemmQ4Kernel::compile(&ctx, cfg).expect("compile q4 gemvb ep");
+            let a_vals = det_f32((m * k) as usize, 10800 + m as usize, 0.7);
+            let b_vals = det_f32((k * n) as usize, 10900 + n as usize, 0.7);
+            let bias_vals = det_f32(n as usize, 11000 + gs as usize, 0.5);
+            let b_shape = if t_rhs {
+                vec![n as usize, k as usize]
+            } else {
+                vec![k as usize, n as usize]
+            };
+            let b_td = TensorData::quantize_q4(b_shape.clone(), &b_vals, gs as usize).unwrap();
+            let mut gb = GraphBuilder::new();
+            let a_id = gb
+                .input("a", vec![m as usize, k as usize], DType::F32)
+                .unwrap();
+            let b_id = gb
+                .input("b", b_shape, DType::q4(gs as usize).unwrap())
+                .unwrap();
+            let bias_id = if ep.has_bias() {
+                Some(gb.input("bias", vec![n as usize], DType::F32).unwrap())
+            } else {
+                None
+            };
+            let c_id = gb
+                .gemm(a_id, b_id, false, t_rhs, ir_epilogue(ep, bias_id))
+                .unwrap();
+            let graph = gb.build(vec![c_id]).unwrap();
+            let mut feeds = HashMap::new();
+            feeds.insert(
+                a_id,
+                TensorData::from_f32(vec![m as usize, k as usize], &a_vals).unwrap(),
+            );
+            feeds.insert(b_id, b_td.clone());
+            if let Some(bid) = bias_id {
+                feeds.insert(
+                    bid,
+                    TensorData::from_f32(vec![n as usize], &bias_vals).unwrap(),
+                );
+            }
+            let expected = CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec();
+
+            arena.reset();
+            let a_dev = arena.alloc_aligned(a_vals.len() * 4).unwrap();
+            let b_dev = arena.alloc_aligned(b_td.as_bytes().len()).unwrap();
+            let bias_dev = if ep.has_bias() {
+                let s = arena.alloc_aligned(bias_vals.len() * 4).unwrap();
+                unsafe {
+                    arena
+                        .copy_htod_async(s, f32_as_bytes(&bias_vals), ctx.compute_stream())
+                        .unwrap();
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let mat_c_bytes = (m * n) as usize * ep.output_elem_bytes();
+            let c_guard = arena.alloc_aligned(canary_bytes * 2 + mat_c_bytes).unwrap();
+            let c_dev = c_guard.subslice(canary_bytes, mat_c_bytes).unwrap();
+            let guard_init = vec![canary_byte; canary_bytes * 2 + mat_c_bytes];
+            unsafe {
+                arena
+                    .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(b_dev, b_td.as_bytes(), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                    .unwrap();
+            }
+
+            let args = GemmQ4LaunchArgs::gemm_2d(a_dev, b_dev, c_dev, bias_dev, m, n, k);
+            kernel.launch(&arena, ctx.compute_stream(), &args).unwrap();
+
+            let mut guard_out = vec![0u8; canary_bytes * 2 + mat_c_bytes];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+
+            assert!(guard_out[..canary_bytes].iter().all(|&b| b == canary_byte));
+            assert!(
+                guard_out[canary_bytes + mat_c_bytes..]
+                    .iter()
+                    .all(|&b| b == canary_byte)
+            );
+            let actual = decode_output_to_f32(
+                &guard_out[canary_bytes..canary_bytes + mat_c_bytes],
+                vec![m as usize, n as usize],
+                ep.output_dtype(),
+            );
+            let stats = compare_f32(&actual, &expected);
+            assert_epilogue_values(
+                &format!("q4_gemvb_ep(ep={ep:?},tr={t_rhs},g={gs},{m}x{n}x{k})"),
+                ep,
+                &actual,
+                &expected,
+                stats,
+                true,
+            );
+            agg_ep.record(stats);
+        }
+    }
+
+    println!(
+        "[METRIC] gemm_q4_gemv_batch: cases_2d={} max_abs_2d={:.3e} cases_batched={} max_abs_batched={:.3e} cases_ep={} max_abs_ep={:.3e}",
+        agg_sk.cases, agg_sk.max_abs, agg_batched.cases, agg_batched.max_abs, agg_ep.cases, agg_ep.max_abs
+    );
+}

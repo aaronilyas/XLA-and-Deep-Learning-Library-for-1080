@@ -724,10 +724,10 @@ pub fn streamk_zero_splits_kernel_name(bm: u32, bn: u32, target: TargetArch) -> 
 /// only the in-bounds `(row < M, col < N)` elements of tile `t` in `C` using 128B-coalesced warp
 /// stores. Full tiles are never touched, and OOB / inter-batch gap canaries are strictly preserved.
 pub fn emit_streamk_zero_splits_ptx(bm: u32, bn: u32, target: TargetArch) -> String {
-    debug_assert!(bm.is_multiple_of(8) && bn.is_multiple_of(32));
+    debug_assert!(bm.is_multiple_of(8) && (bn.is_multiple_of(32) || bn == 16));
     let kernel_name = streamk_zero_splits_kernel_name(bm, bn, target);
     let row_iters = bm / 8;
-    let col_iters = bn / 32;
+    let col_iters = bn.div_ceil(32);
 
     let mut out = String::with_capacity(4096);
     writeln!(out, ".version 7.8").unwrap();
@@ -844,6 +844,9 @@ pub fn emit_streamk_zero_splits_ptx(bm: u32, bn: u32, target: TargetArch) -> Str
             writeln!(out, "    add.u32 %r_t0, %r_col, {col_off};").unwrap();
         }
         writeln!(out, "    setp.lt.u32 %p1, %r_t0, %r_n;").unwrap();
+        if bn < 32 {
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_lane, {bn}, %p1;").unwrap();
+        }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t0;").unwrap();
         writeln!(out, "    shl.b64 %rd_tmp, %rd_tmp, 2;").unwrap();
         writeln!(out, "    add.u64 %rd_addr, %rd_row_base, %rd_tmp;").unwrap();
