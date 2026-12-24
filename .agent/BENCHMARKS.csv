@@ -1,2 +1,4 @@
 timestamp,commit,phase,kernel_or_model,metric_name,value,baseline_value,vram_mb,status
 2026-12-24T00:58:13Z,ae3afe5,phase-1,xla-runtime,verify_tests_passed,12,12,0,PASS
+
+2026-12-24T01:11:43Z,0f77263,phase-2,xla-ir+xla-cpu-ref,verify_tests_passed,37,37,0,PASS
