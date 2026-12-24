@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use xla_codegen::{
-    EpilogueKind, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel,
-    GemmQ4LaunchArgs, GemmQ4Variant, TargetArch,
+    compute_occupancy, EpilogueKind, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs,
+    GemmF32Variant, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant, TargetArch,
 };
 use xla_cpu_ref::{allclose_f32, compare_f32, CpuEvaluator, ErrorStats, TensorData};
 use xla_ir::{DType, GemmEpilogue, GraphBuilder, NodeId, TensorMeta};
@@ -394,26 +394,54 @@ fn verify_gemm_f32_all_transposes_regular_and_awkward() {
     let mut arena = VramArena::new(&ctx, 32 * 1024 * 1024).expect("arena");
 
     let shapes: &[(u32, u32, u32)] = &[
-        // Regular shapes
+        // Regular Large shapes (M > 32)
         (128, 128, 128),
         (256, 256, 256),
         (512, 384, 256),
-        // Awkward prime / non-power-of-two / edge shapes
+        // Skinny16 shapes (M <= 16: aligned fast, fast+K-tail, and awkward prime)
         (1, 1, 1),
         (1, 128, 128),
         (13, 37, 19),
-        (129, 257, 65),
+        (16, 128, 64),
+        (16, 132, 68),
         (7, 13, 259),
-        (131, 127, 17),
         (3, 513, 9),
+        // Skinny32 shapes (17 <= M <= 32: aligned fast, fast+K-tail, and awkward prime)
+        (17, 37, 19),
+        (19, 131, 65),
+        (31, 68, 36),
+        (32, 64, 64),
+        (32, 129, 97),
+        // Awkward Large shapes (M > 32)
+        (33, 37, 19),
+        (129, 257, 65),
+        (131, 127, 17),
     ];
 
     for (mode_idx, &(t_lhs, t_rhs, mode_name)) in ALL_TRANSPOSE_MODES.iter().enumerate() {
         let cfg = GemmF32Config::baseline(t_lhs, t_rhs, EpilogueKind::None, TargetArch::Sm61);
         let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile gemm_f32");
         let mut agg = AggStats::default();
+        let mut saw_s16 = false;
+        let mut saw_s32 = false;
+        let mut saw_large = false;
 
         for (shape_idx, &(m, n, k)) in shapes.iter().enumerate() {
+            match kernel.select_variant(m, n, k, 1) {
+                GemmF32Variant::Skinny16 => {
+                    assert!(m <= 16);
+                    saw_s16 = true;
+                }
+                GemmF32Variant::Skinny32 => {
+                    assert!((17..=32).contains(&m));
+                    saw_s32 = true;
+                }
+                GemmF32Variant::Large => {
+                    assert!(m > 32);
+                    saw_large = true;
+                }
+                GemmF32Variant::LargeBk32 => unreachable!("small arena shapes stay below 64MB B"),
+            }
             let stats = run_gemm_f32_case(
                 &ctx,
                 &mut arena,
@@ -428,6 +456,10 @@ fn verify_gemm_f32_all_transposes_regular_and_awkward() {
             );
             agg.record(stats);
         }
+        assert!(
+            saw_s16 && saw_s32 && saw_large,
+            "expected Skinny16, Skinny32, and Large coverage for {mode_name}"
+        );
 
         println!(
             "[METRIC] gemm_f32_{mode_name}: cases={} elems={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
@@ -445,7 +477,14 @@ fn verify_gemm_f32_batched_3d_awkward() {
     let ctx = DeviceContext::new(0).expect("CUDA init");
     let mut arena = VramArena::new(&ctx, 16 * 1024 * 1024).expect("arena");
 
-    let (batch, m, n, k) = (3u32, 19u32, 23u32, 31u32);
+    // Cover Skinny16 (odd & fast+K-tail), Skinny32 (odd & fast+K-tail), and Large (odd & aligned)
+    let batched_shapes: &[(u32, u32, u32, u32, GemmF32Variant)] = &[
+        (3, 13, 37, 19, GemmF32Variant::Skinny16),
+        (3, 16, 132, 68, GemmF32Variant::Skinny16),
+        (3, 19, 23, 31, GemmF32Variant::Skinny32),
+        (3, 32, 68, 36, GemmF32Variant::Skinny32),
+        (2, 37, 41, 29, GemmF32Variant::Large),
+    ];
     let mut agg = AggStats::default();
 
     for (mode_idx, &(t_lhs, t_rhs, _)) in ALL_TRANSPOSE_MODES.iter().enumerate() {
@@ -458,92 +497,100 @@ fn verify_gemm_f32_batched_3d_awkward() {
             let cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm61);
             let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile batched gemm_f32");
 
-            let a_shape = if t_lhs {
-                vec![batch as usize, k as usize, m as usize]
-            } else {
-                vec![batch as usize, m as usize, k as usize]
-            };
-            let b_shape = if t_rhs {
-                vec![batch as usize, n as usize, k as usize]
-            } else {
-                vec![batch as usize, k as usize, n as usize]
-            };
-            let a_vals = det_f32((batch * m * k) as usize, 50 + mode_idx * 13, 1.5);
-            let b_vals = det_f32((batch * k * n) as usize, 70 + mode_idx * 17, 1.5);
-            let bias_vals = det_f32(n as usize, 91 + mode_idx, 2.0);
+            for (s_idx, &(batch, m, n, k, expected_var)) in batched_shapes.iter().enumerate() {
+                assert_eq!(kernel.select_variant(m, n, k, batch), expected_var);
 
-            let mut gb = GraphBuilder::new();
-            let a_id = gb.input("a", a_shape.clone(), DType::F32).unwrap();
-            let b_id = gb.input("b", b_shape.clone(), DType::F32).unwrap();
-            let bias_id = ep
-                .has_bias()
-                .then(|| gb.input("bias", vec![n as usize], DType::F32).unwrap());
-            let c_id = gb
-                .gemm(a_id, b_id, t_lhs, t_rhs, ir_epilogue(ep, bias_id))
-                .unwrap();
-            let graph = gb.build(vec![c_id]).unwrap();
+                let a_shape = if t_lhs {
+                    vec![batch as usize, k as usize, m as usize]
+                } else {
+                    vec![batch as usize, m as usize, k as usize]
+                };
+                let b_shape = if t_rhs {
+                    vec![batch as usize, n as usize, k as usize]
+                } else {
+                    vec![batch as usize, k as usize, n as usize]
+                };
+                let a_vals =
+                    det_f32((batch * m * k) as usize, 50 + mode_idx * 13 + s_idx * 3, 1.5);
+                let b_vals =
+                    det_f32((batch * k * n) as usize, 70 + mode_idx * 17 + s_idx * 5, 1.5);
+                let bias_vals = det_f32(n as usize, 91 + mode_idx + s_idx, 2.0);
 
-            let mut feeds = HashMap::new();
-            feeds.insert(a_id, TensorData::from_f32(a_shape, &a_vals).unwrap());
-            feeds.insert(b_id, TensorData::from_f32(b_shape, &b_vals).unwrap());
-            if let Some(bid) = bias_id {
-                feeds.insert(
-                    bid,
-                    TensorData::from_f32(vec![n as usize], &bias_vals).unwrap(),
-                );
-            }
-            let expected = CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec();
+                let mut gb = GraphBuilder::new();
+                let a_id = gb.input("a", a_shape.clone(), DType::F32).unwrap();
+                let b_id = gb.input("b", b_shape.clone(), DType::F32).unwrap();
+                let bias_id = ep
+                    .has_bias()
+                    .then(|| gb.input("bias", vec![n as usize], DType::F32).unwrap());
+                let c_id = gb
+                    .gemm(a_id, b_id, t_lhs, t_rhs, ir_epilogue(ep, bias_id))
+                    .unwrap();
+                let graph = gb.build(vec![c_id]).unwrap();
 
-            arena.reset();
-            let a_dev = arena.alloc_aligned(a_vals.len() * 4).unwrap();
-            let b_dev = arena.alloc_aligned(b_vals.len() * 4).unwrap();
-            let out_len = (batch * m * n) as usize * ep.output_elem_bytes();
-            let c_dev = arena.alloc_aligned(out_len).unwrap();
-            let bias_dev = if ep.has_bias() {
-                let s = arena.alloc_aligned(bias_vals.len() * 4).unwrap();
+                let mut feeds = HashMap::new();
+                feeds.insert(a_id, TensorData::from_f32(a_shape, &a_vals).unwrap());
+                feeds.insert(b_id, TensorData::from_f32(b_shape, &b_vals).unwrap());
+                if let Some(bid) = bias_id {
+                    feeds.insert(
+                        bid,
+                        TensorData::from_f32(vec![n as usize], &bias_vals).unwrap(),
+                    );
+                }
+                let expected = CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec();
+
+                arena.reset();
+                let a_dev = arena.alloc_aligned(a_vals.len() * 4).unwrap();
+                let b_dev = arena.alloc_aligned(b_vals.len() * 4).unwrap();
+                let out_len = (batch * m * n) as usize * ep.output_elem_bytes();
+                let c_dev = arena.alloc_aligned(out_len).unwrap();
+                let bias_dev = if ep.has_bias() {
+                    let s = arena.alloc_aligned(bias_vals.len() * 4).unwrap();
+                    unsafe {
+                        arena
+                            .copy_htod_async(s, f32_as_bytes(&bias_vals), ctx.compute_stream())
+                            .unwrap();
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
                 unsafe {
                     arena
-                        .copy_htod_async(s, f32_as_bytes(&bias_vals), ctx.compute_stream())
+                        .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                        .unwrap();
+                    arena
+                        .copy_htod_async(b_dev, f32_as_bytes(&b_vals), ctx.compute_stream())
                         .unwrap();
                 }
-                Some(s)
-            } else {
-                None
-            };
-            unsafe {
-                arena
-                    .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
-                    .unwrap();
-                arena
-                    .copy_htod_async(b_dev, f32_as_bytes(&b_vals), ctx.compute_stream())
-                    .unwrap();
+
+                let args = GemmF32LaunchArgs::gemm_batched(
+                    a_dev, b_dev, c_dev, bias_dev, batch, m, n, k, ep,
+                );
+                kernel.launch(&arena, ctx.compute_stream(), &args).unwrap();
+
+                let mut out_bytes = vec![0u8; out_len];
+                unsafe {
+                    arena
+                        .copy_dtoh_async(&mut out_bytes, c_dev, ctx.compute_stream())
+                        .unwrap();
+                }
+                ctx.compute_stream().synchronize().unwrap();
+
+                let actual = decode_output_to_f32(
+                    &out_bytes,
+                    vec![batch as usize, m as usize, n as usize],
+                    ep.output_dtype(),
+                );
+                let stats = compare_f32(&actual, &expected);
+                assert_epilogue_stats(
+                    &format!(
+                        "gemm_f32_batched(tl={t_lhs},tr={t_rhs},ep={ep:?},{expected_var:?},{batch}x{m}x{n}x{k})"
+                    ),
+                    ep,
+                    stats,
+                );
+                agg.record(stats);
             }
-
-            let args = GemmF32LaunchArgs::gemm_batched(
-                a_dev, b_dev, c_dev, bias_dev, batch, m, n, k, ep,
-            );
-            kernel.launch(&arena, ctx.compute_stream(), &args).unwrap();
-
-            let mut out_bytes = vec![0u8; out_len];
-            unsafe {
-                arena
-                    .copy_dtoh_async(&mut out_bytes, c_dev, ctx.compute_stream())
-                    .unwrap();
-            }
-            ctx.compute_stream().synchronize().unwrap();
-
-            let actual = decode_output_to_f32(
-                &out_bytes,
-                vec![batch as usize, m as usize, n as usize],
-                ep.output_dtype(),
-            );
-            let stats = compare_f32(&actual, &expected);
-            assert_epilogue_stats(
-                &format!("gemm_f32_batched(tl={t_lhs},tr={t_rhs},ep={ep:?})"),
-                ep,
-                stats,
-            );
-            agg.record(stats);
         }
     }
 
@@ -562,17 +609,26 @@ fn verify_gemm_f32_all_epilogues() {
     let ctx = DeviceContext::new(0).expect("CUDA init");
     let mut arena = VramArena::new(&ctx, 16 * 1024 * 1024).expect("arena");
 
-    let shapes = [(128u32, 128u32, 64u32), (13, 37, 19), (129, 257, 65)];
+    // Cover Skinny16, Skinny32, and Large (both aligned/fast+tail and awkward prime) across ALL 4 transposes
+    let shapes: &[(u32, u32, u32, GemmF32Variant)] = &[
+        (13, 37, 19, GemmF32Variant::Skinny16),
+        (16, 132, 68, GemmF32Variant::Skinny16),
+        (17, 37, 19, GemmF32Variant::Skinny32),
+        (32, 68, 36, GemmF32Variant::Skinny32),
+        (128, 128, 64, GemmF32Variant::Large),
+        (129, 257, 65, GemmF32Variant::Large),
+    ];
     let mut agg_f32 = AggStats::default();
     let mut agg_silu = AggStats::default();
     let mut agg_f16 = AggStats::default();
     let mut agg_i8 = AggStats::default();
 
     for (ep_idx, &ep) in ALL_EPILOGUES.iter().enumerate() {
-        for &(t_lhs, t_rhs) in &[(false, false), (false, true)] {
+        for &(t_lhs, t_rhs, _) in &ALL_TRANSPOSE_MODES {
             let cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm61);
             let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile gemm_f32 epilogue");
-            for (s_idx, &(m, n, k)) in shapes.iter().enumerate() {
+            for (s_idx, &(m, n, k, expected_var)) in shapes.iter().enumerate() {
+                assert_eq!(kernel.select_variant(m, n, k, 1), expected_var);
                 let stats = run_gemm_f32_case(
                     &ctx,
                     &mut arena,
@@ -583,7 +639,7 @@ fn verify_gemm_f32_all_epilogues() {
                     m,
                     n,
                     k,
-                    200 + ep_idx * 19 + s_idx * 5 + usize::from(t_rhs),
+                    200 + ep_idx * 19 + s_idx * 5 + usize::from(t_lhs) * 2 + usize::from(t_rhs),
                 );
                 match ep {
                     EpilogueKind::None | EpilogueKind::Bias => agg_f32.record(stats),
@@ -887,23 +943,40 @@ fn verify_memory_safety_canary_no_oob_writes() {
     let lead_expected = build_canary_pattern(CANARY_BYTES);
     let trail_expected = build_canary_pattern(CANARY_BYTES);
 
-    let shapes: &[(u32, u32, u32)] = &[(13, 37, 19), (129, 257, 65), (1, 1, 1)];
+    let shapes: &[(u32, u32, u32)] = &[
+        (1, 1, 1),     // Skinny16 edge M=1
+        (1, 132, 68),  // Skinny16 fast+K-tail M=1
+        (13, 37, 19),  // Skinny16 awkward prime M=13
+        (16, 129, 64), // Skinny16 boundary M=16
+        (17, 65, 33),  // Skinny32 boundary M=17
+        (31, 68, 36),  // Skinny32 fast+K-tail M=31
+        (32, 129, 64), // Skinny32 boundary M=32
+        (129, 257, 65),// Large awkward prime M=129
+    ];
     let epilogues = [
         EpilogueKind::None,
+        EpilogueKind::BiasSiLU,
         EpilogueKind::CastF16,
         EpilogueKind::CastI8,
         EpilogueKind::BiasCastI8,
     ];
 
     let mut total_checks = 0usize;
+    let mut saw_f32_variants = [false; 3]; // Skinny16, Skinny32, Large (LargeBk32 tested in dedicated 64MB+ canary test)
 
-    // 1. gemm_f32 canary checks across all 4 transposes and F32/F16/I8 outputs
+    // 1. gemm_f32 canary checks across all 4 transposes, Skinny16/Skinny32/Large, and F32/F16/I8 outputs
     for &(t_lhs, t_rhs, mode_name) in &ALL_TRANSPOSE_MODES {
         for &ep in &epilogues {
             let cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm61);
             let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile gemm_f32 canary");
 
             for &(m, n, k) in shapes {
+                match kernel.select_variant(m, n, k, 1) {
+                    GemmF32Variant::Skinny16 => saw_f32_variants[0] = true,
+                    GemmF32Variant::Skinny32 => saw_f32_variants[1] = true,
+                    GemmF32Variant::Large => saw_f32_variants[2] = true,
+                    GemmF32Variant::LargeBk32 => unreachable!(),
+                }
                 let a_vals = det_f32((m * k) as usize, 901, 1.0);
                 let b_vals = det_f32((k * n) as usize, 902, 1.0);
                 let bias_vals = det_f32(n as usize, 903, 1.5);
@@ -1170,11 +1243,439 @@ fn verify_memory_safety_canary_no_oob_writes() {
         }
     }
     assert!(
+        saw_f32_variants.iter().all(|&v| v),
+        "canary checks must cover Skinny16, Skinny32, Large, got {saw_f32_variants:?}"
+    );
+    assert!(
         saw_variants.iter().all(|&v| v),
         "canary checks must cover all 4 Q4 dispatch variants, got {saw_variants:?}"
     );
 
-    println!("[METRIC] canary_oob_checks: passed={total_checks} corrupted=0 all_4_q4_tiers=true");
+    println!(
+        "[METRIC] canary_oob_checks: passed={total_checks} corrupted=0 f32_tiers=3(+LargeBk32_test) all_4_q4_tiers=true"
+    );
+}
+
+fn apply_cpu_epilogue_from_raw(
+    raw_c: &[f32],
+    shape: Vec<usize>,
+    bias: Option<&[f32]>,
+    ep: EpilogueKind,
+) -> Vec<f32> {
+    let n = *shape.last().expect("rank >= 2");
+    let mut vals = raw_c.to_vec();
+    if ep.has_bias() {
+        let b = bias.expect("bias slice required");
+        assert_eq!(b.len(), n);
+        for (idx, v) in vals.iter_mut().enumerate() {
+            *v += b[idx % n];
+        }
+    }
+    if ep.has_silu() {
+        for v in &mut vals {
+            *v = *v / (1.0 + (-*v).exp());
+        }
+    }
+    TensorData::from_f32_as_dtype(shape, &vals, ep.output_dtype())
+        .expect("cast cpu epilogue")
+        .to_f32_vec()
+}
+
+#[test]
+fn verify_gemm_f32_large_bk32_real_dispatch_epilogues_batched_and_canary() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    // Needs ~175 MB for batched 2x(36x132x127140) A+B+C+canaries
+    let mut arena = VramArena::new(&ctx, 224 * 1024 * 1024).expect("arena 224MB");
+    const CANARY_BYTES: usize = 512;
+    let lead_expected = build_canary_pattern(CANARY_BYTES);
+    let trail_expected = build_canary_pattern(CANARY_BYTES);
+
+    // 1. Verify NN and TN stay on Large even when B > 64MB and ctas < 40
+    for &(t_lhs, t_rhs) in &[(false, false), (true, false)] {
+        let k = GemmF32Kernel::compile(
+            &ctx,
+            GemmF32Config::baseline(t_lhs, t_rhs, EpilogueKind::None, TargetArch::Sm61),
+        )
+        .unwrap();
+        assert_eq!(k.select_variant(36, 132, 127_140, 1), GemmF32Variant::Large);
+    }
+
+    let mut agg_f32 = AggStats::default();
+    let mut agg_silu = AggStats::default();
+    let mut agg_f16 = AggStats::default();
+    let mut agg_i8 = AggStats::default();
+    let mut agg_batched = AggStats::default();
+    let mut canary_checks = 0usize;
+
+    // 2. Real LargeBk32 dispatch on NT & TT:
+    //    (a) (36, 132, 127140): ctas=2 < 40, B=67.13MB > 64MB; hits FAST_K_LOOP (stream_a + single_buf_smem)
+    //        + OOB M/N tile guards + K-tail (127140 % 32 == 4) -> FALLBACK_ENTRY across ALL 8 epilogues + canaries
+    //    (b) (33, 129, 131073): ctas=2 < 40, B=67.63MB > 64MB; pure awkward odd fallback under LargeBk32 + canary
+    for &(t_lhs, mode_name) in &[(false, "NT"), (true, "TT")] {
+        let (m, n, k) = (36u32, 132u32, 127_140u32);
+        let a_shape = if t_lhs {
+            vec![k as usize, m as usize]
+        } else {
+            vec![m as usize, k as usize]
+        };
+        let b_shape = vec![n as usize, k as usize];
+        // Scale 0.05 keeps K=127140 dot products well-conditioned in [-3, +3] for F32/SiLU/F16/I8
+        let a_vals = det_f32((m * k) as usize, 2001 + usize::from(t_lhs) * 7, 0.05);
+        let b_vals = det_f32((n * k) as usize, 2011 + usize::from(t_lhs) * 11, 0.05);
+        let bias_vals = det_f32(n as usize, 2021 + usize::from(t_lhs), 1.5);
+
+        // Compute exact xla-cpu-ref base matmul once per transpose mode
+        let mut gb = GraphBuilder::new();
+        let a_id = gb.input("a", a_shape.clone(), DType::F32).unwrap();
+        let b_id = gb.input("b", b_shape.clone(), DType::F32).unwrap();
+        let c_id = gb
+            .gemm(a_id, b_id, t_lhs, true, GemmEpilogue::None)
+            .unwrap();
+        let graph = gb.build(vec![c_id]).unwrap();
+        let mut feeds = HashMap::new();
+        feeds.insert(a_id, TensorData::from_f32(a_shape, &a_vals).unwrap());
+        feeds.insert(b_id, TensorData::from_f32(b_shape, &b_vals).unwrap());
+        let cpu_raw_c = CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec();
+
+        // Upload A, B, bias once for all 8 epilogues
+        arena.reset();
+        let a_dev = arena.alloc_aligned(a_vals.len() * 4).unwrap();
+        let b_dev = arena.alloc_aligned(b_vals.len() * 4).unwrap();
+        let bias_dev = arena.alloc_aligned(bias_vals.len() * 4).unwrap();
+        unsafe {
+            arena
+                .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(b_dev, f32_as_bytes(&b_vals), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(bias_dev, f32_as_bytes(&bias_vals), ctx.compute_stream())
+                .unwrap();
+        }
+        let cp = arena.checkpoint();
+
+        for &ep in &ALL_EPILOGUES {
+            arena.restore(cp);
+            let cfg = GemmF32Config::baseline(t_lhs, true, ep, TargetArch::Sm61);
+            let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile LargeBk32 epilogue");
+            assert_eq!(
+                kernel.select_variant(m, n, k, 1),
+                GemmF32Variant::LargeBk32,
+                "{mode_name} {ep:?} must dispatch to LargeBk32"
+            );
+
+            let out_bytes_len = (m * n) as usize * ep.output_elem_bytes();
+            let total_c_bytes = CANARY_BYTES + out_bytes_len + CANARY_BYTES;
+            let mut host_init = Vec::with_capacity(total_c_bytes);
+            host_init.extend_from_slice(&lead_expected);
+            host_init.resize(CANARY_BYTES + out_bytes_len, 0xA5);
+            host_init.extend_from_slice(&trail_expected);
+
+            let c_full = arena.alloc_aligned(total_c_bytes).unwrap();
+            let c_inner = c_full.subslice(CANARY_BYTES, out_bytes_len).unwrap();
+            unsafe {
+                arena
+                    .copy_htod_async(c_full, &host_init, ctx.compute_stream())
+                    .unwrap();
+            }
+
+            let args = GemmF32LaunchArgs::gemm_2d(
+                a_dev,
+                b_dev,
+                c_inner,
+                ep.has_bias().then_some(bias_dev),
+                m,
+                n,
+                k,
+            );
+            kernel.launch(&arena, ctx.compute_stream(), &args).unwrap();
+
+            let mut host_out = vec![0u8; total_c_bytes];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut host_out, c_full, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+
+            assert_eq!(
+                &host_out[..CANARY_BYTES],
+                lead_expected.as_slice(),
+                "OOB leading canary corruption in LargeBk32 {mode_name} {ep:?} ({m}x{n}x{k})"
+            );
+            assert_eq!(
+                &host_out[CANARY_BYTES + out_bytes_len..],
+                trail_expected.as_slice(),
+                "OOB trailing canary corruption in LargeBk32 {mode_name} {ep:?} ({m}x{n}x{k})"
+            );
+            canary_checks += 1;
+
+            let actual = decode_output_to_f32(
+                &host_out[CANARY_BYTES..CANARY_BYTES + out_bytes_len],
+                vec![m as usize, n as usize],
+                ep.output_dtype(),
+            );
+            let expected = apply_cpu_epilogue_from_raw(
+                &cpu_raw_c,
+                vec![m as usize, n as usize],
+                ep.has_bias().then_some(bias_vals.as_slice()),
+                ep,
+            );
+            let stats = compare_f32(&actual, &expected);
+            assert_epilogue_stats(
+                &format!("large_bk32({mode_name},{ep:?},{m}x{n}x{k})"),
+                ep,
+                stats,
+            );
+            match ep {
+                EpilogueKind::None | EpilogueKind::Bias => agg_f32.record(stats),
+                EpilogueKind::SiLU | EpilogueKind::BiasSiLU => agg_silu.record(stats),
+                EpilogueKind::CastF16 | EpilogueKind::BiasCastF16 => agg_f16.record(stats),
+                EpilogueKind::CastI8 | EpilogueKind::BiasCastI8 => agg_i8.record(stats),
+            }
+        }
+
+        // 3. Batched 3D LargeBk32 (batch=2, ctas=4 < 40, distinct A/B/C slices per batch):
+        //    Batch 0 = (A, B) -> C0; Batch 1 = (row-reversed A, -B) -> bit-exact -row_rev(C0)
+        let batch = 2u32;
+        let mut a_b1 = vec![0.0f32; a_vals.len()];
+        if !t_lhs {
+            for r in 0..m as usize {
+                let src = (m as usize - 1 - r) * (k as usize);
+                let dst = r * (k as usize);
+                a_b1[dst..dst + k as usize].copy_from_slice(&a_vals[src..src + k as usize]);
+            }
+        } else {
+            for p in 0..k as usize {
+                for r in 0..m as usize {
+                    a_b1[p * (m as usize) + r] =
+                        a_vals[p * (m as usize) + (m as usize - 1 - r)];
+                }
+            }
+        }
+        let b_b1: Vec<f32> = b_vals.iter().map(|&v| -v).collect();
+        let mut expected_batched_raw = Vec::with_capacity(2 * cpu_raw_c.len());
+        expected_batched_raw.extend_from_slice(&cpu_raw_c);
+        for r in 0..m as usize {
+            let src = (m as usize - 1 - r) * (n as usize);
+            for c in 0..n as usize {
+                expected_batched_raw.push(-cpu_raw_c[src + c]);
+            }
+        }
+
+        arena.reset();
+        let a_b_dev = arena.alloc_aligned(2 * a_vals.len() * 4).unwrap();
+        let b_b_dev = arena.alloc_aligned(2 * b_vals.len() * 4).unwrap();
+        let bias_b_dev = arena.alloc_aligned(bias_vals.len() * 4).unwrap();
+        unsafe {
+            arena
+                .copy_htod_async(
+                    a_b_dev.subslice(0, a_vals.len() * 4).unwrap(),
+                    f32_as_bytes(&a_vals),
+                    ctx.compute_stream(),
+                )
+                .unwrap();
+            arena
+                .copy_htod_async(
+                    a_b_dev.subslice(a_vals.len() * 4, a_b1.len() * 4).unwrap(),
+                    f32_as_bytes(&a_b1),
+                    ctx.compute_stream(),
+                )
+                .unwrap();
+            arena
+                .copy_htod_async(
+                    b_b_dev.subslice(0, b_vals.len() * 4).unwrap(),
+                    f32_as_bytes(&b_vals),
+                    ctx.compute_stream(),
+                )
+                .unwrap();
+            arena
+                .copy_htod_async(
+                    b_b_dev.subslice(b_vals.len() * 4, b_b1.len() * 4).unwrap(),
+                    f32_as_bytes(&b_b1),
+                    ctx.compute_stream(),
+                )
+                .unwrap();
+            arena
+                .copy_htod_async(bias_b_dev, f32_as_bytes(&bias_vals), ctx.compute_stream())
+                .unwrap();
+        }
+        let bcp = arena.checkpoint();
+        for &ep in &[EpilogueKind::None, EpilogueKind::BiasSiLU] {
+            arena.restore(bcp);
+            let cfg = GemmF32Config::baseline(t_lhs, true, ep, TargetArch::Sm61);
+            let kernel = GemmF32Kernel::compile(&ctx, cfg).unwrap();
+            assert_eq!(
+                kernel.select_variant(m, n, k, batch),
+                GemmF32Variant::LargeBk32
+            );
+            let out_len = (batch * m * n) as usize * ep.output_elem_bytes();
+            let c_b_dev = arena.alloc_aligned(out_len).unwrap();
+            let args = GemmF32LaunchArgs::gemm_batched(
+                a_b_dev,
+                b_b_dev,
+                c_b_dev,
+                ep.has_bias().then_some(bias_b_dev),
+                batch,
+                m,
+                n,
+                k,
+                ep,
+            );
+            kernel.launch(&arena, ctx.compute_stream(), &args).unwrap();
+            let mut out_bytes = vec![0u8; out_len];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut out_bytes, c_b_dev, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+            let actual = decode_output_to_f32(
+                &out_bytes,
+                vec![batch as usize, m as usize, n as usize],
+                ep.output_dtype(),
+            );
+            let expected = apply_cpu_epilogue_from_raw(
+                &expected_batched_raw,
+                vec![batch as usize, m as usize, n as usize],
+                ep.has_bias().then_some(bias_vals.as_slice()),
+                ep,
+            );
+            let stats = compare_f32(&actual, &expected);
+            assert_epilogue_stats(
+                &format!("large_bk32_batched({mode_name},{ep:?},{batch}x{m}x{n}x{k})"),
+                ep,
+                stats,
+            );
+            agg_batched.record(stats);
+        }
+
+        // 4. Awkward pure-odd shape under LargeBk32 dispatch: (33, 129, 131073) + VRAM canary
+        let (om, on, ok) = (33u32, 129u32, 131_073u32);
+        let oa_shape = if t_lhs {
+            vec![ok as usize, om as usize]
+        } else {
+            vec![om as usize, ok as usize]
+        };
+        let ob_shape = vec![on as usize, ok as usize];
+        let oa_vals = det_f32((om * ok) as usize, 2101 + usize::from(t_lhs) * 5, 0.05);
+        let ob_vals = det_f32((on * ok) as usize, 2111 + usize::from(t_lhs) * 9, 0.05);
+
+        let mut ogb = GraphBuilder::new();
+        let oa_id = ogb.input("a", oa_shape.clone(), DType::F32).unwrap();
+        let ob_id = ogb.input("b", ob_shape.clone(), DType::F32).unwrap();
+        let oc_id = ogb
+            .gemm(oa_id, ob_id, t_lhs, true, GemmEpilogue::None)
+            .unwrap();
+        let ograph = ogb.build(vec![oc_id]).unwrap();
+        let mut ofeeds = HashMap::new();
+        ofeeds.insert(oa_id, TensorData::from_f32(oa_shape, &oa_vals).unwrap());
+        ofeeds.insert(ob_id, TensorData::from_f32(ob_shape, &ob_vals).unwrap());
+        let expected_odd = CpuEvaluator::eval(&ograph, &ofeeds).unwrap()[0].to_f32_vec();
+
+        let cfg = GemmF32Config::baseline(t_lhs, true, EpilogueKind::None, TargetArch::Sm61);
+        let kernel = GemmF32Kernel::compile(&ctx, cfg).unwrap();
+        assert_eq!(
+            kernel.select_variant(om, on, ok, 1),
+            GemmF32Variant::LargeBk32
+        );
+
+        let out_bytes_len = (om * on) as usize * 4;
+        let total_c_bytes = CANARY_BYTES + out_bytes_len + CANARY_BYTES;
+        let mut host_init = Vec::with_capacity(total_c_bytes);
+        host_init.extend_from_slice(&lead_expected);
+        host_init.resize(CANARY_BYTES + out_bytes_len, 0xA5);
+        host_init.extend_from_slice(&trail_expected);
+
+        arena.reset();
+        let da = arena.alloc_aligned(oa_vals.len() * 4).unwrap();
+        let db = arena.alloc_aligned(ob_vals.len() * 4).unwrap();
+        let dc_full = arena.alloc_aligned(total_c_bytes).unwrap();
+        let dc_inner = dc_full.subslice(CANARY_BYTES, out_bytes_len).unwrap();
+        unsafe {
+            arena
+                .copy_htod_async(da, f32_as_bytes(&oa_vals), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(db, f32_as_bytes(&ob_vals), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(dc_full, &host_init, ctx.compute_stream())
+                .unwrap();
+        }
+        let args = GemmF32LaunchArgs::gemm_2d(da, db, dc_inner, None, om, on, ok);
+        kernel.launch(&arena, ctx.compute_stream(), &args).unwrap();
+
+        let mut host_out = vec![0u8; total_c_bytes];
+        unsafe {
+            arena
+                .copy_dtoh_async(&mut host_out, dc_full, ctx.compute_stream())
+                .unwrap();
+        }
+        ctx.compute_stream().synchronize().unwrap();
+
+        assert_eq!(
+            &host_out[..CANARY_BYTES],
+            lead_expected.as_slice(),
+            "OOB leading canary corruption in LargeBk32 odd {mode_name} ({om}x{on}x{ok})"
+        );
+        assert_eq!(
+            &host_out[CANARY_BYTES + out_bytes_len..],
+            trail_expected.as_slice(),
+            "OOB trailing canary corruption in LargeBk32 odd {mode_name} ({om}x{on}x{ok})"
+        );
+        canary_checks += 1;
+
+        let actual_odd = decode_output_to_f32(
+            &host_out[CANARY_BYTES..CANARY_BYTES + out_bytes_len],
+            vec![om as usize, on as usize],
+            DType::F32,
+        );
+        let stats_odd = compare_f32(&actual_odd, &expected_odd);
+        assert_epilogue_stats(
+            &format!("large_bk32_odd({mode_name},{om}x{on}x{ok})"),
+            EpilogueKind::None,
+            stats_odd,
+        );
+        agg_f32.record(stats_odd);
+    }
+
+    println!(
+        "[METRIC] gemm_f32_large_bk32_f32: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_f32.cases,
+        agg_f32.max_abs,
+        agg_f32.max_rel,
+        agg_f32.rmse()
+    );
+    println!(
+        "[METRIC] gemm_f32_large_bk32_silu: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_silu.cases,
+        agg_silu.max_abs,
+        agg_silu.max_rel,
+        agg_silu.rmse()
+    );
+    println!(
+        "[METRIC] gemm_f32_large_bk32_f16: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_f16.cases,
+        agg_f16.max_abs,
+        agg_f16.max_rel,
+        agg_f16.rmse()
+    );
+    println!(
+        "[METRIC] gemm_f32_large_bk32_i8: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_i8.cases,
+        agg_i8.max_abs,
+        agg_i8.max_rel,
+        agg_i8.rmse()
+    );
+    println!(
+        "[METRIC] gemm_f32_large_bk32_batched: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e} canary_passed={canary_checks}",
+        agg_batched.cases,
+        agg_batched.max_abs,
+        agg_batched.max_rel,
+        agg_batched.rmse()
+    );
 }
 
 #[test]
@@ -1438,9 +1939,13 @@ fn verify_sm52_ptx_jit_all_variants() {
     let mut f32_variants = 0usize;
     let mut q4_variants = 0usize;
     let mut max_q4_large_silu_regs = 0u32;
-    let mut max_f32_silu_regs = 0u32;
+    let mut max_f32_large_regs = 0u32;
+    let mut max_f32_bk32_regs = 0u32;
+    let mut max_f32_s16_regs = 0u32;
+    let mut max_f32_s32_regs = 0u32;
 
-    // 1. Every gemm_f32 variant: 4 transpose modes x 8 epilogues on sm_52 and sm_61
+    // 1. Every gemm_f32 variant (Large, Skinny16, Skinny32, and LargeBk32 for NT/TT):
+    //    4 transpose modes x 8 epilogues on sm_52 and sm_61
     for &(t_lhs, t_rhs, mode_name) in &ALL_TRANSPOSE_MODES {
         for &ep in &ALL_EPILOGUES {
             for target in [TargetArch::Sm52, TargetArch::Sm61] {
@@ -1453,25 +1958,49 @@ fn verify_sm52_ptx_jit_all_variants() {
                     "expected {} in generated PTX",
                     target.ptx_target()
                 );
-                let stats = kernel.jit_stats();
-                let regs = stats.registers.unwrap_or(0);
-                let spills =
-                    stats.spill_stores_bytes.unwrap_or(0) + stats.spill_loads_bytes.unwrap_or(0);
-                let occ = kernel.occupancy().expect("gemm_f32 occupancy");
-                assert!(
-                    regs > 0 && regs <= 128,
-                    "{target} gemm_f32 {mode_name} {ep:?} regs={regs} out of (0, 128]"
-                );
-                assert_eq!(spills, 0, "{target} gemm_f32 {mode_name} {ep:?} spilled");
-                assert_eq!(
-                    occ.active_blocks_per_sm, 2,
-                    "{target} gemm_f32 {mode_name} {ep:?} lost 2 CTAs/SM occupancy"
-                );
-                if ep.has_silu() {
-                    max_f32_silu_regs = max_f32_silu_regs.max(regs);
-                }
-                if target == TargetArch::Sm52 {
-                    f32_variants += 1;
+
+                for variant in [
+                    GemmF32Variant::Large,
+                    GemmF32Variant::Skinny16,
+                    GemmF32Variant::Skinny32,
+                    GemmF32Variant::LargeBk32,
+                ] {
+                    if variant == GemmF32Variant::LargeBk32 && !t_rhs {
+                        continue;
+                    }
+                    let (stats, threads, smem) = kernel.variant_jit_stats(variant);
+                    let regs = stats.registers.unwrap_or(0);
+                    let spills = stats.spill_stores_bytes.unwrap_or(0)
+                        + stats.spill_loads_bytes.unwrap_or(0);
+                    let stack = stats.stack_frame_bytes.unwrap_or(0);
+                    let occ = compute_occupancy(target, threads, regs, smem);
+                    assert!(
+                        regs > 0 && regs <= 128,
+                        "{target} gemm_f32 {variant:?} {mode_name} {ep:?} regs={regs} out of (0, 128]"
+                    );
+                    assert_eq!(
+                        spills, 0,
+                        "{target} gemm_f32 {variant:?} {mode_name} {ep:?} spilled={spills}"
+                    );
+                    assert_eq!(
+                        stack, 0,
+                        "{target} gemm_f32 {variant:?} {mode_name} {ep:?} stack={stack}"
+                    );
+                    assert!(
+                        occ.active_blocks_per_sm >= 2,
+                        "{target} gemm_f32 {variant:?} {mode_name} {ep:?} occupancy < 2 CTAs/SM ({occ:?})"
+                    );
+                    match variant {
+                        GemmF32Variant::Large => max_f32_large_regs = max_f32_large_regs.max(regs),
+                        GemmF32Variant::LargeBk32 => {
+                            max_f32_bk32_regs = max_f32_bk32_regs.max(regs)
+                        }
+                        GemmF32Variant::Skinny16 => max_f32_s16_regs = max_f32_s16_regs.max(regs),
+                        GemmF32Variant::Skinny32 => max_f32_s32_regs = max_f32_s32_regs.max(regs),
+                    }
+                    if target == TargetArch::Sm52 {
+                        f32_variants += 1;
+                    }
                 }
             }
         }
@@ -1570,7 +2099,7 @@ fn verify_sm52_ptx_jit_all_variants() {
     }
 
     println!(
-        "[METRIC] sm52_ptx_jit: gemm_f32_variants={f32_variants} gemm_q4_variants={q4_variants} total={} max_q4_large_silu_regs={max_q4_large_silu_regs} max_f32_silu_regs={max_f32_silu_regs}",
+        "[METRIC] sm52_ptx_jit: gemm_f32_variants={f32_variants} gemm_q4_variants={q4_variants} total={} max_f32_regs(L={max_f32_large_regs},Bk32={max_f32_bk32_regs},S16={max_f32_s16_regs},S32={max_f32_s32_regs}) max_q4_large_silu_regs={max_q4_large_silu_regs}",
         f32_variants + q4_variants
     );
 }

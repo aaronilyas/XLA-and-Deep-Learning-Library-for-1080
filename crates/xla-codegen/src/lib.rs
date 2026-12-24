@@ -17,7 +17,9 @@ pub mod gemm_q4_f32;
 pub use arch::{compute_occupancy, occupancy_from_jit_stats, OccupancyInfo, TargetArch};
 pub use epilogue::EpilogueKind;
 pub use error::{CodegenError, Result};
-pub use gemm_f32::{emit_gemm_f32_ptx, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs};
+pub use gemm_f32::{
+    emit_gemm_f32_ptx, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs, GemmF32Variant,
+};
 pub use gemm_q4_f32::{
     emit_gemm_q4_f32_ptx, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant,
 };
