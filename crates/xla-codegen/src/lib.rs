@@ -9,20 +9,40 @@
 //!   nibbles and scales directly into shared memory and unpacking in registers right before FMA.
 
 pub mod arch;
+pub mod elementwise;
 pub mod epilogue;
 pub mod error;
+pub mod executor;
+pub mod fusion;
 pub mod gemm_f32;
 pub mod gemm_q4_f32;
+pub mod reduction;
 pub mod splitk;
 
 pub use arch::{compute_occupancy, occupancy_from_jit_stats, OccupancyInfo, TargetArch};
+pub use elementwise::{
+    emit_elementwise_ptx, emit_q4_dequantize_ptx, emit_q4_quantize_ptx, ElementwiseKernel,
+    Q4DequantizeKernel, Q4QuantizeKernel, ELEMENTWISE_THREADS,
+};
 pub use epilogue::EpilogueKind;
 pub use error::{CodegenError, Result};
+pub use executor::{CompiledGraph, CompiledKernelStat};
+pub use fusion::{
+    fuse_graph, CrossEntropyStage, ElementwiseOutput, ExternalInput, FusedElementwiseStage,
+    FusedPlan, FusedStage, GemmStage, GeneralReductionStage, LogSoftmaxStage, OutputEpilogue,
+    Q4DequantizeStage, Q4QuantizeStage, ReduceKind, ResolvedView, RmsNormStage, ScalarDag,
+    ScalarOp, SoftmaxStage,
+};
 pub use gemm_f32::{
     emit_gemm_f32_ptx, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs, GemmF32Variant,
 };
 pub use gemm_q4_f32::{
     emit_gemm_q4_f32_ptx, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant,
+};
+pub use reduction::{
+    emit_cross_entropy_ptx, emit_general_reduction_ptx, emit_log_softmax_ptx, emit_rmsnorm_ptx,
+    emit_softmax_ptx, CrossEntropyKernel, GeneralReductionKernel, GeneralReductionMode,
+    LogSoftmaxKernel, RmsNormKernel, SoftmaxKernel, REDUCTION_THREADS,
 };
 pub use splitk::{emit_splitk_reduce_ptx, splitk_reduce_kernel_name, splitk_workspace_bytes};
 

@@ -785,3 +785,14 @@ timestamp,commit,phase,kernel_or_model,metric_name,value,baseline_value,vram_mb,
 2026-12-24T22:27:00Z,8a91932,phase3-iter25,gemm_q4_f32_NT_g128_1x4096x4096,gb_s,217.60,6.5200,8.53,accepted
 2026-12-24T22:27:00Z,8a91932,phase3-iter25,gemm_q4_f32_NT_g32_1x4096x11008,gb_s,219.07,7.7900,26.93,accepted
 2026-12-24T22:27:00Z,8a91932,phase3-iter25,gemm_q4_f32_NT_g128_1x4096x11008,gb_s,217.52,6.5900,22.90,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,ew_silu_mul_add_5k_16777216,gb_s,72.63,72.63,512.00,baseline
+2026-12-24T23:16:56Z,2165e8d,phase4,ew_silu_mul_add_1k_16777216,gb_s,238.96,72.63,256.00,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,ew_silu_mul_add_1k_16777216,fusion_speedup,3.290,1.000,256.00,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,rmsnorm_f32_4096x4096,gb_s,233.31,238.00,128.02,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,rmsnorm_export_i8_4096x4096,gb_s,236.91,238.00,80.02,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,rmsnorm_export_i8_4096x4096,speedup_vs_f32,1.625,1.000,80.02,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,softmax_fast_f32_4096x4096,gb_s,234.99,238.00,128.00,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,softmax_stream_f32_512x32000,gb_s,142.64,238.00,125.00,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,crossentropy_1pass_512x32000,gb_s,244.24,238.00,125.00,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,sum_inner_f32_4096x4096,gb_s,245.17,238.00,64.02,accepted
+2026-12-24T23:16:56Z,2165e8d,phase4,sum_outer_f32_64x4096,gb_s,548.81,238.00,1.02,accepted
