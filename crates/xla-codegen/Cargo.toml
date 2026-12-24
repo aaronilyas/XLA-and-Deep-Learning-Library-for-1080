@@ -8,3 +8,6 @@ license.workspace = true
 thiserror.workspace = true
 xla-ir.workspace = true
 xla-runtime.workspace = true
+
+[dev-dependencies]
+xla-cpu-ref.workspace = true
