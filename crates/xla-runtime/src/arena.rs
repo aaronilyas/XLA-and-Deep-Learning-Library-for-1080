@@ -392,9 +392,27 @@ impl VramArena {
         }
     }
 
-    /// Enqueues an asynchronous zero-fill (`cuMemsetD8Async`) for `dst`.
+    /// Enqueues an asynchronous zero-fill (`cuMemsetD32Async` when 4-byte aligned, else
+    /// `cuMemsetD8Async`) for `dst`.
     pub fn memset_zero_async(&self, dst: BufferSlice, stream: &GpuStream) -> Result<()> {
-        self.memset_u8_async(dst, 0, stream)
+        ensure_same_context(&self.ctx, stream.context(), "VramArena::memset_zero_async")?;
+        let dst_ptr = self.device_ptr(dst)?;
+        if dst.len == 0 {
+            return Ok(());
+        }
+        if dst_ptr.is_multiple_of(4) && dst.len.is_multiple_of(4) {
+            self.ctx
+                .bind_to_thread()
+                .map_err(|e| RuntimeError::from_driver("cuCtxSetCurrent", e))?;
+            unsafe {
+                check_cu(
+                    "cuMemsetD32Async",
+                    sys::cuMemsetD32Async(dst_ptr, 0, dst.len / 4, stream.raw()),
+                )
+            }
+        } else {
+            self.memset_u8_async(dst, 0, stream)
+        }
     }
 
     /// Enqueues an asynchronous byte-fill (`cuMemsetD8Async`) for `dst`.

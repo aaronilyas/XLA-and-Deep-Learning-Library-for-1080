@@ -28,7 +28,7 @@ pub use gemm_q4_f32::{
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use xla_cpu_ref::{compare_f32, CpuEvaluator, TensorData};
+    use xla_cpu_ref::{allclose_f32, compare_f32, CpuEvaluator, TensorData};
     use xla_ir::{DType, GemmEpilogue, GraphBuilder};
     use xla_runtime::{DeviceContext, VramArena};
 
@@ -479,7 +479,7 @@ mod tests {
                 bytes_to_f32_by_dtype(&out_bytes, vec![m as usize, n as usize], DType::F32);
             let stats = compare_f32(&actual, &expected);
             assert!(
-                stats.within_tol(1e-4, 1e-4),
+                !stats.has_nan_or_inf_mismatch && allclose_f32(&actual, &expected, 1e-4, 1e-4),
                 "gemm_q4_f32 t_rhs={t_rhs} g={gs} ({m}x{n}x{k}) failed: {stats:?}"
             );
         }
