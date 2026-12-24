@@ -2263,7 +2263,11 @@ fn emit_gemm_q4_f32_ptx_impl(
     )
     .unwrap();
     if has_fast && config.uses_skinny_nt_4k_cta() {
-        writeln!(out, "    .reg .pred %p_b1;").unwrap();
+        if config.group_size == 32 || config.group_size == 64 {
+            writeln!(out, "    .reg .pred %p_b1, %p_b_cached, %p_bs_vec;").unwrap();
+        } else {
+            writeln!(out, "    .reg .pred %p_b1, %p_b_cached;").unwrap();
+        }
     }
     if split_k || stream_k {
         writeln!(out, "    .reg .pred %p_atomic;").unwrap();
@@ -2299,6 +2303,9 @@ fn emit_gemm_q4_f32_ptx_impl(
     )
     .unwrap();
     writeln!(out, "    .reg .s32 %r_stage_delta;").unwrap();
+    if has_fast && config.uses_skinny_nt_4k_cta() {
+        writeln!(out, "    .reg .s32 %r_s_rem;").unwrap();
+    }
     if use_warp_layout {
         writeln!(out, "    .reg .u32 %r_wm, %r_wn, %r_lm, %r_ln;").unwrap();
     } else {
@@ -2336,8 +2343,14 @@ fn emit_gemm_q4_f32_ptx_impl(
         writeln!(out, "    .reg .b32 %r_pb0, %r_pb1;").unwrap();
         writeln!(out, "    .reg .f32 %f_pbs, %f_pbs1;").unwrap();
     } else if has_fast && config.uses_skinny_nt_4k_cta() {
-        writeln!(out, "    .reg .b32 %r_pb0, %r_pb1;").unwrap();
-        writeln!(out, "    .reg .f32 %f_pbs;").unwrap();
+        writeln!(out, "    .reg .b32 %r_pb0, %r_pb1, %r_pb2, %r_pb3;").unwrap();
+        if config.group_size == 32 {
+            writeln!(out, "    .reg .f32 %f_pbs, %f_pbs1, %f_pbs2, %f_pbs3;").unwrap();
+        } else if config.group_size == 64 {
+            writeln!(out, "    .reg .f32 %f_pbs, %f_pbs1;").unwrap();
+        } else {
+            writeln!(out, "    .reg .f32 %f_pbs;").unwrap();
+        }
     } else {
         writeln!(out, "    .reg .b32 %r_pb0;").unwrap();
         writeln!(out, "    .reg .f32 %f_pbs;").unwrap();
@@ -2861,19 +2874,108 @@ fn emit_skinny_nt_4k_store_b_half4(
     }
 }
 
-/// Emits `k = 5..7` (`192` FMAs = 12 chunks) for 8-warp 4-way Split-K-in-CTA NT skinny `32x128x32`,
-/// spreading `4` `A` `STS` + scale `shfl.sync.bfly.b32` (`kh=0 -> kh=1`) + `16` `lop3` dequants +
-/// `16` `B` `STS` across `k=5..7` reusing dead `%fpa0..3` (`0` extra regs!), finishing final `B`
-/// `STS` `64` FMAs (`48` FMAs after `k=7 c0`) before `bar.sync 0`.
-fn emit_skinny_nt_4k_k5_k7_with_commit(out: &mut String, config: &GemmQ4Config) {
+/// Emits SMEM stores of 2 dequantized floats (`pair in 0..2`) for half `half in 0..2` of word
+/// `word_idx in 0..2` of 8-warp 4-way Split-K-in-CTA NT skinny `32x128x32`.
+fn emit_skinny_nt_4k_store_b_pair(
+    out: &mut String,
+    config: &GemmQ4Config,
+    word_idx: u32,
+    half: u32,
+    pair: u32,
+    regs: [&str; 4],
+    guarded: bool,
+) {
+    let bs_stride = config.bs_f32_stride();
+    let pred = if guarded { "@%p_has_next " } else { "" };
+    let k_base = word_idx * 8 + half * 4 + pair * 2;
+    for j in 0..2u32 {
+        writeln!(
+            out,
+            "    {pred}st.shared.f32 [%r_wr_b + {}], {};",
+            (k_base + j) * bs_stride * 4,
+            regs[(pair * 2 + j) as usize]
+        )
+        .unwrap();
+    }
+}
+
+/// Transposes 2-tile (`64K`) B nibble words between adjacent lanes `kh=0` (even) and `kh=1` (odd):
+/// - Before: `kh=0` holds `{A0, A1, A2, A3}` (sub-tile 0), `kh=1` holds `{B0, B1, B2, B3}` (sub-tile 1)
+/// - After:  `kh=0` holds `{A0, A1, B0, B1}`, `kh=1` holds `{A2, A3, B2, B3}`
+///
+/// Also handles the single-tile tail (`kh=0` loaded `{A0..A3}`, `kh=1` skipped load): `kh=1`
+/// receives `{A2, A3}` into `(%r_pb0, %r_pb1)`. Requires `kh1_pred` to equal `(tid & 1) != 0`.
+fn emit_skinny_nt_4k_b_transpose(out: &mut String, kh1_pred: &str) {
+    writeln!(out, "    selp.b32 %r_t1, %r_pb0, %r_pb2, {kh1_pred};").unwrap();
+    writeln!(out, "    selp.b32 %r_t2, %r_pb1, %r_pb3, {kh1_pred};").unwrap();
+    writeln!(
+        out,
+        "    shfl.sync.bfly.b32 %r_t3, %r_t1, 1, 0x1f, 0xffffffff;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    shfl.sync.bfly.b32 %r_t4, %r_t2, 1, 0x1f, 0xffffffff;"
+    )
+    .unwrap();
+    writeln!(out, "    @!{kh1_pred} mov.b32 %r_pb2, %r_t3;").unwrap();
+    writeln!(out, "    @{kh1_pred} mov.b32 %r_pb0, %r_t3;").unwrap();
+    writeln!(out, "    @!{kh1_pred} mov.b32 %r_pb3, %r_t4;").unwrap();
+    writeln!(out, "    @{kh1_pred} mov.b32 %r_pb1, %r_t4;").unwrap();
+}
+
+/// Emits all 8 unrolled K-steps (`k = 0..7`, `512` FMAs) for 8-warp 4-way Split-K-in-CTA NT
+/// skinny `32x128x32`, spreading the `4` `A` `STS` + scale/B `shfl.sync.bfly.b32` + `16` `lop3`
+/// dequants + `16` `B` `STS` evenly across `k = 1..7` (`<= 18` LSU cyc per `k=1..6`, `8` LSU cyc
+/// in `k=7`, `44 <= 48` LSU cyc across `k=5..7`, `0` extra regs via dead `%fpa0..3`).
+fn emit_skinny_nt_4k_k0_k7_with_commit(out: &mut String, config: &GemmQ4Config) {
     let as_stride = config.as_stride();
     let bs_stride = config.bs_f32_stride();
     let fpa = ["%fpa0", "%fpa1", "%fpa2", "%fpa3"];
 
-    // === k = 5 (cur = 1, fa_off = 8, fb_off = 8; preload k = 6 into nxt = 0) ===
-    // Chunk 0 (i=0..1): LDS A[6,g0] + STS A (%fpa0..3 -> dead!) + uniform scale shfl bfly(1)
-    emit_warp_lds_a(out, "%r_cur_a", 0, 0, 6, as_stride);
-    for c in 0..4u32 {
+    let emit_fmas = |out: &mut String, cur: u32, i_start: u32, i_end: u32| {
+        let base = cur * 8;
+        for i in i_start..i_end {
+            for j in 0..8u32 {
+                let c_idx = i * 8 + j;
+                writeln!(
+                    out,
+                    "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
+                    base + i,
+                    base + j
+                )
+                .unwrap();
+            }
+        }
+    };
+
+    // === k = 0 (cur = 0, preload k = 1): pure FMA + 4 LDS.128 (16 LSU cyc, 256 SM cyc after LDGs) ===
+    emit_k_step_interleaved(
+        out,
+        "%r_cur_a",
+        "%r_cur_bq",
+        0,
+        1,
+        Some(1),
+        as_stride,
+        bs_stride,
+    );
+
+    // === k = 1 (cur = 1, preload k = 2): pure FMA + 4 LDS.128 (16 LSU cyc, 512 SM cyc after LDGs) ===
+    emit_k_step_interleaved(
+        out,
+        "%r_cur_a",
+        "%r_cur_bq",
+        1,
+        0,
+        Some(2),
+        as_stride,
+        bs_stride,
+    );
+
+    // === k = 2 (cur = 0, preload k = 3): 4 LDS.128 + 2 A STS in c0 (18 LSU cyc, 512 SM cyc after LDG A) ===
+    emit_warp_lds_a(out, "%r_cur_a", 1, 0, 3, as_stride);
+    for c in 0..2u32 {
         writeln!(
             out,
             "    @%p_has_next st.shared.f32 [%r_wr_a + {}], %fpa{c};",
@@ -2881,6 +2983,34 @@ fn emit_skinny_nt_4k_k5_k7_with_commit(out: &mut String, config: &GemmQ4Config) 
         )
         .unwrap();
     }
+    emit_fmas(out, 0, 0, 2);
+    emit_warp_lds_b(out, "%r_cur_bq", 1, 0, 3, bs_stride);
+    emit_fmas(out, 0, 2, 4);
+    emit_warp_lds_a(out, "%r_cur_a", 1, 1, 3, as_stride);
+    emit_fmas(out, 0, 4, 6);
+    emit_warp_lds_b(out, "%r_cur_bq", 1, 1, 3, bs_stride);
+    emit_fmas(out, 0, 6, 8);
+
+    // === k = 3 (cur = 1, preload k = 4): 4 LDS.128 + 2 A STS in c0 (18 LSU cyc -> %fpa0..3 dead!) ===
+    emit_warp_lds_a(out, "%r_cur_a", 0, 0, 4, as_stride);
+    for c in 2..4u32 {
+        writeln!(
+            out,
+            "    @%p_has_next st.shared.f32 [%r_wr_a + {}], %fpa{c};",
+            c * as_stride * 4
+        )
+        .unwrap();
+    }
+    emit_fmas(out, 1, 0, 2);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 0, 4, bs_stride);
+    emit_fmas(out, 1, 2, 4);
+    emit_warp_lds_a(out, "%r_cur_a", 0, 1, 4, as_stride);
+    emit_fmas(out, 1, 4, 6);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 1, 4, bs_stride);
+    emit_fmas(out, 1, 6, 8);
+
+    // === k = 4 (cur = 0, preload k = 5): scale/B shfl (1024 SM cyc after LDG B!) + dequant w0.lo + 2 B STS (18 LSU cyc) ===
+    emit_warp_lds_a(out, "%r_cur_a", 1, 0, 5, as_stride);
     writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
     writeln!(out, "    and.b32 %r_t0, %r_t0, 1;").unwrap();
     writeln!(out, "    setp.ne.u32 %p0, %r_t0, 0;").unwrap();
@@ -2891,125 +3021,58 @@ fn emit_skinny_nt_4k_k5_k7_with_commit(out: &mut String, config: &GemmQ4Config) 
     )
     .unwrap();
     writeln!(out, "    @%p0 mov.b32 %f_pbs, %r_t2;").unwrap();
-    for i in 0..2u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(
-                out,
-                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                8 + i,
-                8 + j
-            )
-            .unwrap();
-        }
-    }
+    writeln!(out, "    and.pred %p1, %p_has_next, %p_b_cached;").unwrap();
+    writeln!(out, "    @!%p1 bra SKNT_SKIP_B_TRANSPOSE;").unwrap();
+    emit_skinny_nt_4k_b_transpose(out, "%p0");
+    writeln!(out, "SKNT_SKIP_B_TRANSPOSE:").unwrap();
+    emit_fmas(out, 0, 0, 2);
 
-    // Chunk 1 (i=2..3): LDS B[6,g0] + dequant w0.lo -> %fpa0..3
-    emit_warp_lds_b(out, "%r_cur_bq", 0, 0, 6, bs_stride);
+    emit_warp_lds_b(out, "%r_cur_bq", 1, 0, 5, bs_stride);
     emit_lop3_dequant_4_to(out, "%r_pb0", "%f_pbs", fpa);
-    for i in 2..4u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(
-                out,
-                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                8 + i,
-                8 + j
-            )
-            .unwrap();
-        }
-    }
+    emit_fmas(out, 0, 2, 4);
 
-    // Chunk 2 (i=4..5): LDS A[6,g1] + STS B w0.lo
-    emit_warp_lds_a(out, "%r_cur_a", 0, 1, 6, as_stride);
-    emit_skinny_nt_4k_store_b_half4(out, config, 0, 0, fpa, true);
-    for i in 4..6u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(
-                out,
-                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                8 + i,
-                8 + j
-            )
-            .unwrap();
-        }
-    }
+    emit_warp_lds_a(out, "%r_cur_a", 1, 1, 5, as_stride);
+    emit_skinny_nt_4k_store_b_pair(out, config, 0, 0, 0, fpa, true);
+    emit_fmas(out, 0, 4, 6);
 
-    // Chunk 3 (i=6..7): LDS B[6,g1] + dequant w0.hi -> %fpa0..3
-    emit_warp_lds_b(out, "%r_cur_bq", 0, 1, 6, bs_stride);
+    emit_warp_lds_b(out, "%r_cur_bq", 1, 1, 5, bs_stride);
+    emit_fmas(out, 0, 6, 8);
+
+    // === k = 5 (cur = 1, preload k = 6): 4 LDS.128 + 2 B STS w0.lo[2..3] + dequant w0.hi (18 LSU cyc) ===
+    emit_warp_lds_a(out, "%r_cur_a", 0, 0, 6, as_stride);
+    emit_skinny_nt_4k_store_b_pair(out, config, 0, 0, 1, fpa, true);
+    emit_fmas(out, 1, 0, 2);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 0, 6, bs_stride);
     writeln!(out, "    shr.b32 %r_t0, %r_pb0, 16;").unwrap();
     emit_lop3_dequant_4_to(out, "%r_t0", "%f_pbs", fpa);
-    for i in 6..8u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(
-                out,
-                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                8 + i,
-                8 + j
-            )
-            .unwrap();
-        }
-    }
+    emit_fmas(out, 1, 2, 4);
+    emit_warp_lds_a(out, "%r_cur_a", 0, 1, 6, as_stride);
+    emit_fmas(out, 1, 4, 6);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 1, 6, bs_stride);
+    emit_fmas(out, 1, 6, 8);
 
-    // === k = 6 (cur = 0, fa_off = 0, fb_off = 0; preload k = 7 into nxt = 1) ===
-    // Chunk 0 (i=0..1): LDS A[7,g0] + STS B w0.hi
+    // === k = 6 (cur = 0, preload k = 7): 4 LDS.128 + 4 B STS w0.hi + dequant w1.lo (20 LSU cyc) ===
     emit_warp_lds_a(out, "%r_cur_a", 1, 0, 7, as_stride);
-    emit_skinny_nt_4k_store_b_half4(out, config, 0, 1, fpa, true);
-    for i in 0..2u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(out, "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};").unwrap();
-        }
-    }
-
-    // Chunk 1 (i=2..3): LDS B[7,g0] + dequant w1.lo -> %fpa0..3
+    emit_skinny_nt_4k_store_b_pair(out, config, 0, 1, 0, fpa, true);
+    emit_fmas(out, 0, 0, 2);
     emit_warp_lds_b(out, "%r_cur_bq", 1, 0, 7, bs_stride);
-    emit_lop3_dequant_4_to(out, "%r_pb1", "%f_pbs", fpa);
-    for i in 2..4u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(out, "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};").unwrap();
-        }
-    }
-
-    // Chunk 2 (i=4..5): LDS A[7,g1] + STS B w1.lo
+    emit_skinny_nt_4k_store_b_pair(out, config, 0, 1, 1, fpa, true);
+    emit_fmas(out, 0, 2, 4);
     emit_warp_lds_a(out, "%r_cur_a", 1, 1, 7, as_stride);
-    emit_skinny_nt_4k_store_b_half4(out, config, 1, 0, fpa, true);
-    for i in 4..6u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(out, "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};").unwrap();
-        }
-    }
-
-    // Chunk 3 (i=6..7): LDS B[7,g1] + dequant w1.hi -> %fpa0..3
+    emit_lop3_dequant_4_to(out, "%r_pb1", "%f_pbs", fpa);
+    emit_fmas(out, 0, 4, 6);
     emit_warp_lds_b(out, "%r_cur_bq", 1, 1, 7, bs_stride);
+    emit_fmas(out, 0, 6, 8);
+
+    // === k = 7 (cur = 1, 0 LDS.128!): 4 B STS w1.lo + dequant w1.hi + 4 B STS w1.hi (8 LSU cyc) ===
+    // k=5..7 total: 18 + 20 + 8 = 46 <= 48 LSU cyc; 48 FMAs (192 SM cyc) remain before bar.sync 0!
+    emit_skinny_nt_4k_store_b_half4(out, config, 1, 0, fpa, true);
     writeln!(out, "    shr.b32 %r_t0, %r_pb1, 16;").unwrap();
     emit_lop3_dequant_4_to(out, "%r_t0", "%f_pbs", fpa);
-    for i in 6..8u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(out, "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};").unwrap();
-        }
-    }
+    emit_fmas(out, 1, 0, 2);
 
-    // === k = 7 (cur = 1, fa_off = 8, fb_off = 8; zero LDS!) ===
-    // Chunk 0 (i=0..1): final STS B w1.hi, followed by 64 FMAs (48 FMAs in chunks 1..3) before bar.sync 0!
     emit_skinny_nt_4k_store_b_half4(out, config, 1, 1, fpa, true);
-    for i in 0..8u32 {
-        for j in 0..8u32 {
-            let c_idx = i * 8 + j;
-            writeln!(
-                out,
-                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                8 + i,
-                8 + j
-            )
-            .unwrap();
-        }
-    }
+    emit_fmas(out, 1, 2, 8);
 }
 
 /// Emits SMEM stores of 4 dequantized floats (`regs[0..4]`) for half `half in 0..2` of word
@@ -3330,47 +3393,195 @@ fn emit_fast_load_b(
     out: &mut String,
     config: &GemmQ4Config,
     advance: bool,
-    stream_k: bool,
-    smem_tail_off: u32,
+    use_k_slice: bool,
 ) {
     let gs = config.group_size;
     if config.uses_skinny_nt_4k_cta() {
-        // 8-warp Skinny NT 32x128x32: 2 lanes/col x v2.u32 (16B/row) + kh==0 scale (50% fewer scale LDGs!)
+        // 8-warp Skinny NT 32x128x32:
+        // 1) 2-tile (64K = 32B/row) L1-bypass ld.global.cs.v4.u32 pair fetch (0 L1/Tex tags, 2x fewer B LDGs!)
+        //    with exact single-tile tail load (kh==0 only -> 0 OOB) when an odd BK=32 tile remains.
+        // 2) Vectorized scale prefetch: 4-tile ld.global.nc.v4.f32 for g32, 2-scale (4-tile) ld.global.nc.v2.f32
+        //    for g64, and phase-tracked scalar ld.global.nc.f32 for gs >= 128 & unaligned boundaries.
         let gs_ratio = gs / 32;
-        if advance {
-            writeln!(out, "    add.u64 %rd_gb, %rd_gb, 16;").unwrap();
-        }
-        writeln!(
-            out,
-            "    @%p_b0 ld.global.nc.v2.u32 {{%r_pb0, %r_pb1}}, [%rd_gb];"
-        )
-        .unwrap();
-        if advance {
-            if gs_ratio == 1 {
-                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+        if !advance {
+            // Prologue B nibble load: pair if kt_rem >= 1 (>= 2 tiles), else single-tile kh==0 load
+            writeln!(out, "    setp.gt.u32 %p_b_cached, %r_kt_rem, 0;").unwrap();
+            writeln!(out, "    @!%p_b_cached bra SKNT_PRO_B_SINGLE;").unwrap();
+            writeln!(
+                out,
+                "    @%p_b0 ld.global.cs.v4.u32 {{%r_pb0, %r_pb1, %r_pb2, %r_pb3}}, [%rd_gb];"
+            )
+            .unwrap();
+            writeln!(out, "    add.u64 %rd_gb, %rd_gb, 32;").unwrap();
+            writeln!(out, "    bra SKNT_PRO_B_DONE;").unwrap();
+            writeln!(out, "SKNT_PRO_B_SINGLE:").unwrap();
+            writeln!(
+                out,
+                "    @%p_b1 ld.global.cs.v4.u32 {{%r_pb0, %r_pb1, %r_pb2, %r_pb3}}, [%rd_gb];"
+            )
+            .unwrap();
+            writeln!(out, "SKNT_PRO_B_DONE:").unwrap();
+
+            // Prologue scale load
+            if gs == 32 {
+                if use_k_slice {
+                    writeln!(out, "    shr.u32 %r_t0, %r_kstart, 5;").unwrap();
+                    writeln!(out, "    and.b32 %r_t0, %r_t0, 3;").unwrap();
+                    writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+                    writeln!(out, "    sub.s32 %r_s_rem, %r_t0, 4;").unwrap();
+                    writeln!(out, "    @%p0 mov.s32 %r_s_rem, 0;").unwrap();
+                } else {
+                    writeln!(out, "    mov.s32 %r_s_rem, 0;").unwrap();
+                }
+                writeln!(out, "    setp.eq.and.s32 %p0, %r_s_rem, 0, %p_bs_vec;").unwrap();
+                writeln!(out, "    @!%p0 bra SKNT_PRO_S32_SCALAR;").unwrap();
+                writeln!(
+                    out,
+                    "    @%p_b1 ld.global.nc.v4.f32 {{%f_pbs, %f_pbs1, %f_pbs2, %f_pbs3}}, [%rd_gbs];"
+                )
+                .unwrap();
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 16;").unwrap();
+                writeln!(out, "    mov.s32 %r_s_rem, 3;").unwrap();
+                writeln!(out, "    bra SKNT_PRO_S_DONE;").unwrap();
+                writeln!(out, "SKNT_PRO_S32_SCALAR:").unwrap();
                 writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
-            } else {
-                if stream_k {
-                    // Stream-K chunk_k=32 can split inside gs>32: next_tile = (kend / 32) - kt_rem
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                writeln!(out, "    @%p_bs_vec add.s32 %r_s_rem, %r_s_rem, 1;").unwrap();
+                writeln!(out, "SKNT_PRO_S_DONE:").unwrap();
+            } else if gs == 64 {
+                if use_k_slice {
+                    writeln!(out, "    shr.u32 %r_t0, %r_kstart, 5;").unwrap();
+                    writeln!(out, "    and.b32 %r_t0, %r_t0, 3;").unwrap();
+                    writeln!(out, "    and.b32 %r_t1, %r_t0, 2;").unwrap();
+                    writeln!(out, "    setp.eq.and.u32 %p0, %r_t1, 0, %p_bs_vec;").unwrap();
+                    writeln!(out, "    @!%p0 bra SKNT_PRO_S64_SCALAR;").unwrap();
                     writeln!(
                         out,
-                        "    ld.shared.u32 %r_t0, [smem + {}];",
-                        smem_tail_off + 24
+                        "    @%p_b1 ld.global.nc.v2.f32 {{%f_pbs, %f_pbs1}}, [%rd_gbs];"
                     )
                     .unwrap();
-                    writeln!(out, "    shr.u32 %r_t0, %r_t0, 5;").unwrap();
-                    writeln!(out, "    sub.u32 %r_t0, %r_t0, %r_kt_rem;").unwrap();
-                    emit_rem_u32(out, "%r_t0", gs_ratio, "%r_t0");
+                    writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 8;").unwrap();
+                    writeln!(out, "    mov.s32 %r_s_rem, 3;").unwrap();
+                    writeln!(out, "    sub.s32 %r_s_rem, %r_s_rem, %r_t0;").unwrap();
+                    writeln!(out, "    bra SKNT_PRO_S_DONE;").unwrap();
+                    writeln!(out, "SKNT_PRO_S64_SCALAR:").unwrap();
+                    writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+                    writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                    writeln!(out, "    and.b32 %r_t1, %r_t0, 1;").unwrap();
+                    writeln!(out, "    mov.s32 %r_s_rem, 1;").unwrap();
+                    writeln!(out, "    sub.s32 %r_s_rem, %r_s_rem, %r_t1;").unwrap();
+                    writeln!(out, "SKNT_PRO_S_DONE:").unwrap();
                 } else {
-                    emit_rem_u32(out, "%r_kt_rem", gs_ratio, "%r_t0");
+                    writeln!(out, "    @!%p_bs_vec bra SKNT_PRO_S64_SCALAR;").unwrap();
+                    writeln!(
+                        out,
+                        "    @%p_b1 ld.global.nc.v2.f32 {{%f_pbs, %f_pbs1}}, [%rd_gbs];"
+                    )
+                    .unwrap();
+                    writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 8;").unwrap();
+                    writeln!(out, "    mov.s32 %r_s_rem, 3;").unwrap();
+                    writeln!(out, "    bra SKNT_PRO_S_DONE;").unwrap();
+                    writeln!(out, "SKNT_PRO_S64_SCALAR:").unwrap();
+                    writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+                    writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                    writeln!(out, "    mov.s32 %r_s_rem, 1;").unwrap();
+                    writeln!(out, "SKNT_PRO_S_DONE:").unwrap();
                 }
-                writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
-                writeln!(out, "    @%p0 add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
-                writeln!(out, "    and.pred %p0, %p0, %p_b1;").unwrap();
-                writeln!(out, "    @%p0 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+            } else {
+                writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                if use_k_slice {
+                    writeln!(out, "    shr.u32 %r_t0, %r_kstart, 5;").unwrap();
+                    emit_rem_u32(out, "%r_t0", gs_ratio, "%r_t0");
+                    writeln!(out, "    mov.s32 %r_s_rem, {};", gs_ratio - 1).unwrap();
+                    writeln!(out, "    sub.s32 %r_s_rem, %r_s_rem, %r_t0;").unwrap();
+                } else {
+                    writeln!(out, "    mov.s32 %r_s_rem, {};", gs_ratio - 1).unwrap();
+                }
             }
         } else {
-            writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+            // Main-loop B nibble prefetch: consume cached sub-tile 1 or issue next 2-tile pair / 1-tile tail
+            writeln!(out, "    @!%p_b_cached bra SKNT_B_LOAD;").unwrap();
+            writeln!(out, "    mov.b32 %r_pb0, %r_pb2;").unwrap();
+            writeln!(out, "    mov.b32 %r_pb1, %r_pb3;").unwrap();
+            writeln!(out, "    setp.eq.u32 %p_b_cached, %r_kt_rem, 0;").unwrap();
+            writeln!(out, "    bra SKNT_B_DONE;").unwrap();
+            writeln!(out, "SKNT_B_LOAD:").unwrap();
+            writeln!(out, "    setp.ge.u32 %p0, %r_kt_rem, 2;").unwrap();
+            writeln!(out, "    @!%p0 bra SKNT_B_SINGLE;").unwrap();
+            writeln!(
+                out,
+                "    @%p_b0 ld.global.cs.v4.u32 {{%r_pb0, %r_pb1, %r_pb2, %r_pb3}}, [%rd_gb];"
+            )
+            .unwrap();
+            writeln!(out, "    add.u64 %rd_gb, %rd_gb, 32;").unwrap();
+            writeln!(out, "    bra SKNT_B_MARK_SHFL;").unwrap();
+            writeln!(out, "SKNT_B_SINGLE:").unwrap();
+            writeln!(
+                out,
+                "    @%p_b1 ld.global.cs.v4.u32 {{%r_pb0, %r_pb1, %r_pb2, %r_pb3}}, [%rd_gb];"
+            )
+            .unwrap();
+            writeln!(out, "SKNT_B_MARK_SHFL:").unwrap();
+            writeln!(out, "    setp.gt.u32 %p_b_cached, %r_kt_rem, 0;").unwrap();
+            writeln!(out, "SKNT_B_DONE:").unwrap();
+
+            // Main-loop scale prefetch
+            if gs == 32 {
+                writeln!(out, "    setp.gt.s32 %p0, %r_s_rem, 0;").unwrap();
+                writeln!(out, "    @!%p0 bra SKNT_S32_LOAD;").unwrap();
+                writeln!(out, "    mov.f32 %f_pbs, %f_pbs1;").unwrap();
+                writeln!(out, "    mov.f32 %f_pbs1, %f_pbs2;").unwrap();
+                writeln!(out, "    mov.f32 %f_pbs2, %f_pbs3;").unwrap();
+                writeln!(out, "    sub.s32 %r_s_rem, %r_s_rem, 1;").unwrap();
+                writeln!(out, "    bra SKNT_S_DONE;").unwrap();
+                writeln!(out, "SKNT_S32_LOAD:").unwrap();
+                writeln!(out, "    setp.eq.and.s32 %p0, %r_s_rem, 0, %p_bs_vec;").unwrap();
+                writeln!(out, "    @!%p0 bra SKNT_S32_SCALAR;").unwrap();
+                writeln!(
+                    out,
+                    "    @%p_b1 ld.global.nc.v4.f32 {{%f_pbs, %f_pbs1, %f_pbs2, %f_pbs3}}, [%rd_gbs];"
+                )
+                .unwrap();
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 16;").unwrap();
+                writeln!(out, "    mov.s32 %r_s_rem, 3;").unwrap();
+                writeln!(out, "    bra SKNT_S_DONE;").unwrap();
+                writeln!(out, "SKNT_S32_SCALAR:").unwrap();
+                writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                writeln!(out, "    @%p_bs_vec add.s32 %r_s_rem, %r_s_rem, 1;").unwrap();
+                writeln!(out, "SKNT_S_DONE:").unwrap();
+            } else if gs == 64 {
+                writeln!(out, "    setp.gt.s32 %p0, %r_s_rem, 0;").unwrap();
+                writeln!(out, "    @!%p0 bra SKNT_S64_LOAD;").unwrap();
+                writeln!(out, "    setp.eq.s32 %p0, %r_s_rem, 2;").unwrap();
+                writeln!(out, "    @%p0 mov.f32 %f_pbs, %f_pbs1;").unwrap();
+                writeln!(out, "    sub.s32 %r_s_rem, %r_s_rem, 1;").unwrap();
+                writeln!(out, "    bra SKNT_S_DONE;").unwrap();
+                writeln!(out, "SKNT_S64_LOAD:").unwrap();
+                writeln!(out, "    @!%p_bs_vec bra SKNT_S64_SCALAR;").unwrap();
+                writeln!(
+                    out,
+                    "    @%p_b1 ld.global.nc.v2.f32 {{%f_pbs, %f_pbs1}}, [%rd_gbs];"
+                )
+                .unwrap();
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 8;").unwrap();
+                writeln!(out, "    mov.s32 %r_s_rem, 3;").unwrap();
+                writeln!(out, "    bra SKNT_S_DONE;").unwrap();
+                writeln!(out, "SKNT_S64_SCALAR:").unwrap();
+                writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                writeln!(out, "    mov.s32 %r_s_rem, 1;").unwrap();
+                writeln!(out, "SKNT_S_DONE:").unwrap();
+            } else {
+                writeln!(out, "    setp.eq.s32 %p0, %r_s_rem, 0;").unwrap();
+                writeln!(out, "    @!%p0 sub.s32 %r_s_rem, %r_s_rem, 1;").unwrap();
+                writeln!(out, "    @!%p0 bra SKNT_S_DONE;").unwrap();
+                writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                writeln!(out, "    mov.s32 %r_s_rem, {};", gs_ratio - 1).unwrap();
+                writeln!(out, "SKNT_S_DONE:").unwrap();
+            }
         }
     } else if config.transpose_rhs {
         let gs_ratio = gs / config.bk;
@@ -3421,7 +3632,7 @@ fn emit_fast_commit_ab(out: &mut String, config: &GemmQ4Config) {
     let bs_stride = config.bs_f32_stride();
 
     if config.uses_skinny_nt_4k_cta() {
-        // 8-warp Skinny NT 32x128x32 prologue commit: store A (%fpa0..3), shfl scale, dequant 2 B words
+        // 8-warp Skinny NT 32x128x32 prologue commit: store A (%fpa0..3), shfl scale & B nibbles, dequant 2 B words
         let fb03 = ["%fb0", "%fb1", "%fb2", "%fb3"];
         for c in 0..4u32 {
             writeln!(
@@ -3441,6 +3652,7 @@ fn emit_fast_commit_ab(out: &mut String, config: &GemmQ4Config) {
         )
         .unwrap();
         writeln!(out, "    @%p0 mov.b32 %f_pbs, %r_t2;").unwrap();
+        emit_skinny_nt_4k_b_transpose(out, "%p0");
 
         emit_lop3_dequant_4_to(out, "%r_pb0", "%f_pbs", fb03);
         emit_skinny_nt_4k_store_b_half4(out, config, 0, 0, fb03, false);
@@ -3613,14 +3825,14 @@ fn emit_fast_path(
     writeln!(out, "    mad.lo.u64 %rd_bq, %rd_bz, %rd_tmp, %rd_bq;").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_bs, %rd_bz, %rd_tmp, %rd_bs;").unwrap();
 
-    // Check alignment: ptr_a % 16 == 0, ld_a % 4 == 0, ptr_bq % (8 for Skinny NT v2.u32 else 4) == 0,
+    // Check alignment: ptr_a % 16 == 0, ld_a % 4 == 0, ptr_bq % (16 for Skinny NT v4.u32 else 4) == 0,
     // K (or klen) >= BK, and (NT: K % gs == 0) or (NN: N % gs == 0, where gs >= 8 is pow2).
     let ld_a_reg = if config.transpose_lhs { "%r_m" } else { "%r_k" };
     writeln!(out, "    and.b64 %rd_tmp, %rd_a, 15;").unwrap();
     writeln!(out, "    setp.eq.u64 %p0, %rd_tmp, 0;").unwrap();
     writeln!(out, "    and.b32 %r_t0, {ld_a_reg}, 3;").unwrap();
     writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
-    let bq_align_mask = if skinny_nt4k { 7u32 } else { 3u32 };
+    let bq_align_mask = if skinny_nt4k { 15u32 } else { 3u32 };
     writeln!(out, "    and.b64 %rd_tmp, %rd_bq, {bq_align_mask};").unwrap();
     writeln!(out, "    setp.eq.and.u64 %p0, %rd_tmp, 0, %p0;").unwrap();
     if config.transpose_rhs {
@@ -3829,7 +4041,7 @@ fn emit_fast_path(
 
     // Setup B hoisted global & SMEM write pointers
     if skinny_nt4k {
-        // 2 lanes/col x v2.u32 (16B/row, 16 rows/warp), kh==0 scale (%p_b1), swizzle n ^ 16 for kh==1
+        // 2 lanes/col x v4.u32 (32B/row = 2 BK=32 tiles, 16 rows/warp), kh==0 scale (%p_b1), swizzle n ^ 16 for kh==1
         writeln!(out, "    shr.u32 %r_t0, %r_tid, 1;").unwrap(); // n_local (0..127)
         writeln!(out, "    and.b32 %r_t1, %r_tid, 1;").unwrap(); // kh (0..1)
         writeln!(out, "    shl.b32 %r_t4, %r_t1, 4;").unwrap(); // 16 iff kh==1 else 0
@@ -3844,7 +4056,7 @@ fn emit_fast_path(
         writeln!(out, "    setp.lt.u32 %p_b0, %r_t0, %r_n;").unwrap();
         writeln!(out, "    setp.eq.and.u32 %p_b1, %r_t1, 0, %p_b0;").unwrap(); // kh == 0 && col < N
         writeln!(out, "    shr.u32 %r_t2, %r_k, 1;").unwrap(); // K / 2 bytes per row
-        writeln!(out, "    shl.b32 %r_t3, %r_t1, 3;").unwrap(); // kh * 8 bytes
+        writeln!(out, "    shl.b32 %r_t3, %r_t1, 4;").unwrap(); // kh * 16 bytes (sub-tile 0 / sub-tile 1)
         if use_k_slice {
             writeln!(out, "    shr.u32 %r_t4, %r_kstart, 1;").unwrap();
             writeln!(out, "    add.u32 %r_t3, %r_t3, %r_t4;").unwrap();
@@ -3863,6 +4075,14 @@ fn emit_fast_path(
         }
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
         writeln!(out, "    add.u64 %rd_gbs, %rd_bs, %rd_elem;").unwrap();
+
+        if gs == 32 || gs == 64 {
+            let bs_align_mask = if gs == 32 { 15u32 } else { 7u32 };
+            writeln!(out, "    and.b64 %rd_tmp, %rd_bs, {bs_align_mask};").unwrap();
+            writeln!(out, "    setp.eq.u64 %p_bs_vec, %rd_tmp, 0;").unwrap();
+            writeln!(out, "    and.b32 %r_t0, %r_k, 127;").unwrap();
+            writeln!(out, "    setp.eq.and.u32 %p_bs_vec, %r_t0, 0, %p_bs_vec;").unwrap();
+        }
     } else if config.transpose_rhs {
         // NT B[N, K]: n_local = tid & (BN-1), k_half = tid >> log2(BN) (0..1)
         let n_mask = bn - 1;
@@ -3932,6 +4152,17 @@ fn emit_fast_path(
     // === PROLOGUE: Load tile 0 -> dequantize -> SMEM stage 0 ===
     writeln!(out, "\n    // Fast prologue: tile 0 -> cooperative lop3 dequant -> SMEM stage 0")
         .unwrap();
+    let bk_shift = bk.trailing_zeros();
+    if skinny_nt4k {
+        // Compute remaining tiles before prologue so 2-tile B prefetch knows if total_tiles >= 2
+        if use_k_slice {
+            writeln!(out, "    sub.u32 %r_t0, %r_kend, %r_kstart;").unwrap();
+            writeln!(out, "    shr.u32 %r_kt_rem, %r_t0, {bk_shift};").unwrap();
+        } else {
+            writeln!(out, "    shr.u32 %r_kt_rem, %r_k, {bk_shift};").unwrap();
+        }
+        writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
+    }
     let fpa_count = if tiny || skinny_splitk { 4u32 } else { 8u32 };
     for c in 0..fpa_count {
         writeln!(out, "    mov.f32 %fpa{c}, 0f00000000;").unwrap();
@@ -3941,12 +4172,23 @@ fn emit_fast_path(
     if skinny_splitk {
         writeln!(out, "    mov.b32 %r_pb1, 0x88888888;").unwrap();
     }
+    if skinny_nt4k {
+        writeln!(out, "    mov.b32 %r_pb2, 0x88888888;").unwrap();
+        writeln!(out, "    mov.b32 %r_pb3, 0x88888888;").unwrap();
+        if gs == 32 {
+            writeln!(out, "    mov.f32 %f_pbs1, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %f_pbs2, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %f_pbs3, 0f00000000;").unwrap();
+        } else if gs == 64 {
+            writeln!(out, "    mov.f32 %f_pbs1, 0f00000000;").unwrap();
+        }
+    }
     if skinny_nn2k {
         writeln!(out, "    mov.f32 %f_pbs1, 0f00000000;").unwrap();
     }
 
     emit_fast_load_a(out, config);
-    emit_fast_load_b(out, config, false, stream_k, smem_tail_off);
+    emit_fast_load_b(out, config, false, use_k_slice);
     emit_fast_commit_ab(out, config);
 
     writeln!(out, "    add.u32 %r_wr_a, %r_wr_a, {stage_bytes};").unwrap();
@@ -3966,14 +4208,15 @@ fn emit_fast_path(
     }
 
     // Remaining full tiles after tile 0: kt_rem = (klen / BK) - 1
-    let bk_shift = bk.trailing_zeros();
-    if use_k_slice {
-        writeln!(out, "    sub.u32 %r_t0, %r_kend, %r_kstart;").unwrap();
-        writeln!(out, "    shr.u32 %r_kt_rem, %r_t0, {bk_shift};").unwrap();
-    } else {
-        writeln!(out, "    shr.u32 %r_kt_rem, %r_k, {bk_shift};").unwrap();
+    if !skinny_nt4k {
+        if use_k_slice {
+            writeln!(out, "    sub.u32 %r_t0, %r_kend, %r_kstart;").unwrap();
+            writeln!(out, "    shr.u32 %r_kt_rem, %r_t0, {bk_shift};").unwrap();
+        } else {
+            writeln!(out, "    shr.u32 %r_kt_rem, %r_k, {bk_shift};").unwrap();
+        }
+        writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
     }
-    writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
 
     // === MAIN K-LOOP ===
     let rewind_a = inner_pairs * 2 * as_stride * 4;
@@ -3982,27 +4225,13 @@ fn emit_fast_path(
     writeln!(out, "    setp.gt.u32 %p_has_next, %r_kt_rem, 0;").unwrap();
     writeln!(out, "    @!%p_has_next bra FAST_SKIP_PREFETCH;").unwrap();
     emit_fast_load_a(out, config);
-    emit_fast_load_b(out, config, true, stream_k, smem_tail_off);
+    emit_fast_load_b(out, config, true, use_k_slice);
     writeln!(out, "FAST_SKIP_PREFETCH:").unwrap();
 
     if skinny_nt4k {
         // Fully unrolled 8 K-steps (k_rel = 0..7 = 512 FMAs) for 8-warp Skinny NT 32x128x32:
-        // k = 0..4 pure FMA+LDS (320 FMAs hide LDGs); k = 5..7 overlaps A STS + scale shfl + 16 lop3 + 16 B STS!
-        for k_step in 0..5u32 {
-            let cur = k_step & 1;
-            let nxt = cur ^ 1;
-            emit_k_step_interleaved(
-                out,
-                "%r_cur_a",
-                "%r_cur_bq",
-                cur,
-                nxt,
-                Some(k_step + 1),
-                as_stride,
-                bs_stride,
-            );
-        }
-        emit_skinny_nt_4k_k5_k7_with_commit(out, config);
+        // Spreads 4 A STS + scale/B shfl + 16 lop3 + 16 B STS evenly across k=1..7 (<= 18 LSU cyc/step, 44 <= 48 in k=5..7).
+        emit_skinny_nt_4k_k0_k7_with_commit(out, config);
     } else if skinny_nn2k {
         // Fully unrolled 8 K-steps (k_rel = 0..7) for 4-warp Split-K-in-CTA NN 32x128x16:
         // k = 0..5 pure FMA+LDS; k = 6 overlaps A + Word 0 commit (%fpa0..3); k = 7 overlaps Word 1 (%fb0..3)!
@@ -8512,7 +8741,9 @@ mod tests {
                         let s_occ = kernel
                             .variant_occupancy(GemmQ4Variant::Skinny)
                             .expect("skinny occ");
-                        if gs == 32 && target == TargetArch::Sm61 {
+                        if (gs == 32 && target == TargetArch::Sm61)
+                            || (t_rhs && ep == EpilogueKind::None)
+                        {
                             eprintln!(
                                 "[JIT] skinny {mode} g{gs} {ep:?} {target}: regs={s_regs} spills={s_spills} stack={s_stack} smem={s_smem} occ={:.1}%",
                                 s_occ.percent()
@@ -8601,7 +8832,7 @@ mod tests {
                             let sst_stack = sst_st.stack_frame_bytes.unwrap_or(0);
                             let sst_occ =
                                 crate::arch::compute_occupancy(target, sst_t, sst_regs, sst_sm);
-                            if gs == 32 || gs == 128 {
+                            if gs == 32 || gs == 64 || gs == 128 {
                                 eprintln!(
                                     "[JIT] skinny_sk {mode} g{gs} {target}: regs={sst_regs} spills={sst_spills} stack={sst_stack} smem={sst_sm} occ={:.1}%",
                                     sst_occ.percent()
