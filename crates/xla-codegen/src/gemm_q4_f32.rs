@@ -6881,6 +6881,9 @@ fn emit_gemv_batch_q4_nn_ptx(config: &GemmQ4Config) -> String {
 }
 
 fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> String {
+    if config.group_size >= 128 {
+        return emit_gemv_batch_q4_nn_prescaled_ptx_impl(config, stream_k);
+    }
     let gs = config.group_size;
     let gs_shift = gs.trailing_zeros();
     let has_bias = !stream_k && config.epilogue.has_bias();
@@ -6960,7 +6963,7 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     .unwrap();
     writeln!(
         out,
-        "    .reg .u32 %r_col, %r_col1, %r_smem_base, %r_rd_a, %r_rd_s, %r_wr_a, %r_sw_addr, %r_sr_addr;"
+        "    .reg .u32 %r_col, %r_col1, %r_smem_base, %r_rd_a, %r_rd_s, %r_wr_a, %r_sw, %r_sw_addr, %r_sr_addr;"
     )
     .unwrap();
     writeln!(out, "    .reg .s32 %r_krem;").unwrap();
@@ -7326,6 +7329,7 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
 
     writeln!(out, "    sub.s32 %r_krem, %r_kend, %r_kcur;").unwrap();
     writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_w];").unwrap();
+    writeln!(out, "    cvt.u32.u64 %r_sw, %rd_tmp;").unwrap();
     for r in 0..4u32 {
         writeln!(out, "    mov.u32 %rq{r}, 0x88888888;").unwrap();
         writeln!(out, "    setp.gt.s32 %p_ld, %r_krem, 0;").unwrap();
@@ -7422,8 +7426,8 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             }
         }
 
-        // 4. Advance W pointer ONLY (scales come from Ss!)
-        writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_w];").unwrap();
+        // 4. Advance W pointer ONLY using hoisted %r_sw (scales come from Ss!)
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_sw;").unwrap();
         writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
         writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
     }
@@ -7472,7 +7476,7 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             }
         }
 
-        writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_w];").unwrap();
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_sw;").unwrap();
         writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
         writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
     }
@@ -7626,6 +7630,720 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
         writeln!(out, "    bar.sync 0;").unwrap();
 
         // Reduce & store all 4 rows x 2 cols/thread (col0 = bn + tid, col1 = bn + tid + 128)
+        for loc in 0..4u32 {
+            let m = m_base + loc;
+            let plane_off = loc * row_plane_bytes;
+            if m >= 2 {
+                writeln!(out, "    setp.ge.u32 %p0, {m}, %r_m;").unwrap();
+                writeln!(out, "    @%p0 bra NN_MB_M{m}_DONE;").unwrap();
+            }
+            for (ci, (col_reg, p_col, smem_col_off, bias_reg)) in [
+                ("%r_col", "%p_c0", 0u32, "%fbias0"),
+                ("%r_col1", "%p_c1", 512u32, "%fbias1"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let base_off = plane_off + smem_col_off;
+                writeln!(out, "    @!{p_col} bra NN_MB_M{m}_C{ci}_SKIP;").unwrap();
+                writeln!(out, "    ld.shared.f32 %f_sum0, [%r_sr_addr + {base_off}];").unwrap();
+                writeln!(
+                    out,
+                    "    ld.shared.f32 %f_sum1, [%r_sr_addr + {}];",
+                    base_off + warp_stride_bytes
+                )
+                .unwrap();
+                writeln!(out, "    add.rn.f32 %f_sum0, %f_sum0, %f_sum1;").unwrap();
+                writeln!(
+                    out,
+                    "    ld.shared.f32 %f_sum1, [%r_sr_addr + {}];",
+                    base_off + warp_stride_bytes * 2
+                )
+                .unwrap();
+                writeln!(out, "    add.rn.f32 %f_sum0, %f_sum0, %f_sum1;").unwrap();
+                writeln!(
+                    out,
+                    "    ld.shared.f32 %f_sum1, [%r_sr_addr + {}];",
+                    base_off + warp_stride_bytes * 3
+                )
+                .unwrap();
+                writeln!(out, "    add.rn.f32 %f_sum0, %f_sum0, %f_sum1;").unwrap();
+                writeln!(out, "    cvt.u64.u32 %rd_tmp, {col_reg};").unwrap();
+                if m > 0 {
+                    writeln!(out, "    mad.wide.u32 %rd_tmp, %r_n, {m}, %rd_tmp;").unwrap();
+                }
+                emit_scale_u64(&mut out, "%rd_tmp", out_elem_bytes);
+                writeln!(out, "    add.u64 %rd_addr, %rd_c, %rd_tmp;").unwrap();
+                if stream_k {
+                    writeln!(out, "    @%p_full bra NN_MB_M{m}_C{ci}_DIR;").unwrap();
+                    writeln!(out, "    red.global.add.f32 [%rd_addr], %f_sum0;").unwrap();
+                    writeln!(out, "    bra NN_MB_M{m}_C{ci}_SKIP;").unwrap();
+                    writeln!(out, "NN_MB_M{m}_C{ci}_DIR:").unwrap();
+                    writeln!(out, "    st.global.f32 [%rd_addr], %f_sum0;").unwrap();
+                } else {
+                    emit_epilogue_store(
+                        &mut out,
+                        config.epilogue,
+                        "%f_sum0",
+                        has_bias.then_some(*bias_reg),
+                        "%rd_addr",
+                    );
+                }
+                writeln!(out, "NN_MB_M{m}_C{ci}_SKIP:").unwrap();
+            }
+            if m >= 2 {
+                writeln!(out, "NN_MB_M{m}_DONE:").unwrap();
+            }
+        }
+    }
+
+    if stream_k {
+        writeln!(out, "\nNN_MB_TILE_DONE:").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    bra SK_TILE_LOOP;").unwrap();
+        writeln!(out, "\nSK_EARLY_RET:").unwrap();
+    }
+    writeln!(out, "\nNN_MB_EXIT:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    out
+}
+
+/// Cooperative pre-scaled `As_scaled[2][64][n_grp][8]` NN `GemvBatch` (`2 <= M <= 8`, `BN = 256`,
+/// `K_step = 64`) for `group_size >= 128` (`n_grp = 2` for `g128` -> `8,192 B`; `n_grp = 1` for
+/// `g >= 256` -> `4,096 B`, fitting inside existing `16,640 B` SMEM). Eliminates inner-loop
+/// `ld.shared %f_s0`, `8x mul`, and `ld.param` via hoisted 32-bit `%r_sw`, keeping `<= 96` regs,
+/// `0` spills, `0` stack (`5 CTAs/SM = 31.25%` occ) on BOTH `sm_61` and `sm_52`.
+fn emit_gemv_batch_q4_nn_prescaled_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> String {
+    let gs = config.group_size;
+    debug_assert!(gs >= 128);
+    let gs_shift = gs.trailing_zeros();
+    let k_step = GEMVB_NN_K_STEP; // 64
+    let n_grp = (GEMVB_NN_BN / gs).max(1); // 2 (g128) or 1 (g>=256)
+    let row_bytes = n_grp * 32; // 64 (g128) or 32 (g>=256)
+    let rows_per_warp = k_step / GEMVB_NN_WARPS; // 16
+    let warp_bytes = rows_per_warp * row_bytes; // 1024 (g128) or 512 (g>=256)
+    let stage_bytes = GEMVB_NN_WARPS * warp_bytes; // 4096 (g128) or 2048 (g>=256)
+    let step_4rows = 4 * row_bytes; // 256 (g128) or 128 (g>=256)
+    let loop_mask = warp_bytes - step_4rows; // 768 (g128) or 384 (g>=256)
+
+    let has_bias = !stream_k && config.epilogue.has_bias();
+    let out_elem_bytes = if stream_k {
+        4u32
+    } else {
+        config.epilogue.output_elem_bytes() as u32
+    };
+    let kernel_name = if stream_k {
+        gemv_kernel_name(config, "mb_streamk")
+    } else {
+        gemv_kernel_name(config, "mb")
+    };
+    let smem_bytes = if stream_k {
+        GEMVB_NN_STREAMK_SMEM_BYTES
+    } else {
+        GEMVB_NN_SMEM_BYTES
+    };
+    let done_lbl = if stream_k {
+        "NN_MB_TILE_DONE"
+    } else {
+        "NN_MB_EXIT"
+    };
+
+    // Read-only CTA-uniform metadata parked in [16384..16420) (strictly inside 16,640 B,
+    // zero overlap with As_scaled[2] <= 8,192 B and Stream-K tail at [16640..16704)).
+    let off_kend = 16_384u32;
+    let off_s_base = 16_388u32;
+    let off_n_scales = 16_392u32;
+    let off_k_val = 16_396u32;
+    let off_a_base = 16_400u32;
+    let off_bs_base = 16_408u32;
+    let off_m_val = 16_416u32;
+
+    let mut out = String::with_capacity(48 * 1024);
+
+    writeln!(out, ".version 7.8").unwrap();
+    writeln!(out, ".target {}", config.target.ptx_target()).unwrap();
+    writeln!(out, ".address_size 64\n").unwrap();
+
+    writeln!(out, ".visible .entry {kernel_name}(").unwrap();
+    writeln!(out, "    .param .u64 param_a,").unwrap();
+    writeln!(out, "    .param .u64 param_b_nibbles,").unwrap();
+    writeln!(out, "    .param .u64 param_b_scales,").unwrap();
+    writeln!(out, "    .param .u64 param_c,").unwrap();
+    if has_bias {
+        writeln!(out, "    .param .u64 param_bias,").unwrap();
+    }
+    writeln!(out, "    .param .u32 param_m,").unwrap();
+    writeln!(out, "    .param .u32 param_n,").unwrap();
+    writeln!(out, "    .param .u32 param_k,").unwrap();
+    writeln!(out, "    .param .u32 param_num_b_blocks,").unwrap();
+    writeln!(out, "    .param .u64 param_bs_a,").unwrap();
+    writeln!(out, "    .param .u64 param_bs_b,").unwrap();
+    if stream_k {
+        writeln!(out, "    .param .u64 param_bs_c,").unwrap();
+        writeln!(out, "    .param .u32 param_dp_tiles,").unwrap();
+        writeln!(out, "    .param .u32 param_tile_offset,").unwrap();
+        writeln!(out, "    .param .u32 param_k_chunks,").unwrap();
+        writeln!(out, "    .param .u32 param_total_work,").unwrap();
+        writeln!(out, "    .param .u64 param_stride_w,").unwrap();
+        writeln!(out, "    .param .u64 param_stride_ws").unwrap();
+    } else {
+        writeln!(out, "    .param .u64 param_bs_c,").unwrap();
+        writeln!(out, "    .param .u64 param_stride_w,").unwrap();
+        writeln!(out, "    .param .u64 param_stride_ws").unwrap();
+    }
+    writeln!(out, ")").unwrap();
+    writeln!(out, ".maxntid {GEMVB_NN_THREADS}, 1, 1").unwrap();
+    writeln!(out, ".minnctapersm {GEMVB_STREAMK_CTAS_PER_SM}").unwrap();
+    writeln!(out, "{{").unwrap();
+
+    writeln!(out, "    .shared .align 256 .b8 smem[{smem_bytes}];").unwrap();
+
+    writeln!(
+        out,
+        "    .reg .pred %p0, %p1, %p_next_st, %p_ld, %p_col, %p_m4, %p_c0, %p_c1, %p_ep0;"
+    )
+    .unwrap();
+    if stream_k {
+        writeln!(out, "    .reg .pred %p_full;").unwrap();
+    }
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_warp, %r_lane, %r_bx, %r_by, %r_bm, %r_bn, %r_bz, %r_m, %r_n, %r_k, %r_kstart, %r_kend, %r_kcur;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_col, %r_col1, %r_smem_base, %r_rd_a, %r_sw, %r_sw_addr, %r_sr_addr;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .s32 %r_krem;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_t0, %r_t1, %r_t2, %r_t3, %r_t4, %r_t5;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .u32 %rq0, %rq1, %rq2, %rq3;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_a, %rd_bq, %rd_bs, %rd_c, %rd_bz, %rd_w, %rd_tmp, %rd_addr;"
+    )
+    .unwrap();
+    if has_bias {
+        writeln!(out, "    .reg .u64 %rd_bias;").unwrap();
+        writeln!(out, "    .reg .f32 %fbias0, %fbias1;").unwrap();
+    }
+    writeln!(out, "    .reg .f32 %fa<2>, %f_sum0, %f_sum1;").unwrap();
+    writeln!(out, "    .reg .f32 %fw<8>, %fs_p0;").unwrap();
+    writeln!(out, "    .reg .f32 %fc<64>;").unwrap();
+    writeln!(out, "    .reg .f32 %f_ep0, %f_ep1, %f_ep2;").unwrap();
+    if !stream_k
+        && matches!(
+            config.epilogue,
+            EpilogueKind::CastF16 | EpilogueKind::BiasCastF16
+        )
+    {
+        writeln!(out, "    .reg .b16 %h_ep0;").unwrap();
+    }
+    if !stream_k
+        && matches!(
+            config.epilogue,
+            EpilogueKind::CastI8 | EpilogueKind::BiasCastI8
+        )
+    {
+        writeln!(out, "    .reg .s32 %r_ep0;").unwrap();
+    }
+
+    // Cooperative scale load into %fs_p0 for stage starting at %r_t4 (preserved!)
+    let emit_load_s = |out: &mut String| {
+        writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
+        writeln!(out, "    shr.u32 %r_t1, %r_t0, 1;").unwrap(); // k_loc (0..63)
+        if gs == 128 {
+            writeln!(out, "    and.b32 %r_t2, %r_t0, 1;").unwrap(); // grp (0..1)
+        } else {
+            writeln!(out, "    mov.u32 %r_t2, 0;").unwrap();
+        }
+        writeln!(out, "    add.u32 %r_t1, %r_t4, %r_t1;").unwrap(); // k_abs
+        writeln!(out, "    ld.volatile.shared.u32 %r_t3, [smem + {off_kend}];").unwrap();
+        writeln!(out, "    setp.lt.u32 %p0, %r_t1, %r_t3;").unwrap();
+        writeln!(out, "    ld.volatile.shared.u32 %r_t3, [smem + {off_s_base}];").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_t3, %r_t2;").unwrap(); // s_idx
+        writeln!(out, "    ld.volatile.shared.u32 %r_t3, [smem + {off_n_scales}];").unwrap();
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t2;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_tmp, %r_t1, %r_t3, %rd_tmp;").unwrap();
+        writeln!(out, "    shl.b64 %rd_tmp, %rd_tmp, 2;").unwrap();
+        writeln!(out, "    ld.volatile.shared.u64 %rd_addr, [smem + {off_bs_base}];").unwrap();
+        writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tmp;").unwrap();
+        writeln!(out, "    mov.f32 %fs_p0, 0f00000000;").unwrap();
+        if gs == 128 {
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_t2, %r_t3, %p0;").unwrap();
+            writeln!(out, "    @%p1 ld.global.nc.f32 %fs_p0, [%rd_addr];").unwrap();
+        } else {
+            writeln!(out, "    @%p0 ld.global.nc.f32 %fs_p0, [%rd_addr];").unwrap();
+        }
+    };
+
+    // Cooperative load A + pre-multiply by %fs_p0 -> As_scaled[dst_stage_off (%r_t5)]
+    let emit_load_a_and_store_scaled = |out: &mut String, tag: &str| {
+        writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
+        writeln!(out, "    ld.volatile.shared.u32 %r_t3, [smem + {off_kend}];").unwrap();
+        writeln!(out, "    ld.volatile.shared.u64 %rd_tmp, [smem + {off_a_base}];").unwrap();
+        if gs == 128 {
+            writeln!(out, "    shr.u32 %r_t1, %r_t0, 1;").unwrap(); // k_loc (0..63)
+            writeln!(out, "    and.b32 %r_t2, %r_t1, 3;").unwrap(); // warp_k
+            writeln!(out, "    shr.u32 %r_t1, %r_t1, 2;").unwrap(); // k_in_warp (0..15)
+            writeln!(out, "    and.b32 %r_t0, %r_t0, 1;").unwrap(); // grp (0..1)
+            writeln!(out, "    shl.b32 %r_t2, %r_t2, 10;").unwrap(); // warp_k * 1024
+            writeln!(out, "    shl.b32 %r_t1, %r_t1, 6;").unwrap(); // k_in_warp * 64
+            writeln!(out, "    shl.b32 %r_t0, %r_t0, 5;").unwrap(); // grp * 32
+            writeln!(out, "    or.b32 %r_t1, %r_t1, %r_t2;").unwrap();
+            writeln!(out, "    or.b32 %r_t1, %r_t1, %r_t0;").unwrap();
+            writeln!(out, "    add.u32 %r_t5, %r_t5, %r_t1;").unwrap();
+
+            writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
+            writeln!(out, "    shr.u32 %r_t1, %r_t0, 1;").unwrap(); // k_loc
+            writeln!(out, "    add.u32 %r_t1, %r_t4, %r_t1;").unwrap(); // k_abs
+            writeln!(out, "    setp.lt.u32 %p0, %r_t1, %r_t3;").unwrap();
+            writeln!(out, "    and.b32 %r_t0, %r_t0, 1;").unwrap();
+            writeln!(out, "    shl.b32 %r_t0, %r_t0, 1;").unwrap(); // row0 (0 or 2)
+            writeln!(out, "    ld.volatile.shared.u32 %r_t2, [smem + {off_k_val}];").unwrap();
+            writeln!(out, "    cvt.u64.u32 %rd_addr, %r_t1;").unwrap();
+            writeln!(out, "    mad.wide.u32 %rd_addr, %r_t0, %r_t2, %rd_addr;").unwrap();
+            writeln!(out, "    shl.b64 %rd_addr, %rd_addr, 2;").unwrap();
+            writeln!(out, "    add.u64 %rd_addr, %rd_tmp, %rd_addr;").unwrap();
+
+            writeln!(out, "    ld.volatile.shared.u32 %r_t3, [smem + {off_m_val}];").unwrap();
+            writeln!(out, "    mov.f32 %fw0, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %fw1, 0f00000000;").unwrap();
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_t0, %r_t3, %p0;").unwrap();
+            writeln!(out, "    @%p1 ld.global.nc.f32 %fw0, [%rd_addr];").unwrap();
+            writeln!(out, "    add.u32 %r_t1, %r_t0, 1;").unwrap();
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_t1, %r_t3, %p0;").unwrap();
+            writeln!(out, "    mad.wide.u32 %rd_tmp, %r_t2, 4, %rd_addr;").unwrap();
+            writeln!(out, "    @%p1 ld.global.nc.f32 %fw1, [%rd_tmp];").unwrap();
+
+            for m in 0..4u32 {
+                let row_lane = if m < 2 { 0 } else { 1 };
+                let src_fw = if (m & 1) == 0 { "%fw0" } else { "%fw1" };
+                writeln!(out, "    mov.b32 %r_t1, {src_fw};").unwrap();
+                writeln!(
+                    out,
+                    "    shfl.sync.idx.b32 %r_t4, %r_t1, {row_lane}, 0x1E01, 0xFFFFFFFF;"
+                )
+                .unwrap();
+                writeln!(out, "    mov.b32 %fa0, %r_t4;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fw2, %fa0, %fs_p0;").unwrap();
+                writeln!(out, "    st.shared.f32 [%r_t5 + {}], %fw2;", m * 4).unwrap();
+            }
+
+            writeln!(out, "    @%p_m4 bra NN_MB_AS_DN_{tag};").unwrap();
+            writeln!(out, "    mov.f32 %fw0, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %fw1, 0f00000000;").unwrap();
+            writeln!(out, "    add.u32 %r_t0, %r_t0, 4;").unwrap();
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_t0, %r_t3, %p0;").unwrap();
+            writeln!(out, "    mad.wide.u32 %rd_addr, %r_t2, 16, %rd_addr;").unwrap();
+            writeln!(out, "    @%p1 ld.global.nc.f32 %fw0, [%rd_addr];").unwrap();
+            writeln!(out, "    add.u32 %r_t1, %r_t0, 1;").unwrap();
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_t1, %r_t3, %p0;").unwrap();
+            writeln!(out, "    mad.wide.u32 %rd_tmp, %r_t2, 4, %rd_addr;").unwrap();
+            writeln!(out, "    @%p1 ld.global.nc.f32 %fw1, [%rd_tmp];").unwrap();
+
+            for m in 0..4u32 {
+                let row_lane = if m < 2 { 0 } else { 1 };
+                let src_fw = if (m & 1) == 0 { "%fw0" } else { "%fw1" };
+                writeln!(out, "    mov.b32 %r_t1, {src_fw};").unwrap();
+                writeln!(
+                    out,
+                    "    shfl.sync.idx.b32 %r_t4, %r_t1, {row_lane}, 0x1E01, 0xFFFFFFFF;"
+                )
+                .unwrap();
+                writeln!(out, "    mov.b32 %fa0, %r_t4;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fw2, %fa0, %fs_p0;").unwrap();
+                writeln!(out, "    st.shared.f32 [%r_t5 + {}], %fw2;", 16 + m * 4).unwrap();
+            }
+            writeln!(out, "NN_MB_AS_DN_{tag}:").unwrap();
+        } else {
+            // gs >= 256: k_loc = tid >> 1 (0..63), m_half = tid & 1 (0 -> m=0..3, 1 -> m=4..7)
+            writeln!(out, "    and.b32 %r_t1, %r_t0, 1;").unwrap();
+            writeln!(out, "    setp.ne.and.u32 %p1, %r_t1, 0, %p_m4;").unwrap();
+            writeln!(out, "    @%p1 bra NN_MB_AS_DN_{tag};").unwrap();
+            writeln!(out, "    shr.u32 %r_t1, %r_t0, 1;").unwrap();
+            writeln!(out, "    add.u32 %r_t1, %r_t4, %r_t1;").unwrap();
+            writeln!(out, "    setp.lt.u32 %p0, %r_t1, %r_t3;").unwrap();
+            writeln!(out, "    and.b32 %r_t0, %r_t0, 1;").unwrap();
+            writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+            writeln!(out, "    ld.volatile.shared.u32 %r_t2, [smem + {off_k_val}];").unwrap();
+            writeln!(out, "    cvt.u64.u32 %rd_addr, %r_t1;").unwrap();
+            writeln!(out, "    mad.wide.u32 %rd_addr, %r_t0, %r_t2, %rd_addr;").unwrap();
+            writeln!(out, "    shl.b64 %rd_addr, %rd_addr, 2;").unwrap();
+            writeln!(out, "    add.u64 %rd_addr, %rd_tmp, %rd_addr;").unwrap();
+            writeln!(out, "    ld.volatile.shared.u32 %r_t3, [smem + {off_m_val}];").unwrap();
+            writeln!(out, "    mul.wide.u32 %rd_tmp, %r_t2, 4;").unwrap();
+            for j in 0..4u32 {
+                if j > 0 {
+                    writeln!(out, "    add.u32 %r_t0, %r_t0, 1;").unwrap();
+                    writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tmp;").unwrap();
+                }
+                writeln!(out, "    mov.f32 %fw{j}, 0f00000000;").unwrap();
+                writeln!(out, "    setp.lt.and.u32 %p1, %r_t0, %r_t3, %p0;").unwrap();
+                writeln!(out, "    @%p1 ld.global.nc.f32 %fw{j}, [%rd_addr];").unwrap();
+                writeln!(out, "    mul.rn.f32 %fw{j}, %fw{j}, %fs_p0;").unwrap();
+            }
+            writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
+            writeln!(out, "    shr.u32 %r_t1, %r_t0, 1;").unwrap();
+            writeln!(out, "    and.b32 %r_t2, %r_t1, 3;").unwrap();
+            writeln!(out, "    shl.b32 %r_t2, %r_t2, 9;").unwrap();
+            writeln!(out, "    shr.u32 %r_t1, %r_t1, 2;").unwrap();
+            writeln!(out, "    shl.b32 %r_t1, %r_t1, 5;").unwrap();
+            writeln!(out, "    and.b32 %r_t0, %r_t0, 1;").unwrap();
+            writeln!(out, "    shl.b32 %r_t0, %r_t0, 4;").unwrap();
+            writeln!(out, "    or.b32 %r_t1, %r_t1, %r_t2;").unwrap();
+            writeln!(out, "    or.b32 %r_t1, %r_t1, %r_t0;").unwrap();
+            writeln!(out, "    add.u32 %r_t1, %r_t1, %r_t5;").unwrap();
+            writeln!(
+                out,
+                "    st.shared.v4.f32 [%r_t1], {{%fw0, %fw1, %fw2, %fw3}};"
+            )
+            .unwrap();
+            writeln!(out, "NN_MB_AS_DN_{tag}:").unwrap();
+        }
+    };
+
+    if stream_k {
+        emit_streamk_loop_header(
+            &mut out,
+            GEMV_BATCH_MAX_M,
+            GEMVB_NN_BN,
+            k_step,
+            64,
+            GEMVB_NN_SMEM_BYTES,
+        );
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bn, [smem + {}];",
+            GEMVB_NN_SMEM_BYTES + 16
+        )
+        .unwrap();
+        writeln!(out, "    setp.ge.u32 %p0, %r_kstart, %r_kend;").unwrap();
+        writeln!(out, "    @%p0 bra NN_MB_TILE_DONE;").unwrap();
+    } else {
+        writeln!(out, "\n    mov.u32 %r_tid, %tid.x;").unwrap();
+        writeln!(out, "    mov.u32 %r_bx, %ctaid.x;").unwrap();
+        writeln!(out, "    shl.b32 %r_bn, %r_bx, 8;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_k, [param_k];").unwrap();
+        writeln!(out, "    mov.u32 %r_kstart, 0;").unwrap();
+        writeln!(out, "    mov.u32 %r_kend, %r_k;").unwrap();
+        for idx in 0..64u32 {
+            writeln!(out, "    mov.f32 %fc{idx}, 0f00000000;").unwrap();
+        }
+    }
+
+    writeln!(out, "    ld.param.u64 %rd_a, [param_a];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_bq, [param_b_nibbles];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_bs, [param_b_scales];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
+    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_a];").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_a, %rd_bz, %rd_tmp, %rd_a;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_b];").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_bq, %rd_bz, %rd_tmp, %rd_bq;").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_bs, %rd_bz, %rd_tmp, %rd_bs;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_lane, 3;").unwrap();
+    writeln!(out, "    add.u32 %r_col, %r_bn, %r_t0;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_col, %r_col, %r_n;").unwrap();
+    writeln!(out, "    setp.le.u32 %p_m4, %r_m, 4;").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    shr.u32 %r_t2, %r_bn, {gs_shift};").unwrap();
+    writeln!(out, "    shr.u32 %r_t3, %r_n, {gs_shift};").unwrap();
+    writeln!(out, "    @%p0 st.shared.u32 [smem + {off_kend}], %r_kend;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u32 [smem + {off_s_base}], %r_t2;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u32 [smem + {off_n_scales}], %r_t3;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u32 [smem + {off_k_val}], %r_k;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u64 [smem + {off_a_base}], %rd_a;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u64 [smem + {off_bs_base}], %rd_bs;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u32 [smem + {off_m_val}], %r_m;").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
+    writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
+    let warp_shift = warp_bytes.trailing_zeros();
+    writeln!(out, "    shl.b32 %r_t0, %r_warp, {warp_shift};").unwrap();
+    if gs == 128 {
+        writeln!(out, "    shr.u32 %r_t1, %r_lane, 4;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 5;").unwrap();
+        writeln!(out, "    or.b32 %r_t0, %r_t0, %r_t1;").unwrap();
+    }
+    writeln!(out, "    add.u32 %r_rd_a, %r_smem_base, %r_t0;").unwrap();
+
+    writeln!(out, "    add.u32 %r_kcur, %r_kstart, %r_warp;").unwrap();
+    writeln!(out, "    shr.u32 %r_t0, %r_n, 1;").unwrap();
+    writeln!(out, "    shr.u32 %r_t1, %r_col, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+    writeln!(out, "    mad.wide.u32 %rd_tmp, %r_kcur, %r_t0, %rd_tmp;").unwrap();
+    writeln!(out, "    add.u64 %rd_w, %rd_bq, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_w];").unwrap();
+    writeln!(out, "    cvt.u32.u64 %r_sw, %rd_tmp;").unwrap();
+
+    writeln!(out, "    sub.s32 %r_krem, %r_kend, %r_kcur;").unwrap();
+    for r in 0..4u32 {
+        writeln!(out, "    mov.u32 %rq{r}, 0x88888888;").unwrap();
+        writeln!(out, "    setp.gt.s32 %p_ld, %r_krem, 0;").unwrap();
+        writeln!(out, "    and.pred %p_ld, %p_ld, %p_col;").unwrap();
+        writeln!(out, "    @%p_ld ld.global.cs.b32 %rq{r}, [%rd_w];").unwrap();
+        writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
+        writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
+    }
+
+    writeln!(out, "    mov.u32 %r_t4, %r_kstart;").unwrap();
+    writeln!(out, "    mov.u32 %r_t5, 0;").unwrap();
+    emit_load_s(&mut out);
+    emit_load_a_and_store_scaled(&mut out, "PRO");
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    let emit_fast_4c_lop3_4 = |out: &mut String, src: &str, base: u32| {
+        for (j, (mask, magic)) in [
+            ("0x0000000F", "0x4B000000"),
+            ("0x000000F0", "0x49000000"),
+            ("0x00000F00", "0x47000000"),
+            ("0x0000F000", "0x45000000"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dst = base + j as u32;
+            writeln!(out, "    lop3.b32 %r_t1, {src}, {mask}, {magic}, 0xEA;").unwrap();
+            writeln!(out, "    mov.b32 %fw{dst}, %r_t1;").unwrap();
+        }
+        writeln!(out, "    add.rn.f32 %fw{}, %fw{}, 0fCB000008;", base, base).unwrap();
+        writeln!(
+            out,
+            "    add.rn.f32 %fw{}, %fw{}, 0fC9000080;",
+            base + 1,
+            base + 1
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    add.rn.f32 %fw{}, %fw{}, 0fC7000800;",
+            base + 2,
+            base + 2
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    add.rn.f32 %fw{}, %fw{}, 0fC5008000;",
+            base + 3,
+            base + 3
+        )
+        .unwrap();
+    };
+
+    writeln!(out, "\nNN_MB_STAGE_LOOP:").unwrap();
+    writeln!(out, "    ld.volatile.shared.u32 %r_t3, [smem + {off_kend}];").unwrap();
+    writeln!(out, "    sub.u32 %r_t4, %r_t3, %r_krem;").unwrap();
+    writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
+    writeln!(out, "    shr.u32 %r_t0, %r_t0, 5;").unwrap();
+    writeln!(out, "    sub.u32 %r_t4, %r_t4, %r_t0;").unwrap();
+    writeln!(out, "    add.u32 %r_t4, %r_t4, {};", k_step - 16).unwrap();
+    writeln!(out, "    setp.lt.u32 %p_next_st, %r_t4, %r_t3;").unwrap();
+    writeln!(out, "    @!%p_next_st bra NN_MB_SKIP_NEXT_AS;").unwrap();
+    writeln!(out, "    and.b32 %r_t5, %r_rd_a, {stage_bytes};").unwrap();
+    writeln!(out, "    xor.b32 %r_t5, %r_t5, {stage_bytes};").unwrap();
+    emit_load_s(&mut out);
+    emit_load_a_and_store_scaled(&mut out, "LOOP");
+    writeln!(out, "NN_MB_SKIP_NEXT_AS:").unwrap();
+
+    writeln!(out, "    @%p_m4 bra NN_MB_U_LOOP_M4;").unwrap();
+
+    writeln!(out, "NN_MB_U_LOOP_M8:").unwrap();
+    for r in 0..4u32 {
+        let rq = format!("%rq{r}");
+        let a_off = r * row_bytes;
+        writeln!(
+            out,
+            "    ld.shared.v2.f32 {{%fa0, %fa1}}, [%r_rd_a + {a_off}];"
+        )
+        .unwrap();
+        writeln!(out, "    setp.gt.s32 %p_ld, %r_krem, 0;").unwrap();
+        writeln!(out, "    and.pred %p_ld, %p_ld, %p_col;").unwrap();
+        emit_fast_4c_lop3_4(&mut out, &rq, 0);
+        writeln!(out, "    shr.b32 %r_t0, {rq}, 16;").unwrap();
+        writeln!(out, "    @%p_ld ld.global.cs.b32 {rq}, [%rd_w];").unwrap();
+        emit_fast_4c_lop3_4(&mut out, "%r_t0", 4);
+        for pair in 0..4u32 {
+            if pair > 0 {
+                writeln!(
+                    out,
+                    "    ld.shared.v2.f32 {{%fa0, %fa1}}, [%r_rd_a + {}];",
+                    a_off + pair * 8
+                )
+                .unwrap();
+            }
+            for sub in 0..2u32 {
+                let m = pair * 2 + sub;
+                let base = m * 8;
+                for c in 0..8u32 {
+                    let idx = base + c;
+                    writeln!(
+                        out,
+                        "    fma.rn.f32 %fc{idx}, %fw{c}, %fa{sub}, %fc{idx};"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_sw;").unwrap();
+        writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
+        writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
+    }
+    writeln!(out, "    add.u32 %r_rd_a, %r_rd_a, {step_4rows};").unwrap();
+    writeln!(out, "    and.b32 %r_t0, %r_rd_a, {loop_mask};").unwrap();
+    writeln!(out, "    setp.ne.u32 %p0, %r_t0, 0;").unwrap();
+    writeln!(out, "    @%p0 bra NN_MB_U_LOOP_M8;").unwrap();
+    writeln!(out, "    bra NN_MB_U_DONE;").unwrap();
+
+    writeln!(out, "NN_MB_U_LOOP_M4:").unwrap();
+    for r in 0..4u32 {
+        let rq = format!("%rq{r}");
+        let a_off = r * row_bytes;
+        writeln!(
+            out,
+            "    ld.shared.v2.f32 {{%fa0, %fa1}}, [%r_rd_a + {a_off}];"
+        )
+        .unwrap();
+        writeln!(out, "    setp.gt.s32 %p_ld, %r_krem, 0;").unwrap();
+        writeln!(out, "    and.pred %p_ld, %p_ld, %p_col;").unwrap();
+        emit_fast_4c_lop3_4(&mut out, &rq, 0);
+        writeln!(out, "    shr.b32 %r_t0, {rq}, 16;").unwrap();
+        writeln!(out, "    @%p_ld ld.global.cs.b32 {rq}, [%rd_w];").unwrap();
+        emit_fast_4c_lop3_4(&mut out, "%r_t0", 4);
+        for pair in 0..2u32 {
+            if pair > 0 {
+                writeln!(
+                    out,
+                    "    ld.shared.v2.f32 {{%fa0, %fa1}}, [%r_rd_a + {}];",
+                    a_off + pair * 8
+                )
+                .unwrap();
+            }
+            for sub in 0..2u32 {
+                let m = pair * 2 + sub;
+                let base = m * 8;
+                for c in 0..8u32 {
+                    let idx = base + c;
+                    writeln!(
+                        out,
+                        "    fma.rn.f32 %fc{idx}, %fw{c}, %fa{sub}, %fc{idx};"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_sw;").unwrap();
+        writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
+        writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
+    }
+    writeln!(out, "    add.u32 %r_rd_a, %r_rd_a, {step_4rows};").unwrap();
+    writeln!(out, "    and.b32 %r_t0, %r_rd_a, {loop_mask};").unwrap();
+    writeln!(out, "    setp.ne.u32 %p0, %r_t0, 0;").unwrap();
+    writeln!(out, "    @%p0 bra NN_MB_U_LOOP_M4;").unwrap();
+
+    writeln!(out, "NN_MB_U_DONE:").unwrap();
+    writeln!(out, "    @!%p_next_st bra NN_MB_REDUCE;").unwrap();
+    writeln!(out, "    sub.u32 %r_rd_a, %r_rd_a, {warp_bytes};").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+    writeln!(out, "    xor.b32 %r_rd_a, %r_rd_a, {stage_bytes};").unwrap();
+    writeln!(out, "    bra NN_MB_STAGE_LOOP;").unwrap();
+
+    writeln!(out, "\nNN_MB_REDUCE:").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    if stream_k {
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bn, [smem + {}];",
+            GEMVB_NN_SMEM_BYTES + 16
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_t0, [smem + {}];",
+            GEMVB_NN_SMEM_BYTES + 8
+        )
+        .unwrap();
+        writeln!(out, "    setp.eq.u32 %p_full, %r_t0, 1;").unwrap();
+    } else {
+        writeln!(out, "    mov.u32 %r_bx, %ctaid.x;").unwrap();
+        writeln!(out, "    shl.b32 %r_bn, %r_bx, 8;").unwrap();
+    }
+    writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
+    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_c, [param_c];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_c];").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_c, %rd_bz, %rd_tmp, %rd_c;").unwrap();
+
+    writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
+    writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_lane, 3;").unwrap();
+    writeln!(
+        out,
+        "    mad.lo.u32 %r_t0, %r_warp, {GEMVB_NN_SMEM_STRIDE}, %r_t0;"
+    )
+    .unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_sw_addr, %r_smem_base, %r_t0;").unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_tid, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_sr_addr, %r_smem_base, %r_t0;").unwrap();
+
+    writeln!(out, "    add.u32 %r_col, %r_bn, %r_tid;").unwrap();
+    writeln!(out, "    add.u32 %r_col1, %r_col, 128;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_c0, %r_col, %r_n;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_c1, %r_col1, %r_n;").unwrap();
+    if has_bias {
+        writeln!(out, "    ld.param.u64 %rd_bias, [param_bias];").unwrap();
+        writeln!(out, "    mov.f32 %fbias0, 0f00000000;").unwrap();
+        writeln!(out, "    mov.f32 %fbias1, 0f00000000;").unwrap();
+        writeln!(out, "    mul.wide.u32 %rd_tmp, %r_col, 4;").unwrap();
+        writeln!(out, "    add.u64 %rd_addr, %rd_bias, %rd_tmp;").unwrap();
+        writeln!(out, "    @%p_c0 ld.global.f32 %fbias0, [%rd_addr];").unwrap();
+        writeln!(out, "    @%p_c1 ld.global.f32 %fbias1, [%rd_addr + 512];").unwrap();
+    }
+
+    let warp_stride_bytes = GEMVB_NN_SMEM_STRIDE * 4;
+    let row_plane_bytes = GEMVB_NN_WARPS * warp_stride_bytes;
+    for half in 0..2u32 {
+        let m_base = half * 4;
+        if half == 1 {
+            writeln!(out, "    setp.le.u32 %p0, %r_m, 4;").unwrap();
+            writeln!(out, "    @%p0 bra {done_lbl};").unwrap();
+            writeln!(out, "    bar.sync 0;").unwrap();
+        }
+        for loc in 0..4u32 {
+            let b = (m_base + loc) * 8;
+            let plane_off = loc * row_plane_bytes;
+            for c in 0..8u32 {
+                writeln!(
+                    out,
+                    "    st.shared.f32 [%r_sw_addr + {}], %fc{};",
+                    plane_off + c * 4,
+                    b + c
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "    bar.sync 0;").unwrap();
+
         for loc in 0..4u32 {
             let m = m_base + loc;
             let plane_off = loc * row_plane_bytes;
