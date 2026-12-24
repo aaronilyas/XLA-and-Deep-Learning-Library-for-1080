@@ -304,14 +304,16 @@ fn run_q4_benchmarks(
         for (transpose_rhs, layout) in [(true, "NT"), (false, "NN")] {
             let cfg = GemmQ4Config::baseline(group_size, transpose_rhs, EpilogueKind::None, arch);
             let kernel = GemmQ4Kernel::compile(ctx, cfg)?;
-            let (regs, spills, stack, smem, occ_pct) =
-                summarize_jit(kernel.jit_stats(), cfg.num_threads(), cfg.smem_bytes());
 
             for &(m, n, k) in Q4_SHAPES {
                 let label = format!("gemm_q4_f32_{layout}_g{group_size}_{m}x{n}x{k}");
                 if !matches_filter(&cli.filter, "q4", &label) {
                     continue;
                 }
+                let (jstats, threads_per_block, fallback_smem, _variant) =
+                    kernel.jit_stats_for(m, n, k);
+                let (regs, spills, stack, smem, occ_pct) =
+                    summarize_jit(jstats, threads_per_block, fallback_smem);
 
                 arena.reset();
                 let bytes_a = (m as usize) * (k as usize) * 4;

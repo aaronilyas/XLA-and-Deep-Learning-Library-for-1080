@@ -135,12 +135,16 @@ pub(crate) fn emit_epilogue_store(
     }
 
     if epilogue.has_silu() {
-        // SiLU(x) = x / (1.0 + exp(-x)) = x / (1.0 + 2^(-x * log2(e)))
-        // -log2(e) = -1.4426950408889634f32 = 0fBFB8AA3B
+        // SiLU(x) = x / (1.0 + exp(-x)) = x * rcp(1.0 + 2^(-x * log2(e)))
+        // -log2(e) = -1.4426950408889634f32 = 0fBFB8AA3B.
+        // Since 1.0 + ex2.approx(...) >= 1.0, rcp.approx.f32 is safe (never divides by zero or
+        // denormal), matches ex2.approx accuracy (~22-23 bits), and avoids div.rn.f32's multi-reg
+        // software expansion that otherwise pushes SiLU epilogues over 128 registers.
         writeln!(out, "    mul.rn.f32 %f_ep0, {val_reg}, 0fBFB8AA3B;").unwrap();
         writeln!(out, "    ex2.approx.f32 %f_ep0, %f_ep0;").unwrap();
         writeln!(out, "    add.rn.f32 %f_ep0, %f_ep0, 0f3F800000;").unwrap();
-        writeln!(out, "    div.rn.f32 {val_reg}, {val_reg}, %f_ep0;").unwrap();
+        writeln!(out, "    rcp.approx.f32 %f_ep0, %f_ep0;").unwrap();
+        writeln!(out, "    mul.rn.f32 {val_reg}, {val_reg}, %f_ep0;").unwrap();
     }
 
     match epilogue.output_dtype() {

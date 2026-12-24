@@ -5,9 +5,9 @@ use std::collections::HashMap;
 
 use xla_codegen::{
     EpilogueKind, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel,
-    GemmQ4LaunchArgs, TargetArch,
+    GemmQ4LaunchArgs, GemmQ4Variant, TargetArch,
 };
-use xla_cpu_ref::{compare_f32, CpuEvaluator, ErrorStats, TensorData};
+use xla_cpu_ref::{allclose_f32, compare_f32, CpuEvaluator, ErrorStats, TensorData};
 use xla_ir::{DType, GemmEpilogue, GraphBuilder, NodeId, TensorMeta};
 use xla_runtime::{DeviceContext, VramArena};
 
@@ -132,6 +132,56 @@ fn assert_epilogue_stats(ctx_label: &str, ep: EpilogueKind, stats: ErrorStats) {
         }
         DType::I8 => {
             // Exact or at most 1 LSB at FP32 .5 rounding tie
+            assert!(
+                stats.max_abs_err <= 1.0,
+                "{ctx_label}: exceeded I8 tol (<=1 LSB): {stats:?}"
+            );
+        }
+        DType::Q4Block { .. } => unreachable!(),
+    }
+}
+
+fn assert_epilogue_values(
+    ctx_label: &str,
+    ep: EpilogueKind,
+    actual: &[f32],
+    expected: &[f32],
+    stats: ErrorStats,
+    k_reassoc: bool,
+) {
+    assert!(
+        !stats.has_nan_or_inf_mismatch,
+        "{ctx_label}: NaN/Inf mismatch: {stats:?}"
+    );
+    match ep.output_dtype() {
+        DType::F32 => {
+            if !k_reassoc && !ep.has_silu() {
+                assert!(
+                    stats.within_tol(1e-5, 1e-5),
+                    "{ctx_label}: exceeded strict F32 tol (1e-5, 1e-5): {stats:?}"
+                );
+            } else {
+                // Elementwise allclose: |a - e| <= atol + rtol * |e|
+                // Accounts for FP32 parallel K-reduction reassociation (Gemv/GemvBatch) and SiLU rcp/ex2.approx.
+                let (rtol, atol) = (1e-5, 2e-4);
+                assert!(
+                    allclose_f32(actual, expected, rtol, atol),
+                    "{ctx_label}: failed allclose(rtol={rtol}, atol={atol}): {stats:?}; max_abs_pair=({}, {}), max_rel_pair=({}, {})",
+                    actual[stats.max_abs_idx],
+                    expected[stats.max_abs_idx],
+                    actual[stats.max_rel_idx],
+                    expected[stats.max_rel_idx],
+                );
+            }
+        }
+        DType::F16 => {
+            let (rtol, atol) = (2e-3, 2e-2);
+            assert!(
+                allclose_f32(actual, expected, rtol, atol),
+                "{ctx_label}: exceeded F16 allclose(rtol={rtol}, atol={atol}): {stats:?}"
+            );
+        }
+        DType::I8 => {
             assert!(
                 stats.max_abs_err <= 1.0,
                 "{ctx_label}: exceeded I8 tol (<=1 LSB): {stats:?}"
@@ -325,10 +375,15 @@ fn run_gemm_q4_case(
 
     let actual = decode_output_to_f32(&out_bytes, vec![m as usize, n as usize], ep.output_dtype());
     let stats = compare_f32(&actual, &expected);
-    assert_epilogue_stats(
-        &format!("gemm_q4_f32(tr={t_rhs},g={gs},ep={ep:?},{m}x{n}x{k})"),
+    let variant = kernel.select_variant(m, n, k);
+    let k_reassoc = matches!(variant, GemmQ4Variant::Gemv | GemmQ4Variant::GemvBatch);
+    assert_epilogue_values(
+        &format!("gemm_q4_f32(tr={t_rhs},g={gs},ep={ep:?},var={variant:?},{m}x{n}x{k})"),
         ep,
+        &actual,
+        &expected,
         stats,
+        k_reassoc,
     );
     stats
 }
@@ -959,14 +1014,42 @@ fn verify_memory_safety_canary_no_oob_writes() {
         }
     }
 
-    // 2. gemm_q4_f32 canary checks across NT & NN, gs in {6, 32}, and F32/F16/I8 outputs
+    // 2. gemm_q4_f32 canary checks across NT & NN, gs in {6, 32}, all dispatch tiers
+    //    (M=1 Gemv/tiny_m, M=3/8 GemvBatch/tiny_m, M=17/32 Skinny, M=129 Large), and F32/F16/I8 outputs
+    let q4_canary_shapes: &[(u32, u32, u32)] = &[
+        (1, 1, 1),
+        (1, 37, 256),  // M=1 NT Gemv (tail N cols)
+        (1, 288, 256), // M=1 NN Gemv (N=288 non-pow2, non-mult of 256)
+        (1, 257, 259), // M=1 awkward prime (tiny_m fallback)
+        (3, 129, 256), // M=3 NT GemvBatch / NN tiny_m
+        (3, 129, 257), // M=3 awkward prime (tiny_m)
+        (8, 259, 256), // M=8 NT GemvBatch (tail N) / NN tiny_m
+        (13, 37, 19),  // M=13 Skinny awkward prime
+        (17, 131, 127),// M=17 Skinny awkward prime
+        (32, 259, 128),// M=32 Skinny tail N
+        (129, 257, 65),// M=129 Large awkward prime
+    ];
+    let q4_canary_epilogues = [
+        EpilogueKind::None,
+        EpilogueKind::BiasSiLU,
+        EpilogueKind::CastF16,
+        EpilogueKind::CastI8,
+        EpilogueKind::BiasCastI8,
+    ];
+    let mut saw_variants = [false; 4];
     for &(t_rhs, mode_name) in &[(true, "NT"), (false, "NN")] {
         for &gs in &[6u32, 32u32] {
-            for &ep in &epilogues {
+            for &ep in &q4_canary_epilogues {
                 let cfg = GemmQ4Config::baseline(gs, t_rhs, ep, TargetArch::Sm61);
                 let kernel = GemmQ4Kernel::compile(&ctx, cfg).expect("compile gemm_q4 canary");
 
-                for &(m, n, k) in shapes {
+                for &(m, n, k) in q4_canary_shapes {
+                    match kernel.select_variant(m, n, k) {
+                        GemmQ4Variant::Gemv => saw_variants[0] = true,
+                        GemmQ4Variant::GemvBatch => saw_variants[1] = true,
+                        GemmQ4Variant::Skinny => saw_variants[2] = true,
+                        GemmQ4Variant::Large => saw_variants[3] = true,
+                    }
                     let a_vals = det_f32((m * k) as usize, 911, 1.0);
                     let b_vals = det_f32((k * n) as usize, 912, 1.0);
                     let bias_vals = det_f32(n as usize, 913, 1.5);
@@ -1069,18 +1152,284 @@ fn verify_memory_safety_canary_no_oob_writes() {
                         ep.output_dtype(),
                     );
                     let stats = compare_f32(&actual, &expected);
-                    assert_epilogue_stats(
+                    let k_reassoc = matches!(
+                        kernel.select_variant(m, n, k),
+                        GemmQ4Variant::Gemv | GemmQ4Variant::GemvBatch
+                    );
+                    assert_epilogue_values(
                         &format!("canary_gemm_q4({mode_name},g={gs},{ep:?},{m}x{n}x{k})"),
                         ep,
+                        &actual,
+                        &expected,
                         stats,
+                        k_reassoc,
                     );
                     total_checks += 1;
                 }
             }
         }
     }
+    assert!(
+        saw_variants.iter().all(|&v| v),
+        "canary checks must cover all 4 Q4 dispatch variants, got {saw_variants:?}"
+    );
 
-    println!("[METRIC] canary_oob_checks: passed={total_checks} corrupted=0");
+    println!("[METRIC] canary_oob_checks: passed={total_checks} corrupted=0 all_4_q4_tiers=true");
+}
+
+#[test]
+fn verify_gemm_q4_f32_all_dispatch_tiers_and_awkward_shapes() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("arena");
+
+    let group_sizes: &[u32] = &[2, 6, 32, 64, 128];
+    let shapes: &[(u32, u32, u32)] = &[
+        (1, 257, 259),
+        (1, 300, 513),
+        (1, 257, 256),
+        (1, 288, 300),
+        (1, 4096, 4096),
+        (3, 129, 257),
+        (3, 129, 256),
+        (7, 13, 259),
+        (8, 256, 256),
+        (17, 131, 127),
+        (32, 256, 256),
+        (64, 128, 128),
+        (65, 129, 131),
+    ];
+
+    let mut agg_gemv = AggStats::default();
+    let mut agg_gemvb = AggStats::default();
+    let mut agg_skinny = AggStats::default();
+    let mut agg_large = AggStats::default();
+
+    for &t_rhs in &[true, false] {
+        for &gs in group_sizes {
+            let cfg = GemmQ4Config::baseline(gs, t_rhs, EpilogueKind::None, TargetArch::Sm61);
+            let kernel = GemmQ4Kernel::compile(&ctx, cfg)
+                .unwrap_or_else(|e| panic!("compile q4 tr={t_rhs} g={gs}: {e}"));
+
+            for (s_idx, &(m, n, k)) in shapes.iter().enumerate() {
+                let variant = kernel.select_variant(m, n, k);
+                // Verify dispatch tier invariants for standard baseline configs
+                if m == 1 {
+                    let expect_gemv = gs >= 32
+                        && if t_rhs {
+                            k.is_multiple_of(gs)
+                        } else {
+                            n >= 256 && k >= 256 && n.is_multiple_of(gs)
+                        };
+                    assert_eq!(
+                        variant,
+                        if expect_gemv {
+                            GemmQ4Variant::Gemv
+                        } else {
+                            GemmQ4Variant::GemvBatch
+                        }
+                    );
+                } else if m <= 8 {
+                    assert_eq!(variant, GemmQ4Variant::GemvBatch);
+                } else if m <= 64 {
+                    assert_eq!(variant, GemmQ4Variant::Skinny);
+                } else {
+                    assert_eq!(variant, GemmQ4Variant::Large);
+                }
+
+                let a_vals = det_f32((m * k) as usize, 1100 + gs as usize + s_idx * 7, 1.0);
+                let b_vals = det_f32((k * n) as usize, 1200 + gs as usize + s_idx * 11, 1.0);
+                let b_shape = if t_rhs {
+                    vec![n as usize, k as usize]
+                } else {
+                    vec![k as usize, n as usize]
+                };
+                let b_td = TensorData::quantize_q4(b_shape, &b_vals, gs as usize).unwrap();
+
+                let stats = run_gemm_q4_case(
+                    &ctx,
+                    &mut arena,
+                    &kernel,
+                    t_rhs,
+                    gs,
+                    EpilogueKind::None,
+                    m,
+                    n,
+                    k,
+                    &a_vals,
+                    &b_td,
+                    None,
+                );
+                match variant {
+                    GemmQ4Variant::Gemv => agg_gemv.record(stats),
+                    GemmQ4Variant::GemvBatch => agg_gemvb.record(stats),
+                    GemmQ4Variant::Skinny => agg_skinny.record(stats),
+                    GemmQ4Variant::Large => agg_large.record(stats),
+                }
+            }
+        }
+    }
+
+    assert!(agg_gemv.cases > 0);
+    assert!(agg_gemvb.cases > 0);
+    assert!(agg_skinny.cases > 0);
+    assert!(agg_large.cases > 0);
+
+    println!(
+        "[METRIC] q4_tier_gemv: cases={} elems={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_gemv.cases,
+        agg_gemv.total_elems,
+        agg_gemv.max_abs,
+        agg_gemv.max_rel,
+        agg_gemv.rmse()
+    );
+    println!(
+        "[METRIC] q4_tier_gemv_batch: cases={} elems={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_gemvb.cases,
+        agg_gemvb.total_elems,
+        agg_gemvb.max_abs,
+        agg_gemvb.max_rel,
+        agg_gemvb.rmse()
+    );
+    println!(
+        "[METRIC] q4_tier_skinny: cases={} elems={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_skinny.cases,
+        agg_skinny.total_elems,
+        agg_skinny.max_abs,
+        agg_skinny.max_rel,
+        agg_skinny.rmse()
+    );
+    println!(
+        "[METRIC] q4_tier_large: cases={} elems={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_large.cases,
+        agg_large.total_elems,
+        agg_large.max_abs,
+        agg_large.max_rel,
+        agg_large.rmse()
+    );
+}
+
+#[test]
+fn verify_gemm_q4_f32_all_epilogues_across_all_tiers_and_silu_sweep() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let mut arena = VramArena::new(&ctx, 16 * 1024 * 1024).expect("arena");
+
+    // Shapes covering EVERY compiled Q4 sub-kernel across all 8 epilogues:
+    // (t_rhs, gs, m, n, k, expected_variant)
+    let tier_cases: &[(bool, u32, u32, u32, u32, GemmQ4Variant)] = &[
+        (true, 32, 1, 37, 256, GemmQ4Variant::Gemv),         // NT M==1 Gemv
+        (false, 32, 1, 288, 300, GemmQ4Variant::Gemv),       // NN M==1 Gemv
+        (true, 128, 1, 257, 1024, GemmQ4Variant::Gemv),      // NT M==1 Gemv g128
+        (false, 128, 1, 512, 300, GemmQ4Variant::Gemv),      // NN M==1 Gemv g128
+        (true, 32, 3, 129, 256, GemmQ4Variant::GemvBatch),   // NT GemvBatch (gemv_batch_nt)
+        (true, 32, 3, 129, 257, GemmQ4Variant::GemvBatch),   // NT GemvBatch (tiny_m fallback)
+        (false, 32, 8, 256, 256, GemmQ4Variant::GemvBatch),  // NN GemvBatch (tiny_m)
+        (false, 6, 7, 13, 259, GemmQ4Variant::GemvBatch),    // NN GemvBatch g6 awkward
+        (true, 32, 17, 131, 127, GemmQ4Variant::Skinny),     // NT Skinny awkward
+        (false, 64, 32, 256, 128, GemmQ4Variant::Skinny),    // NN Skinny g64
+        (true, 32, 65, 129, 131, GemmQ4Variant::Large),      // NT Large awkward
+        (false, 32, 65, 129, 131, GemmQ4Variant::Large),     // NN Large awkward
+    ];
+
+    let mut agg_f32 = AggStats::default();
+    let mut agg_silu = AggStats::default();
+    let mut agg_f16 = AggStats::default();
+    let mut agg_i8 = AggStats::default();
+
+    for &(t_rhs, gs, m, n, k, expected_var) in tier_cases {
+        let a_vals = det_f32((m * k) as usize, 1500 + m as usize + gs as usize, 1.5);
+        let b_vals = det_f32((k * n) as usize, 1600 + n as usize + gs as usize, 1.5);
+        let bias_vals = det_f32(n as usize, 1700 + k as usize, 2.5);
+        let b_shape = if t_rhs {
+            vec![n as usize, k as usize]
+        } else {
+            vec![k as usize, n as usize]
+        };
+        let b_td = TensorData::quantize_q4(b_shape, &b_vals, gs as usize).unwrap();
+
+        for &ep in &ALL_EPILOGUES {
+            let cfg = GemmQ4Config::baseline(gs, t_rhs, ep, TargetArch::Sm61);
+            let kernel = GemmQ4Kernel::compile(&ctx, cfg).expect("compile q4 tier epilogue");
+            assert_eq!(kernel.select_variant(m, n, k), expected_var);
+            let stats = run_gemm_q4_case(
+                &ctx,
+                &mut arena,
+                &kernel,
+                t_rhs,
+                gs,
+                ep,
+                m,
+                n,
+                k,
+                &a_vals,
+                &b_td,
+                ep.has_bias().then_some(bias_vals.as_slice()),
+            );
+            match ep {
+                EpilogueKind::None | EpilogueKind::Bias => agg_f32.record(stats),
+                EpilogueKind::SiLU | EpilogueKind::BiasSiLU => agg_silu.record(stats),
+                EpilogueKind::CastF16 | EpilogueKind::BiasCastF16 => agg_f16.record(stats),
+                EpilogueKind::CastI8 | EpilogueKind::BiasCastI8 => agg_i8.record(stats),
+            }
+        }
+    }
+
+    // Wide-range SiLU / BiasSiLU sweep ([-16, +16] + near-zero) on gemm_f32 to stress rcp.approx.f32
+    let mut agg_f32_silu_sweep = AggStats::default();
+    for &ep in &[EpilogueKind::SiLU, EpilogueKind::BiasSiLU] {
+        for &(t_lhs, t_rhs) in &[(false, false), (false, true), (true, false), (true, true)] {
+            let cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm61);
+            let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile gemm_f32 silu sweep");
+            let stats = run_gemm_f32_case(
+                &ctx,
+                &mut arena,
+                &kernel,
+                t_lhs,
+                t_rhs,
+                ep,
+                129,
+                257,
+                65,
+                1800 + usize::from(t_lhs) * 4 + usize::from(t_rhs),
+            );
+            agg_f32_silu_sweep.record(stats);
+        }
+    }
+
+    println!(
+        "[METRIC] q4_all_tiers_ep_f32: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_f32.cases,
+        agg_f32.max_abs,
+        agg_f32.max_rel,
+        agg_f32.rmse()
+    );
+    println!(
+        "[METRIC] q4_all_tiers_ep_silu: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_silu.cases,
+        agg_silu.max_abs,
+        agg_silu.max_rel,
+        agg_silu.rmse()
+    );
+    println!(
+        "[METRIC] q4_all_tiers_ep_f16: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_f16.cases,
+        agg_f16.max_abs,
+        agg_f16.max_rel,
+        agg_f16.rmse()
+    );
+    println!(
+        "[METRIC] q4_all_tiers_ep_i8: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_i8.cases,
+        agg_i8.max_abs,
+        agg_i8.max_rel,
+        agg_i8.rmse()
+    );
+    println!(
+        "[METRIC] gemm_f32_silu_all_transposes: cases={} max_abs={:.3e} max_rel={:.3e} rmse={:.3e}",
+        agg_f32_silu_sweep.cases,
+        agg_f32_silu_sweep.max_abs,
+        agg_f32_silu_sweep.max_rel,
+        agg_f32_silu_sweep.rmse()
+    );
 }
 
 #[test]
@@ -1088,69 +1437,140 @@ fn verify_sm52_ptx_jit_all_variants() {
     let ctx = DeviceContext::new(0).expect("CUDA init");
     let mut f32_variants = 0usize;
     let mut q4_variants = 0usize;
+    let mut max_q4_large_silu_regs = 0u32;
+    let mut max_f32_silu_regs = 0u32;
 
-    // 1. Every gemm_f32 variant: 4 transpose modes x 8 epilogues = 32 sm_52 PTX JIT compiles
+    // 1. Every gemm_f32 variant: 4 transpose modes x 8 epilogues on sm_52 and sm_61
     for &(t_lhs, t_rhs, mode_name) in &ALL_TRANSPOSE_MODES {
         for &ep in &ALL_EPILOGUES {
-            let cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm52);
-            let kernel = GemmF32Kernel::compile(&ctx, cfg)
-                .unwrap_or_else(|e| panic!("sm_52 JIT failed for gemm_f32 {mode_name} {ep:?}: {e}"));
-            assert!(
-                kernel.ptx_source().contains(".target sm_52"),
-                "expected .target sm_52 in generated PTX"
-            );
-            let regs = kernel.jit_stats().registers.unwrap_or(0);
-            assert!(
-                regs > 0,
-                "expected positive register count for sm_52 gemm_f32 {mode_name} {ep:?}"
-            );
-            f32_variants += 1;
+            for target in [TargetArch::Sm52, TargetArch::Sm61] {
+                let cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, target);
+                let kernel = GemmF32Kernel::compile(&ctx, cfg).unwrap_or_else(|e| {
+                    panic!("{target} JIT failed for gemm_f32 {mode_name} {ep:?}: {e}")
+                });
+                assert!(
+                    kernel.ptx_source().contains(target.ptx_target()),
+                    "expected {} in generated PTX",
+                    target.ptx_target()
+                );
+                let stats = kernel.jit_stats();
+                let regs = stats.registers.unwrap_or(0);
+                let spills =
+                    stats.spill_stores_bytes.unwrap_or(0) + stats.spill_loads_bytes.unwrap_or(0);
+                let occ = kernel.occupancy().expect("gemm_f32 occupancy");
+                assert!(
+                    regs > 0 && regs <= 128,
+                    "{target} gemm_f32 {mode_name} {ep:?} regs={regs} out of (0, 128]"
+                );
+                assert_eq!(spills, 0, "{target} gemm_f32 {mode_name} {ep:?} spilled");
+                assert_eq!(
+                    occ.active_blocks_per_sm, 2,
+                    "{target} gemm_f32 {mode_name} {ep:?} lost 2 CTAs/SM occupancy"
+                );
+                if ep.has_silu() {
+                    max_f32_silu_regs = max_f32_silu_regs.max(regs);
+                }
+                if target == TargetArch::Sm52 {
+                    f32_variants += 1;
+                }
+            }
         }
     }
 
     // 2. Every gemm_q4_f32 variant:
-    //    - NT & NN x all 8 epilogues (gs=32) = 16
-    //    - TN & TT (transpose_lhs=true) x all 8 epilogues (gs=32) = 16
-    //    - All other group sizes {2, 6, 64, 128} x {NT, NN} x None = 8
+    //    - NT & NN x all 8 epilogues (gs=32) on sm_52 & sm_61, checking all 5 sub-kernels
+    //      (Large, Skinny, Gemv, GemvBatch NT, tiny_m)
+    //    - TN & TT (transpose_lhs=true) x all 8 epilogues (gs=32) on sm_52
+    //    - All other group sizes {2, 6, 64, 128} x {NT, NN} x None on sm_52
     for &(t_lhs, t_rhs, mode_name) in &ALL_TRANSPOSE_MODES {
         for &ep in &ALL_EPILOGUES {
-            let cfg = GemmQ4Config {
-                group_size: 32,
-                transpose_lhs: t_lhs,
-                transpose_rhs: t_rhs,
-                epilogue: ep,
-                target: TargetArch::Sm52,
-                ..GemmQ4Config::default()
+            let targets: &[TargetArch] = if !t_lhs {
+                &[TargetArch::Sm52, TargetArch::Sm61]
+            } else {
+                &[TargetArch::Sm52]
             };
-            let kernel = GemmQ4Kernel::compile(&ctx, cfg).unwrap_or_else(|e| {
-                panic!("sm_52 JIT failed for gemm_q4_f32 {mode_name} g=32 {ep:?}: {e}")
-            });
-            assert!(
-                kernel.ptx_source().contains(".target sm_52"),
-                "expected .target sm_52 in generated PTX"
-            );
-            let regs = kernel.jit_stats().registers.unwrap_or(0);
-            assert!(
-                regs > 0,
-                "expected positive register count for sm_52 gemm_q4_f32 {mode_name} {ep:?}"
-            );
-            q4_variants += 1;
+            for &target in targets {
+                let cfg = GemmQ4Config {
+                    group_size: 32,
+                    transpose_lhs: t_lhs,
+                    transpose_rhs: t_rhs,
+                    epilogue: ep,
+                    target,
+                    ..GemmQ4Config::default()
+                };
+                let kernel = GemmQ4Kernel::compile(&ctx, cfg).unwrap_or_else(|e| {
+                    panic!("{target} JIT failed for gemm_q4_f32 {mode_name} g=32 {ep:?}: {e}")
+                });
+                assert!(
+                    kernel.ptx_source().contains(target.ptx_target()),
+                    "expected {} in generated PTX",
+                    target.ptx_target()
+                );
+                let stats = kernel.jit_stats();
+                let regs = stats.registers.unwrap_or(0);
+                let spills =
+                    stats.spill_stores_bytes.unwrap_or(0) + stats.spill_loads_bytes.unwrap_or(0);
+                let stack = stats.stack_frame_bytes.unwrap_or(0);
+                assert!(
+                    regs > 0 && regs <= 128,
+                    "{target} gemm_q4_f32 {mode_name} {ep:?} regs={regs} out of (0, 128]"
+                );
+                assert_eq!(spills, 0, "{target} gemm_q4_f32 {mode_name} {ep:?} spilled");
+                assert_eq!(stack, 0, "{target} gemm_q4_f32 {mode_name} {ep:?} stack={stack}");
+
+                if !t_lhs {
+                    let occ = kernel.occupancy().expect("q4 large occupancy");
+                    assert_eq!(
+                        occ.active_blocks_per_sm, 2,
+                        "{target} gemm_q4_f32 {mode_name} {ep:?} large lost 25% occ"
+                    );
+                    if ep.has_silu() {
+                        max_q4_large_silu_regs = max_q4_large_silu_regs.max(regs);
+                    }
+                    // Verify companion sub-kernels via jit_stats_for (hits Gemv, gemv_batch_nt, tiny_m, Skinny)
+                    let probe_shapes = [
+                        (1u32, 256u32, 256u32), // Gemv
+                        (3, 129, 256),          // gemv_batch_nt (NT) / tiny_m (NN)
+                        (3, 129, 257),          // tiny_m (NT & NN)
+                        (17, 131, 127),         // Skinny
+                    ];
+                    for (pm, pn, pk) in probe_shapes {
+                        let (s, _, _, v) = kernel.jit_stats_for(pm, pn, pk);
+                        let sr = s.registers.unwrap_or(0);
+                        let ss =
+                            s.spill_stores_bytes.unwrap_or(0) + s.spill_loads_bytes.unwrap_or(0);
+                        assert!(
+                            sr > 0 && sr <= 64,
+                            "{target} gemm_q4_f32 {mode_name} {ep:?} {v:?}({pm}x{pn}x{pk}) regs={sr} > 64"
+                        );
+                        assert_eq!(
+                            ss, 0,
+                            "{target} gemm_q4_f32 {mode_name} {ep:?} {v:?}({pm}x{pn}x{pk}) spilled"
+                        );
+                    }
+                }
+                if target == TargetArch::Sm52 {
+                    q4_variants += 1;
+                }
+            }
         }
     }
 
     for &gs in &[2u32, 6, 64, 128] {
         for &t_rhs in &[true, false] {
             let cfg = GemmQ4Config::baseline(gs, t_rhs, EpilogueKind::None, TargetArch::Sm52);
-            let kernel = GemmQ4Kernel::compile(&ctx, cfg)
-                .unwrap_or_else(|e| panic!("sm_52 JIT failed for gemm_q4_f32 tr={t_rhs} g={gs}: {e}"));
+            let kernel = GemmQ4Kernel::compile(&ctx, cfg).unwrap_or_else(|e| {
+                panic!("sm_52 JIT failed for gemm_q4_f32 tr={t_rhs} g={gs}: {e}")
+            });
             assert!(kernel.ptx_source().contains(".target sm_52"));
-            assert!(kernel.jit_stats().registers.unwrap_or(0) > 0);
+            let regs = kernel.jit_stats().registers.unwrap_or(0);
+            assert!(regs > 0 && regs <= 128);
             q4_variants += 1;
         }
     }
 
     println!(
-        "[METRIC] sm52_ptx_jit: gemm_f32_variants={f32_variants} gemm_q4_variants={q4_variants} total={}",
+        "[METRIC] sm52_ptx_jit: gemm_f32_variants={f32_variants} gemm_q4_variants={q4_variants} total={} max_q4_large_silu_regs={max_q4_large_silu_regs} max_f32_silu_regs={max_f32_silu_regs}",
         f32_variants + q4_variants
     );
 }
