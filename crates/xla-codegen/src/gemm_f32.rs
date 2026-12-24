@@ -590,6 +590,90 @@ const fn should_use_f32_stream_k(
     total_tiles * k_chunks >= wave_ctas * 32
 }
 
+/// Selects an L2-lockstep Split-K factor (`2..=8`) for Launch 2's `tail_tiles` when a small
+/// number of lockstep K-slices achieves >= 90% wave fill on `wave_ctas` (e.g., `16 * 5 = 80`
+/// for `2048^2x5504 NT`, `24 * 5 = 120` for `4096^3 NT`). Lockstep Split-K shares `B` across
+/// all `tail_tiles` CTAs in each K-slice inside L2 (`1.6-1.7x` faster than unaligned Stream-K
+/// on deep-K NT tails); returns `None` to fall back to `40`-CTA Tail-Stream-K otherwise.
+#[inline]
+const fn select_tail_lockstep_split_k(tail_tiles: u32, k: u32, wave_ctas: u32) -> Option<u32> {
+    if tail_tiles < 8 || k < 1024 || wave_ctas == 0 {
+        return None;
+    }
+    let max_sk_by_k = k / 512;
+    let max_sk = if max_sk_by_k > 8 { 8 } else { max_sk_by_k };
+    if max_sk < 2 {
+        return None;
+    }
+    let mut best_sk = 0u32;
+    let mut best_eff = 0u64;
+    let mut sk = 2u32;
+    while sk <= max_sk {
+        let total = (tail_tiles as u64) * (sk as u64);
+        let waves = total.div_ceil(wave_ctas as u64);
+        let eff = (total * 1000) / (waves * (wave_ctas as u64));
+        // Prefer highest wave efficiency; ties keep smaller `sk` (fewer K-slices / atomics).
+        if eff >= 900 && eff > best_eff {
+            best_eff = eff;
+            best_sk = sk;
+            if eff == 1000 {
+                break;
+            }
+        }
+        sk += 1;
+    }
+    if best_sk >= 2 {
+        Some(best_sk)
+    } else {
+        None
+    }
+}
+
+/// Decides whether 2-Launch Split-DP + Tail-Lockstep-SK/Stream-K should run for `gemm_f32` NT `Large`.
+///
+/// For `transpose_rhs && epilogue == None && total_tiles > 128 && !total_tiles.is_multiple_of(wave_ctas)`
+/// (e.g., `2048^2x5504 NT` with `256 = 240 + 16` tiles):
+/// - Launch 1 runs the first `dp_tiles` (`240`) full-wave tiles via non-persistent 1D-swizzled DP
+///   (`grid = [dp_tiles, 1, batch]`: 100% L2 lockstep, zero persistent drift, zero atomics).
+/// - Launch 2 runs `StreamKZeroSplitsKernel` (zeroing ONLY the `<= wave_ctas - 1` split tail tiles)
+///   plus `wave_ctas`-CTA Stream-K (or Lockstep Tail-Split-K) on ONLY the `tail_tiles` (`16`) tiles
+///   (`tile_offset = dp_tiles`, `dp_tiles = 0`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+const fn should_use_f32_split_dp_stream_k(
+    epilogue: EpilogueKind,
+    has_workspace: bool,
+    transpose_rhs: bool,
+    sm_count: u32,
+    bm: u32,
+    bn: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+) -> bool {
+    if has_workspace
+        || !matches!(epilogue, EpilogueKind::None)
+        || !transpose_rhs
+        || m <= SKINNY32_MAX_M
+        || n == 0
+        || k < 4096
+        || batch == 0
+    {
+        return false;
+    }
+    let grid_m = m.div_ceil(bm);
+    let grid_n = n.div_ceil(bn);
+    let total_tiles = (grid_m as u64) * (grid_n as u64);
+    let wave_ctas = (sm_count as u64) * 2;
+    if total_tiles <= 128 || wave_ctas == 0 || total_tiles.is_multiple_of(wave_ctas) {
+        return false;
+    }
+    let tail_tiles = total_tiles % wave_ctas;
+    let k_chunks = k.div_ceil(16) as u64;
+    tail_tiles * k_chunks >= wave_ctas * 4
+}
+
 /// Compiled `gemm_f32` PTX kernel suite ready for zero-allocation launches, with automatic
 /// multi-variant dispatch (`Skinny16` / `Skinny32` / `LargeBk32` / `Large`), Persistent Stream-K,
 /// and unified Split-K.
@@ -862,6 +946,35 @@ impl GemmF32Kernel {
             )
     }
 
+    /// Returns `true` if [`Self::launch`] / [`Self::launch_with_workspace`] will dispatch
+    /// 2-Launch Split-DP + Tail-Stream-K (`Large` 1D-swizzled DP for `[0, dp_tiles)` +
+    /// `40`-CTA Tail-Stream-K for `[dp_tiles, total_tiles)`) for `(m, n, k, batch)`.
+    #[inline]
+    pub fn uses_split_dp_stream_k(
+        &self,
+        m: u32,
+        n: u32,
+        k: u32,
+        batch: u32,
+        has_workspace: bool,
+    ) -> bool {
+        self.large_streamk.is_some()
+            && self.streamk_zero.is_some()
+            && self.select_variant(m, n, k, batch) == GemmF32Variant::Large
+            && should_use_f32_split_dp_stream_k(
+                self.config.epilogue,
+                has_workspace,
+                self.config.transpose_rhs,
+                self.sm_count,
+                self.config.bm,
+                self.config.bn,
+                m,
+                n,
+                k,
+                batch,
+            )
+    }
+
     /// Selects the Split-K factor (`1` disables Split-K) for `(m, n, k, batch)`.
     #[inline]
     pub fn select_split_k(&self, m: u32, n: u32, k: u32, batch: u32, has_workspace: bool) -> u32 {
@@ -986,6 +1099,15 @@ impl GemmF32Kernel {
         args: &GemmF32LaunchArgs,
         splitk_workspace: Option<BufferSlice>,
     ) -> Result<()> {
+        if self.uses_split_dp_stream_k(
+            args.m,
+            args.n,
+            args.k,
+            args.batch,
+            splitk_workspace.is_some(),
+        ) {
+            return self.launch_with_split_dp_stream_k(arena, stream, args);
+        }
         if self.uses_stream_k(
             args.m,
             args.n,
@@ -1003,6 +1125,218 @@ impl GemmF32Kernel {
             splitk_workspace.is_some(),
         );
         self.launch_with_split_k(arena, stream, args, sk, splitk_workspace)
+    }
+
+    /// Launches 2-Launch Split-DP + Tail-Stream-K explicitly (for `Large` `128x128x16`,
+    /// `EpilogueKind::None`):
+    /// - Launch 1: Non-persistent 1D-swizzled `Large` DP kernel running tiles `[0, dp_tiles)`
+    ///   (`grid = [dp_tiles, 1, batch]`, 100% L2 lockstep, zero persistent drift, zero atomics).
+    /// - Launch 2: `StreamKZeroSplitsKernel` (zeroing ONLY split boundary tiles in `[dp_tiles, total_tiles)`)
+    ///   plus `num_ctas`-CTA Stream-K (or Lockstep Tail-Split-K) running ONLY `[dp_tiles, total_tiles)`
+    ///   (`dp_tiles = 0`, `tile_offset = dp_tiles`).
+    pub fn launch_with_split_dp_stream_k(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &GemmF32LaunchArgs,
+    ) -> Result<()> {
+        if self.config.epilogue != EpilogueKind::None {
+            return Err(CodegenError::InvalidLaunch(
+                "Split-DP + Tail-Stream-K only supports EpilogueKind::None".into(),
+            ));
+        }
+        let (sub, zero_kern) = match (self.large_streamk.as_ref(), self.streamk_zero.as_ref()) {
+            (Some(s), Some(z)) => (s, z),
+            _ => {
+                return Err(CodegenError::InvalidLaunch(
+                    "Stream-K kernel not compiled for this GemmF32Config".into(),
+                ));
+            }
+        };
+        if args.batch == 0 || args.m == 0 || args.n == 0 {
+            return Ok(());
+        }
+
+        let mat_a_bytes = (args.m as usize) * (args.k as usize) * 4;
+        let mat_b_bytes = (args.k as usize) * (args.n as usize) * 4;
+        let mat_c_bytes = (args.m as usize) * (args.n as usize) * 4;
+        let last_b = (args.batch - 1) as usize;
+        let req_a = last_b * (args.batch_stride_a_bytes as usize) + mat_a_bytes;
+        let req_b = last_b * (args.batch_stride_b_bytes as usize) + mat_b_bytes;
+        let req_c = last_b * (args.batch_stride_c_bytes as usize) + mat_c_bytes;
+        if args.a.len < req_a {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "A buffer too small: len {} < required {req_a}",
+                args.a.len
+            )));
+        }
+        if args.b.len < req_b {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "B buffer too small: len {} < required {req_b}",
+                args.b.len
+            )));
+        }
+        if args.c.len < req_c {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "C buffer too small: len {} < required {req_c}",
+                args.c.len
+            )));
+        }
+
+        if args.k == 0 {
+            return memset_c_for_atomic_splitk(
+                arena,
+                stream,
+                args.c,
+                args.batch,
+                mat_c_bytes,
+                args.batch_stride_c_bytes,
+            );
+        }
+
+        let (launch1_dp_tiles, tail_plan) = StreamKPlan::compute_split_dp_tail(
+            args.m,
+            args.n,
+            args.k,
+            sub.bm,
+            sub.bn,
+            self.config.bk,
+            self.sm_count,
+            2,
+        )
+        .ok_or_else(|| {
+            CodegenError::InvalidLaunch("Split-DP + Tail-Stream-K total_work overflowed u32".into())
+        })?;
+
+        let mut ptr_a = arena.device_ptr(args.a)?;
+        let mut ptr_b = arena.device_ptr(args.b)?;
+        let mut ptr_c = arena.device_ptr(args.c)?;
+        let mut m = args.m;
+        let mut n = args.n;
+        let mut k = args.k;
+        let mut bs_a = args.batch_stride_a_bytes;
+        let mut bs_b = args.batch_stride_b_bytes;
+        let mut bs_c = args.batch_stride_c_bytes;
+
+        // Launch 1: Non-persistent 1D-swizzled DP covering tile_id in [0, launch1_dp_tiles)
+        if launch1_dp_tiles > 0 {
+            let dp_grid = [launch1_dp_tiles, 1, args.batch];
+            let dp_block = [self.config.num_threads(), 1, 1];
+            let mut dp_params: [*mut c_void; 9] = [
+                (&mut ptr_a as *mut u64).cast(),
+                (&mut ptr_b as *mut u64).cast(),
+                (&mut ptr_c as *mut u64).cast(),
+                (&mut m as *mut u32).cast(),
+                (&mut n as *mut u32).cast(),
+                (&mut k as *mut u32).cast(),
+                (&mut bs_a as *mut u64).cast(),
+                (&mut bs_b as *mut u64).cast(),
+                (&mut bs_c as *mut u64).cast(),
+            ];
+            unsafe {
+                self.kernel
+                    .launch(stream, dp_grid, dp_block, 0, &mut dp_params)?;
+            }
+        }
+
+        // Launch 2: Zero ONLY tail tiles [launch1_dp_tiles, total_tiles) + either:
+        //   (a) Lockstep Tail-Split-K (grid = [tail_tiles, 1, batch * tail_sk]) when a small
+        //       number of L2-lockstep K-slices hits >= 90% wave fill (1.6x faster on deep-K NT!),
+        //   (b) 40-CTA Tail-Stream-K (grid = [tail_plan.num_ctas, 1, batch]) otherwise.
+        if tail_plan.sk_total_work > 0 {
+            let total_tiles =
+                args.m.div_ceil(sub.bm).saturating_mul(args.n.div_ceil(sub.bn));
+            let tail_tiles = total_tiles.saturating_sub(launch1_dp_tiles);
+            let wave_ctas = self.sm_count.max(1).saturating_mul(2);
+            if let Some(tail_sk) = select_tail_lockstep_split_k(tail_tiles, args.k, wave_ctas) {
+                let grid_z = args.batch.checked_mul(tail_sk).ok_or_else(|| {
+                    CodegenError::InvalidLaunch("batch * tail_sk overflowed u32".into())
+                })?;
+                // Zero ONLY the `tail_tiles` tiles in [launch1_dp_tiles, total_tiles) using
+                // StreamKZeroSplitsKernel (k_chunks=2, num_ctas=2*tail_tiles -> even cids zero
+                // each tail tile exactly once; OOB & inter-batch canaries strictly preserved!).
+                let zero_plan = StreamKPlan {
+                    dp_tiles: 0,
+                    tile_offset: launch1_dp_tiles,
+                    k_chunks: 2,
+                    sk_total_work: tail_tiles * 2,
+                    num_ctas: tail_tiles * 2,
+                    has_split_tiles: true,
+                };
+                zero_kern.launch(
+                    stream,
+                    ptr_c,
+                    args.m,
+                    args.n,
+                    args.batch,
+                    args.batch_stride_c_bytes,
+                    zero_plan,
+                )?;
+                let mut sk_param = tail_sk;
+                let mut use_atomic: u32 = 1;
+                let mut tile_offset = launch1_dp_tiles;
+                let sk_grid = [tail_tiles, 1, grid_z];
+                let sk_block = [self.large_sk.num_threads, 1, 1];
+                let mut sk_params: [*mut c_void; 12] = [
+                    (&mut ptr_a as *mut u64).cast(),
+                    (&mut ptr_b as *mut u64).cast(),
+                    (&mut ptr_c as *mut u64).cast(),
+                    (&mut m as *mut u32).cast(),
+                    (&mut n as *mut u32).cast(),
+                    (&mut k as *mut u32).cast(),
+                    (&mut bs_a as *mut u64).cast(),
+                    (&mut bs_b as *mut u64).cast(),
+                    (&mut bs_c as *mut u64).cast(),
+                    (&mut sk_param as *mut u32).cast(),
+                    (&mut use_atomic as *mut u32).cast(),
+                    (&mut tile_offset as *mut u32).cast(),
+                ];
+                unsafe {
+                    self.large_sk
+                        .kernel
+                        .launch(stream, sk_grid, sk_block, 0, &mut sk_params)?;
+                }
+            } else {
+                if tail_plan.has_split_tiles {
+                    zero_kern.launch(
+                        stream,
+                        ptr_c,
+                        args.m,
+                        args.n,
+                        args.batch,
+                        args.batch_stride_c_bytes,
+                        tail_plan,
+                    )?;
+                }
+                let mut dp_tiles = tail_plan.dp_tiles; // 0
+                let mut tile_offset = tail_plan.tile_offset; // launch1_dp_tiles
+                let mut k_chunks = tail_plan.k_chunks;
+                let mut total_work = tail_plan.sk_total_work;
+                let sk_grid = [tail_plan.num_ctas, 1, args.batch];
+                let sk_block = [sub.num_threads, 1, 1];
+                let mut sk_params: [*mut c_void; 13] = [
+                    (&mut ptr_a as *mut u64).cast(),
+                    (&mut ptr_b as *mut u64).cast(),
+                    (&mut ptr_c as *mut u64).cast(),
+                    (&mut m as *mut u32).cast(),
+                    (&mut n as *mut u32).cast(),
+                    (&mut k as *mut u32).cast(),
+                    (&mut bs_a as *mut u64).cast(),
+                    (&mut bs_b as *mut u64).cast(),
+                    (&mut bs_c as *mut u64).cast(),
+                    (&mut dp_tiles as *mut u32).cast(),
+                    (&mut tile_offset as *mut u32).cast(),
+                    (&mut k_chunks as *mut u32).cast(),
+                    (&mut total_work as *mut u32).cast(),
+                ];
+                unsafe {
+                    sub.kernel
+                        .launch(stream, sk_grid, sk_block, 0, &mut sk_params)?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Launches the `Large` (`128x128x16`) Persistent Stream-K kernel explicitly (for `EpilogueKind::None`).
@@ -1103,10 +1437,11 @@ impl GemmF32Kernel {
                 )?;
             }
             let mut dp_tiles = plan.dp_tiles;
+            let mut tile_offset = plan.tile_offset;
             let mut k_chunks = plan.k_chunks;
             let mut total_work = plan.sk_total_work;
             let grid = [plan.num_ctas, 1, args.batch];
-            let mut params: [*mut c_void; 12] = [
+            let mut params: [*mut c_void; 13] = [
                 (&mut ptr_a as *mut u64).cast(),
                 (&mut ptr_b as *mut u64).cast(),
                 (&mut ptr_c as *mut u64).cast(),
@@ -1117,6 +1452,7 @@ impl GemmF32Kernel {
                 (&mut bs_b as *mut u64).cast(),
                 (&mut bs_c as *mut u64).cast(),
                 (&mut dp_tiles as *mut u32).cast(),
+                (&mut tile_offset as *mut u32).cast(),
                 (&mut k_chunks as *mut u32).cast(),
                 (&mut total_work as *mut u32).cast(),
             ];
@@ -1252,7 +1588,8 @@ impl GemmF32Kernel {
                 let mut ptr_ws = arena.device_ptr(ws_slice)?;
                 let mut ws_slice_stride = (args.m as u64) * (args.n as u64) * 4;
                 let mut use_atomic: u32 = 0;
-                let mut params: [*mut c_void; 11] = [
+                let mut tile_offset: u32 = 0;
+                let mut params: [*mut c_void; 12] = [
                     (&mut ptr_a as *mut u64).cast(),
                     (&mut ptr_b as *mut u64).cast(),
                     (&mut ptr_ws as *mut u64).cast(),
@@ -1264,6 +1601,7 @@ impl GemmF32Kernel {
                     (&mut ws_slice_stride as *mut u64).cast(),
                     (&mut sk_param as *mut u32).cast(),
                     (&mut use_atomic as *mut u32).cast(),
+                    (&mut tile_offset as *mut u32).cast(),
                 ];
                 unsafe {
                     sub.kernel.launch(stream, grid, block, 0, &mut params)?;
@@ -1290,7 +1628,8 @@ impl GemmF32Kernel {
                     args.batch_stride_c_bytes,
                 )?;
                 let mut use_atomic: u32 = 1;
-                let mut params: [*mut c_void; 11] = [
+                let mut tile_offset: u32 = 0;
+                let mut params: [*mut c_void; 12] = [
                     (&mut ptr_a as *mut u64).cast(),
                     (&mut ptr_b as *mut u64).cast(),
                     (&mut ptr_c as *mut u64).cast(),
@@ -1302,6 +1641,7 @@ impl GemmF32Kernel {
                     (&mut bs_c as *mut u64).cast(),
                     (&mut sk_param as *mut u32).cast(),
                     (&mut use_atomic as *mut u32).cast(),
+                    (&mut tile_offset as *mut u32).cast(),
                 ];
                 unsafe {
                     sub.kernel.launch(stream, grid, block, 0, &mut params)?;
@@ -1486,10 +1826,12 @@ fn emit_gemm_f32_ptx_impl(
     if split_k {
         writeln!(out, "    .param .u64 param_bs_c,").unwrap();
         writeln!(out, "    .param .u32 param_split_k,").unwrap();
-        writeln!(out, "    .param .u32 param_use_atomic").unwrap();
+        writeln!(out, "    .param .u32 param_use_atomic,").unwrap();
+        writeln!(out, "    .param .u32 param_tile_offset").unwrap();
     } else if stream_k {
         writeln!(out, "    .param .u64 param_bs_c,").unwrap();
         writeln!(out, "    .param .u32 param_dp_tiles,").unwrap();
+        writeln!(out, "    .param .u32 param_tile_offset,").unwrap();
         writeln!(out, "    .param .u32 param_k_chunks,").unwrap();
         writeln!(out, "    .param .u32 param_total_work").unwrap();
     } else {
@@ -1725,13 +2067,32 @@ fn emit_gemm_f32_ptx_impl(
 }
 
 /// Emits 2D L2 CTA tile swizzling (`GROUP_M = 8` super-tile snake order) into `%r_bm` and `%r_bn`.
-fn emit_cta_swizzle(out: &mut String, bm: u32, bn: u32) {
+///
+/// Derives `grid_n = ceil(%r_n / bn)` and `grid_m = ceil(%r_m / bm)` from `%r_m`/`%r_n` so both
+/// standard 2D launches (`grid = [grid_n, grid_m, batch]`) and 1D-swizzled Split-DP Launch 1
+/// (`grid = [dp_tiles, 1, batch]`) map `tile_id = ctaid.y * grid_n + ctaid.x` identically to
+/// [`crate::splitk::emit_tile_id_swizzle`].
+fn emit_cta_swizzle(out: &mut String, bm: u32, bn: u32, split_k: bool) {
     writeln!(out, "    // 2D L2 CTA swizzle (GROUP_M = {SWIZZLE_GROUP_M})").unwrap();
-    writeln!(out, "    mov.u32 %r_t0, %nctaid.x;").unwrap(); // grid_n
-    writeln!(out, "    mov.u32 %r_t1, %nctaid.y;").unwrap(); // grid_m
+    writeln!(out, "    add.u32 %r_t0, %r_n, {};", bn - 1).unwrap();
+    if bn.is_power_of_two() {
+        writeln!(out, "    shr.u32 %r_t0, %r_t0, {};", bn.trailing_zeros()).unwrap();
+    } else {
+        writeln!(out, "    div.u32 %r_t0, %r_t0, {bn};").unwrap();
+    }
+    writeln!(out, "    add.u32 %r_t1, %r_m, {};", bm - 1).unwrap();
+    if bm.is_power_of_two() {
+        writeln!(out, "    shr.u32 %r_t1, %r_t1, {};", bm.trailing_zeros()).unwrap();
+    } else {
+        writeln!(out, "    div.u32 %r_t1, %r_t1, {bm};").unwrap();
+    }
     writeln!(out, "    mov.u32 %r_bx, %ctaid.x;").unwrap();
     writeln!(out, "    mov.u32 %r_by, %ctaid.y;").unwrap();
     writeln!(out, "    mad.lo.u32 %r_t2, %r_by, %r_t0, %r_bx;").unwrap(); // pid
+    if split_k {
+        writeln!(out, "    ld.param.u32 %r_t3, [param_tile_offset];").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_t2, %r_t3;").unwrap();
+    }
     writeln!(
         out,
         "    shl.b32 %r_t3, %r_t0, {};",
@@ -1904,7 +2265,7 @@ fn emit_split_stage_bk32_fast_path(
         )
         .unwrap();
     } else {
-        emit_cta_swizzle(out, bm, bn);
+        emit_cta_swizzle(out, bm, bn, split_k);
     }
     emit_thread_tile_coords(out, config);
 
@@ -2647,7 +3008,7 @@ fn emit_fast_path(
         writeln!(out, "    ld.shared.u32 %r_bm, [smem + {}];", smem_tail_off + 12).unwrap();
         writeln!(out, "    ld.shared.u32 %r_bn, [smem + {}];", smem_tail_off + 16).unwrap();
     } else {
-        emit_cta_swizzle(out, bm, bn);
+        emit_cta_swizzle(out, bm, bn, split_k);
     }
     emit_thread_tile_coords(out, config);
     emit_smem_read_ptrs(out, config);
@@ -3601,7 +3962,7 @@ fn emit_fallback_path(
         )
         .unwrap();
     } else {
-        emit_cta_swizzle(out, bm, bn);
+        emit_cta_swizzle(out, bm, bn, split_k);
     }
     emit_thread_tile_coords(out, config);
     emit_smem_read_ptrs(out, config);
@@ -3913,7 +4274,7 @@ fn emit_epilogue(
         )
         .unwrap();
     } else {
-        emit_cta_swizzle(out, bm, bn);
+        emit_cta_swizzle(out, bm, bn, split_k);
     }
     emit_thread_tile_coords(out, config);
 

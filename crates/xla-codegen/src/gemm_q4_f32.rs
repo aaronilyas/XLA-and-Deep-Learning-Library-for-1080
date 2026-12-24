@@ -60,13 +60,16 @@ const GEMV1_NN_WARPS: u32 = GEMV1_NN_THREADS / 32;
 const GEMV1_NN_SMEM_STRIDE: u32 = 260;
 const GEMV1_NN_SMEM_BYTES: u32 = GEMV1_NN_WARPS * GEMV1_NN_SMEM_STRIDE * 4;
 
-/// Batched `2 <= M <= 8` NT Q4 GEMV (`4` warps = `128` threads, `16` K-lanes x `2` N-subwarps x
-/// `4` cols/thread = `BN = 32` cols/CTA, `K_step = 256` via `4x ld.global.cs.v2.u32` = `128 B`
-/// full cache line/col + `32 B` `g32` scale sector, single-buffered transposed XOR-swizzled
-/// `As[2][16][16][4]` = `8,192 B` + `64 B` Stream-K tail = `8,256 B` SMEM (0 STS & 0 LDS bank
-/// conflicts, `16` FMAs/`LDS.128`, `<= 72` regs, `0` spills, `0` stack -> `7 CTAs/SM = 28 warps/SM
-/// = 43.75%` occ on BOTH `sm_61` & `sm_52`, fitting all `128` tiles of `N = 4096` in a SINGLE
-/// wave with `28 KB/SM` in flight!).
+/// Batched `2 <= M <= 8` NT Q4 GEMV (`4` warps = `128` threads, `8` K-lanes (`lane & 7`) x
+/// `v4.u32` (`16 B = 32` nibbles/col -> `128 B` exact cache line/col + `32 B` `g32` scale sector)
+/// Batched `2 <= M <= 8` NT Q4 GEMV (`4` warps = `128` threads: `16` K-lanes x `v2.u32` = `128 B`
+/// exact cache line/col + `32 B` `g32` scale sector x `8` N-subwarps x `C_t = 4` cols/thread =
+/// `BN = 32` cols/CTA, `K_step = 256`). Hoists `%rd_a`/`%r_wr_a`/`%r_kbase`/`%r_smem_base`,
+/// overlaps `W(next)` + `S(next)` directly into freed `%rq0..7`/`%f_s0..3` at `k_j == 15` (zero
+/// extra prefetch regs, zero `mov`), overlaps `A(next)` row_half 0 behind Barrier 1, uses fast
+/// `k + 256 <= kend` path, 4-const zero-shift `lop3`, XOR-swizzled `As[8 KB]` (`32` `LDS.128`/tile
+/// = `16` FMAs/`LDS.128`), and 4-step `shfl.sync.down` (`8, 4, 2, 1`). Fits in `<= 72` regs, `0`
+/// spills, `0` stack, `8,192 / 8,256 B` SMEM -> `7 CTAs/SM = 43.75%` occ on `sm_61` & `sm_52`.
 const GEMVB_NT_WARPS_PER_CTA: u32 = 4;
 const GEMVB_NT_COLS_PER_THREAD: u32 = 4;
 const GEMVB_NT_BN: u32 = 32;
@@ -330,8 +333,9 @@ const fn should_use_q4_gemvb_stream_k(
             return false;
         }
         // Single-wave DP (`total_tiles <= nt_wave_ctas` and >= 75% wave fill, e.g. N=4096 -> 128/140)
-        // avoids Stream-K zero-kernel launch + atomic overhead; activate Stream-K when underfilled
-        // (`total_tiles < 100`, e.g. narrow N <= 3072) or multi-wave with a partial tail wave.
+        // beats 140-CTA Stream-K by +5-6% on 8x4096^2 (avoids ~4 us zero-kernel + atomic overhead);
+        // activate Stream-K when underfilled (`total_tiles < 105`, e.g. narrow N <= 3072) or
+        // multi-wave with a partial tail wave.
         if total_tiles <= nt_wave_ctas {
             if total_tiles * 4 >= nt_wave_ctas * 3 {
                 return false;
@@ -1735,6 +1739,7 @@ impl GemmQ4Kernel {
         let mut bs_b = args.batch_stride_b_bytes;
         let mut bs_c = args.batch_stride_c_bytes;
         let mut dp_tiles = plan.dp_tiles;
+        let mut tile_offset = plan.tile_offset;
         let mut k_chunks = plan.k_chunks;
         let mut total_work = plan.sk_total_work;
 
@@ -1756,7 +1761,7 @@ impl GemmQ4Kernel {
             let gs_shift = self.config.group_size.trailing_zeros();
             let mut stride_w: u64 = (args.n as u64) * 2;
             let mut stride_ws: u64 = ((args.n >> gs_shift) as u64) * 16;
-            let mut params: [*mut c_void; 16] = [
+            let mut params: [*mut c_void; 17] = [
                 (&mut ptr_a as *mut u64).cast(),
                 (&mut ptr_b_nibbles as *mut u64).cast(),
                 (&mut ptr_b_scales as *mut u64).cast(),
@@ -1769,6 +1774,7 @@ impl GemmQ4Kernel {
                 (&mut bs_b as *mut u64).cast(),
                 (&mut bs_c as *mut u64).cast(),
                 (&mut dp_tiles as *mut u32).cast(),
+                (&mut tile_offset as *mut u32).cast(),
                 (&mut k_chunks as *mut u32).cast(),
                 (&mut total_work as *mut u32).cast(),
                 (&mut stride_w as *mut u64).cast(),
@@ -1778,7 +1784,7 @@ impl GemmQ4Kernel {
                 sub.kernel.launch(stream, grid, block, 0, &mut params)?;
             }
         } else {
-            let mut params: [*mut c_void; 14] = [
+            let mut params: [*mut c_void; 15] = [
                 (&mut ptr_a as *mut u64).cast(),
                 (&mut ptr_b_nibbles as *mut u64).cast(),
                 (&mut ptr_b_scales as *mut u64).cast(),
@@ -1791,6 +1797,7 @@ impl GemmQ4Kernel {
                 (&mut bs_b as *mut u64).cast(),
                 (&mut bs_c as *mut u64).cast(),
                 (&mut dp_tiles as *mut u32).cast(),
+                (&mut tile_offset as *mut u32).cast(),
                 (&mut k_chunks as *mut u32).cast(),
                 (&mut total_work as *mut u32).cast(),
             ];
@@ -2223,6 +2230,7 @@ fn emit_gemm_q4_f32_ptx_impl(
     } else if stream_k {
         writeln!(out, "    .param .u64 param_bs_c,").unwrap();
         writeln!(out, "    .param .u32 param_dp_tiles,").unwrap();
+        writeln!(out, "    .param .u32 param_tile_offset,").unwrap();
         writeln!(out, "    .param .u32 param_k_chunks,").unwrap();
         writeln!(out, "    .param .u32 param_total_work").unwrap();
     } else {
@@ -5606,16 +5614,18 @@ fn emit_gemv1_q4_nt_ptx(config: &GemmQ4Config) -> String {
 
 /// Emits batched `2 <= M <= 8` NT Q4 GEMV PTX (`W[N, K]`, K-contiguous):
 ///
-/// - `4` warps = `128` threads (`l_k = lane & 15` = 16 K-lanes, `l_n = tid >> 4` = 8 N-subwarps,
+/// - `4` warps = `128` threads (`l_k = tid & 15` = 16 K-lanes x `v2.u32` = `8 B = 16` nibbles/col ->
+///   `128 B` exact cache line/col + `32 B` `g32` scale sector; `l_n = tid >> 4` = 8 N-subwarps x
 ///   `C_t = 4` cols/thread -> `BN = 32` cols/CTA, `K_step = 256`).
-/// - Coalesced `4x ld.global.cs.v2.u32` (`128 B` full cache line/col across 16 K-lanes,
-///   `1,024 B/warp`, `28 KB/SM` in flight across 7 CTAs/SM) + `4x ld.global.nc.f32` scales
-///   (`32 B` full g32 sector across 16 K-lanes).
-/// - Single-buffered transposed XOR-swizzled `As[2][16][16][4]` = `8,192 B` SMEM (`+ 64 B`
-///   Stream-K tail = `8,256 B`), 2-way parallel `A` `LDG.128`, `16` FMAs/`LDS.128`, zero-shift
-///   4-const `lop3` (`0xEA`), `M <= 4` row-skip, and 4-step `shfl.sync.down` (`8, 4, 2, 1`).
-/// - Fits in `<= 72` regs, `0` spills, `0` stack -> `7 CTAs/SM = 28 warps/SM = 43.75%` occupancy
-///   (`140` CTAs/wave) on BOTH `sm_61` AND `sm_52`, with optional 140-CTA Hybrid DP + Stream-K.
+/// - Hoisted `%rd_a`, `%r_wr_a`, `%r_smem_base`, `%r_kbase` (zero per-tile address recomputation).
+/// - Zero-extra-reg 2-stage prefetch: issues `W(next)` + `S(next)` directly into freed `%rq0..7` /
+///   `%f_s0..3` at `k_j == 15` (before final 32 FMAs + `A(next)` + 2 barriers), and overlaps
+///   `A(next)` row_half 0 (`%fa0..3` + `%fw0..3`) before Barrier 1.
+/// - Fast `k + 256 <= kend` inner path, 4-const zero-shift `lop3`, 0-bank-conflict XOR-swizzled
+///   `As[8 KB]` (`32` `LDS.128`/tile = `16` FMAs/`LDS.128`), `M <= 4` row-skip, and 4-step
+///   `shfl.sync.down` (`8, 4, 2, 1`).
+/// - Fits in `<= 72` regs, `0` spills, `0` stack, `8,192 / 8,256 B` SMEM -> `7 CTAs/SM = 28 warps/SM
+///   = 43.75%` occupancy (`140` CTAs/wave) on BOTH `sm_61` AND `sm_52`.
 fn emit_gemv_batch_q4_nt_ptx(config: &GemmQ4Config) -> String {
     emit_gemv_batch_q4_nt_ptx_impl(config, false)
 }
@@ -5634,7 +5644,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
         gemv_kernel_name(config, "mb")
     };
     let const_scale_step = gs.is_power_of_two() && gs <= GEMVB_NT_K_STEP;
-    let acc_count = GEMV_BATCH_MAX_M * GEMVB_NT_COLS_PER_THREAD; // 16
+    let acc_count = GEMV_BATCH_MAX_M * GEMVB_NT_COLS_PER_THREAD; // 32
     let smem_bytes = if stream_k {
         GEMVB_NT_STREAMK_SMEM_BYTES
     } else {
@@ -5647,7 +5657,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
         "NT_MB_EXIT"
     };
 
-    let mut out = String::with_capacity(48 * 1024);
+    let mut out = String::with_capacity(64 * 1024);
 
     writeln!(out, ".version 7.8").unwrap();
     writeln!(out, ".target {}", config.target.ptx_target()).unwrap();
@@ -5670,6 +5680,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     if stream_k {
         writeln!(out, "    .param .u64 param_bs_c,").unwrap();
         writeln!(out, "    .param .u32 param_dp_tiles,").unwrap();
+        writeln!(out, "    .param .u32 param_tile_offset,").unwrap();
         writeln!(out, "    .param .u32 param_k_chunks,").unwrap();
         writeln!(out, "    .param .u32 param_total_work").unwrap();
     } else {
@@ -5684,7 +5695,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
 
     writeln!(
         out,
-        "    .reg .pred %p0, %p1, %p_next, %p_c0, %p_c1, %p_c2, %p_c3, %p_w0, %p_lk0, %p_ep0;"
+        "    .reg .pred %p0, %p1, %p_next, %p_fast, %p_c0, %p_c1, %p_c2, %p_c3, %p_w0, %p_lk0, %p_ep0;"
     )
     .unwrap();
     if stream_k {
@@ -5783,7 +5794,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    mad.lo.u64 %rd_bq, %rd_bz, %rd_tmp, %rd_bq;").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_bs, %rd_bz, %rd_tmp, %rd_bs;").unwrap();
 
-    // Thread mapping: l_k = tid & 15 (16 K-lanes, 16 weights = 8 B v2.u32 -> 128 B full line/col),
+    // Thread mapping: l_k = tid & 15 (16 K-lanes x 16 nibbles = 8 B v2.u32 -> 128 B full line/col!),
     // subwarp = tid >> 4 (8 N-subwarps x 4 cols = 32 = BN cols/CTA!)
     writeln!(out, "    and.b32 %r_lk, %r_tid, 15;").unwrap();
     writeln!(out, "    shr.u32 %r_t0, %r_tid, 4;").unwrap();
@@ -5800,9 +5811,8 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    setp.le.u32 %p_m4, %r_m, 4;").unwrap();
 
     // Single-buffered transposed XOR-swizzled SMEM: As[2 row_halves][16 k_j][16 swiz_lk][4 rows] = 8,192 B
-    // Writer (128t): warp = tid >> 5 (0..3), lane = tid & 31 -> arow = lane & 3 (0..3), k_sub = lane >> 2 (0..7)
-    // Pass 0/2: k_vec = warp * 8 + k_sub (0..31); Pass 1/3: k_vec + 32 (+128 B SMEM, +512 B A!)
-    // lk_w = k_vec >> 2 (0..7), ch_w = k_vec & 3 (0..3), swiz_lk = lk_w ^ (ch_w << 1) -> ZERO STS & LDS conflicts!
+    // Writer (128t): arow = tid & 3, k_vec = tid >> 2 (0..31), lk_w = k_vec >> 2 (0..7),
+    // ch_w = k_vec & 3 (0..3), swiz_lk = lk_w ^ (ch_w << 1) -> ZERO STS & LDS bank conflicts!
     writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
     writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
     writeln!(out, "    and.b32 %r_t5, %r_tid, 31;").unwrap(); // lane (0..31)
@@ -5813,7 +5823,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    or.b32 %r_t1, %r_t2, %r_t1;").unwrap(); // k_vec (0..31)
     writeln!(out, "    shr.u32 %r_t2, %r_t1, 2;").unwrap(); // lk_w (0..7)
     writeln!(out, "    and.b32 %r_t3, %r_t1, 3;").unwrap(); // ch_w (0..3)
-    writeln!(out, "    shl.b32 %r_t4, %r_t3, 1;").unwrap(); // ch_w << 1 (0,2,4,6)
+    writeln!(out, "    shl.b32 %r_t4, %r_t3, 1;").unwrap(); // ch_w << 1
     writeln!(out, "    xor.b32 %r_t2, %r_t2, %r_t4;").unwrap(); // swiz_lk (0..7)
     writeln!(out, "    shl.b32 %r_t3, %r_t3, 10;").unwrap(); // ch_w * 1024
     writeln!(out, "    shl.b32 %r_t2, %r_t2, 4;").unwrap(); // swiz_lk * 16
@@ -5825,7 +5835,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    setp.lt.u32 %p_ar0, %r_t0, %r_m;").unwrap();
     writeln!(out, "    add.u32 %r_t2, %r_t0, 4;").unwrap();
     writeln!(out, "    setp.lt.u32 %p_ar1, %r_t2, %r_m;").unwrap();
-    writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_vec * 4
+    writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_vec * 4 (0..124)
     writeln!(out, "    add.u32 %r_t1, %r_kstart, %r_t1;").unwrap();
     writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
     writeln!(out, "    mad.wide.u32 %rd_tmp, %r_t0, %r_k, %rd_tmp;").unwrap();
@@ -5834,10 +5844,10 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
 
     // Hoisted B nibble & scale pointers (each K-lane owns 16 nibbles = 8 B -> 128 B full line/col!)
     writeln!(out, "    shr.u32 %r_t0, %r_k, 1;").unwrap();
-    writeln!(out, "    shr.u32 %r_t1, %r_kstart, 1;").unwrap();
-    writeln!(out, "    shl.b32 %r_t2, %r_lk, 3;").unwrap(); // l_k * 8 B
-    writeln!(out, "    add.u32 %r_t1, %r_t1, %r_t2;").unwrap();
-    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+    writeln!(out, "    shr.u32 %r_t3, %r_kstart, 1;").unwrap();
+    writeln!(out, "    shl.b32 %r_t4, %r_lk, 3;").unwrap(); // l_k * 8 B
+    writeln!(out, "    add.u32 %r_t3, %r_t3, %r_t4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t3;").unwrap();
     writeln!(out, "    mad.wide.u32 %rd_tmp, %r_col0, %r_t0, %rd_tmp;").unwrap();
     writeln!(out, "    add.u64 %rd_w0, %rd_bq, %rd_tmp;").unwrap();
 
@@ -5851,18 +5861,146 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    shl.b64 %rd_tmp, %rd_tmp, 2;").unwrap();
     if const_scale_step {
         writeln!(out, "    add.u64 %rd_ws0, %rd_bs, %rd_tmp;").unwrap();
-        writeln!(out, "    shl.b32 %r_t1, %r_lk, 4;").unwrap(); // l_k * 16
-        writeln!(out, "    add.u32 %r_t1, %r_kstart, %r_t1;").unwrap();
-        writeln!(out, "    shr.u32 %r_t1, %r_t1, {gs_shift};").unwrap();
-        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap();
-        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+        writeln!(out, "    shl.b32 %r_t3, %r_lk, 4;").unwrap(); // l_k * 16
+        writeln!(out, "    add.u32 %r_t3, %r_kstart, %r_t3;").unwrap();
+        writeln!(out, "    shr.u32 %r_t3, %r_t3, {gs_shift};").unwrap();
+        writeln!(out, "    shl.b32 %r_t3, %r_t3, 2;").unwrap();
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t3;").unwrap();
         writeln!(out, "    add.u64 %rd_ws0, %rd_ws0, %rd_tmp;").unwrap();
     } else {
         writeln!(out, "    add.u64 %rd_ws_row0, %rd_bs, %rd_tmp;").unwrap();
     }
     writeln!(out, "    mov.u32 %r_kbase, %r_kstart;").unwrap();
 
-    // === MAIN SINGLE-BUFFERED 8KB SMEM / <=72-REG K-LOOP (7 CTAs/SM = 43.75% occ, 140 CTAs/wave!) ===
+    // === PROLOGUE: Load tile 0 (W0 -> %rq0..7, S0 -> %f_s0..3, A0 -> As) & advance pointers ===
+    writeln!(out, "    shl.b32 %r_t0, %r_lk, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kstart;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_w0, %r_t0, %r_kend;").unwrap();
+    if !const_scale_step {
+        emit_div_u32(&mut out, "%r_t0", gs, "%r_t2");
+        writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t2;").unwrap();
+        writeln!(out, "    add.u64 %rd_ws0, %rd_ws_row0, %rd_tmp;").unwrap();
+    }
+    for i in 0..8u32 {
+        writeln!(out, "    mov.u32 %rq{i}, 0x88888888;").unwrap();
+    }
+    for c in 0..4u32 {
+        writeln!(out, "    mov.f32 %f_s{c}, 0f00000000;").unwrap();
+    }
+    writeln!(out, "    shr.u32 %r_t2, %r_k, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t2;").unwrap();
+    writeln!(out, "    mov.u64 %rd_addr, %rd_w0;").unwrap();
+    for c in 0..4u32 {
+        if c > 0 {
+            writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tmp;").unwrap();
+        }
+        writeln!(out, "    and.pred %p0, %p_w0, %p_c{c};").unwrap();
+        writeln!(
+            out,
+            "    @%p0 ld.global.cs.v2.u32 {{%rq{}, %rq{}}}, [%rd_addr];",
+            c * 2,
+            c * 2 + 1
+        )
+        .unwrap();
+    }
+    if const_scale_step {
+        writeln!(out, "    shr.u32 %r_t0, %r_k, {gs_shift};").unwrap();
+    } else {
+        emit_div_u32(&mut out, "%r_k", gs, "%r_t0");
+    }
+    writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t0;").unwrap();
+    writeln!(out, "    mov.u64 %rd_addr, %rd_ws0;").unwrap();
+    for c in 0..4u32 {
+        if c > 0 {
+            writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tmp;").unwrap();
+        }
+        writeln!(out, "    and.pred %p0, %p_w0, %p_c{c};").unwrap();
+        writeln!(out, "    @%p0 ld.global.nc.f32 %f_s{c}, [%rd_addr];").unwrap();
+    }
+
+    // Load A(0) -> As
+    writeln!(out, "    setp.lt.u32 %p0, %r_t1, %r_kend;").unwrap();
+    writeln!(out, "    add.u32 %r_t2, %r_t1, 128;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_w0, %r_t2, %r_kend;").unwrap();
+    for j in 0..4u32 {
+        writeln!(out, "    mov.f32 %fa{j}, 0f00000000;").unwrap();
+        writeln!(out, "    mov.f32 %fw{j}, 0f00000000;").unwrap();
+    }
+    writeln!(out, "    and.pred %p1, %p0, %p_ar0;").unwrap();
+    writeln!(
+        out,
+        "    @%p1 ld.global.nc.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    and.pred %p1, %p_w0, %p_ar0;").unwrap();
+    writeln!(
+        out,
+        "    @%p1 ld.global.nc.v4.f32 {{%fw0, %fw1, %fw2, %fw3}}, [%rd_a + 512];"
+    )
+    .unwrap();
+    for j in 0..4u32 {
+        writeln!(out, "    st.shared.f32 [%r_wr_a + {}], %fa{j};", j * 256).unwrap();
+    }
+    for j in 0..4u32 {
+        writeln!(
+            out,
+            "    st.shared.f32 [%r_wr_a + {}], %fw{j};",
+            128 + j * 256
+        )
+        .unwrap();
+    }
+    writeln!(out, "    @%p_m4 bra NT_MB_PRO_A1_SKIP;").unwrap();
+    writeln!(out, "    mad.wide.u32 %rd_addr, %r_k, 16, %rd_a;").unwrap();
+    for j in 0..4u32 {
+        writeln!(out, "    mov.f32 %fa{j}, 0f00000000;").unwrap();
+        writeln!(out, "    mov.f32 %fw{j}, 0f00000000;").unwrap();
+    }
+    writeln!(out, "    and.pred %p1, %p0, %p_ar1;").unwrap();
+    writeln!(
+        out,
+        "    @%p1 ld.global.nc.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%rd_addr];"
+    )
+    .unwrap();
+    writeln!(out, "    and.pred %p1, %p_w0, %p_ar1;").unwrap();
+    writeln!(
+        out,
+        "    @%p1 ld.global.nc.v4.f32 {{%fw0, %fw1, %fw2, %fw3}}, [%rd_addr + 512];"
+    )
+    .unwrap();
+    for j in 0..4u32 {
+        writeln!(
+            out,
+            "    st.shared.f32 [%r_wr_a + {}], %fa{j};",
+            4096 + j * 256
+        )
+        .unwrap();
+    }
+    for j in 0..4u32 {
+        writeln!(
+            out,
+            "    st.shared.f32 [%r_wr_a + {}], %fw{j};",
+            4096 + 128 + j * 256
+        )
+        .unwrap();
+    }
+    writeln!(out, "NT_MB_PRO_A1_SKIP:").unwrap();
+
+    writeln!(out, "    add.u32 %r_kbase, %r_kbase, {GEMVB_NT_K_STEP};").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, 1024;").unwrap();
+    writeln!(out, "    add.u64 %rd_w0, %rd_w0, 128;").unwrap();
+    if const_scale_step {
+        writeln!(
+            out,
+            "    add.u64 %rd_ws0, %rd_ws0, {};",
+            (GEMVB_NT_K_STEP / gs) * 4
+        )
+        .unwrap();
+    }
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // === MAIN OVERLAPPED K-LOOP (zero-extra-reg W+S+A prefetch, fast k+256<=kend path, <= 72r!) ===
     writeln!(out, "    @%p_m4 bra NT_MB_LOOP_M4;").unwrap();
 
     for (rows, suffix) in [(8u32, "M8"), (4u32, "M4")] {
@@ -5877,8 +6015,216 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
         } else {
             writeln!(out, "    ld.param.u32 %r_t1, [param_k];").unwrap();
         }
+        writeln!(out, "    setp.lt.u32 %p_next, %r_kbase, %r_t1;").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_kbase, {GEMVB_NT_K_STEP};").unwrap();
+        writeln!(out, "    setp.le.u32 %p_fast, %r_t2, %r_t1;").unwrap();
 
-        // 1. Issue ALL 4 W v2.u32 + 4 scale loads FIRST (1,024 B/warp -> 28 KB/SM across 7 CTAs/SM!)
+        // 1. Straight-line 16 k_j steps (512 FMAs, 16 FMAs/LDS.128, zero-shift 4-const lop3!)
+        writeln!(out, "    shl.b32 %r_t0, %r_lk, 4;").unwrap();
+        writeln!(out, "    add.u32 %r_rd, %r_smem_base, %r_t0;").unwrap();
+        for k_j in 0..16u32 {
+            let word = k_j / 8;
+            let in_word = k_j & 7;
+            let k_off = k_j * 256;
+            if k_j > 0 && (k_j & 3) == 0 {
+                let xor_imm = if k_j == 8 { 96u32 } else { 32u32 };
+                writeln!(out, "    xor.b32 %r_rd, %r_rd, {xor_imm};").unwrap();
+            }
+            writeln!(
+                out,
+                "    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r_rd + {k_off}];"
+            )
+            .unwrap();
+
+            // Zero-shift 4-const lop3 (ONLY 1 shr per 8 nibbles -> -24 shifts/tile!)
+            let (mask, magic, bias) = match in_word & 3 {
+                0 => ("0x0000000F", "0x4B000000", "0fCB000008"),
+                1 => ("0x000000F0", "0x49000000", "0fC9000080"),
+                2 => ("0x00000F00", "0x47000000", "0fC7000800"),
+                _ => ("0x0000F000", "0x45000000", "0fC5008000"),
+            };
+            for c in 0..4u32 {
+                let q_reg = format!("%rq{}", c * 2 + word);
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t0, {q_reg}, {mask}, {magic}, 0xEA;"
+                )
+                .unwrap();
+                writeln!(out, "    mov.b32 %fw{c}, %r_t0;").unwrap();
+            }
+            for c in 0..4u32 {
+                writeln!(out, "    add.rn.f32 %fw{c}, %fw{c}, {bias};").unwrap();
+            }
+            for c in 0..4u32 {
+                writeln!(out, "    mul.rn.f32 %fw{c}, %fw{c}, %f_s{c};").unwrap();
+            }
+            if in_word == 3 {
+                for c in 0..4u32 {
+                    let q_reg = format!("%rq{}", c * 2 + word);
+                    writeln!(out, "    shr.b32 {q_reg}, {q_reg}, 16;").unwrap();
+                }
+            }
+
+            // At k_j == 15 right after mul %fw, %f_s: BOTH %rq0..7 AND %f_s0..3 are 100% DEAD!
+            // Issue W(next) & S(next) directly into %rq0..7 / %f_s0..3 on fast path BEFORE the
+            // final 32 FMAs + A(next) + 2 barriers -> ZERO extra prefetch regs, ZERO movs!
+            if k_j == 15 {
+                writeln!(out, "    @!%p_fast bra NT_MB_PF_SKIP_{suffix};").unwrap();
+                writeln!(out, "    ld.param.u32 %r_t2, [param_k];").unwrap();
+                writeln!(out, "    shr.u32 %r_t0, %r_t2, 1;").unwrap();
+                writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t0;").unwrap();
+                writeln!(out, "    mov.u64 %rd_addr, %rd_w0;").unwrap();
+                for c in 0..4u32 {
+                    if c > 0 {
+                        writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tmp;").unwrap();
+                    }
+                    writeln!(
+                        out,
+                        "    @%p_c{c} ld.global.cs.v2.u32 {{%rq{}, %rq{}}}, [%rd_addr];",
+                        c * 2,
+                        c * 2 + 1
+                    )
+                    .unwrap();
+                }
+                if const_scale_step {
+                    writeln!(out, "    shr.u32 %r_t0, %r_t2, {gs_shift};").unwrap();
+                } else {
+                    writeln!(out, "    shl.b32 %r_t0, %r_lk, 4;").unwrap();
+                    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kbase;").unwrap();
+                    emit_div_u32(&mut out, "%r_t0", gs, "%r_t0");
+                    writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+                    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t0;").unwrap();
+                    writeln!(out, "    add.u64 %rd_ws0, %rd_ws_row0, %rd_tmp;").unwrap();
+                    emit_div_u32(&mut out, "%r_t2", gs, "%r_t0");
+                }
+                writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+                writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t0;").unwrap();
+                writeln!(out, "    mov.u64 %rd_addr, %rd_ws0;").unwrap();
+                for c in 0..4u32 {
+                    if c > 0 {
+                        writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tmp;").unwrap();
+                    }
+                    writeln!(out, "    @%p_c{c} ld.global.nc.f32 %f_s{c}, [%rd_addr];").unwrap();
+                }
+                writeln!(out, "NT_MB_PF_SKIP_{suffix}:").unwrap();
+            }
+
+            for m in 0..4u32 {
+                let c_base = m * 4;
+                for c in 0..4u32 {
+                    let dst = c_base + c;
+                    writeln!(out, "    fma.rn.f32 %fc{dst}, %fw{c}, %fa{m}, %fc{dst};").unwrap();
+                }
+            }
+            if rows > 4 {
+                writeln!(
+                    out,
+                    "    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r_rd + {}];",
+                    4096 + k_off
+                )
+                .unwrap();
+                for m in 4..8u32 {
+                    let c_base = m * 4;
+                    for c in 0..4u32 {
+                        let dst = c_base + c;
+                        writeln!(
+                            out,
+                            "    fma.rn.f32 %fc{dst}, %fw{c}, %fa{}, %fc{dst};",
+                            m - 4
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+
+        // Exit immediately on final tile (skips trailing barriers & next-tile loads!)
+        writeln!(out, "    @!%p_next bra NT_MB_REDUCE;").unwrap();
+
+        // 2. Overlap A(next) row_half 0 BEFORE Barrier 1!
+        writeln!(out, "    @!%p_fast bra NT_MB_TAIL_{suffix};").unwrap();
+        writeln!(out, "    @!%p_ar0 bra NT_MB_AN0_ZERO_{suffix};").unwrap();
+        writeln!(
+            out,
+            "    ld.global.nc.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%rd_a];"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.global.nc.v4.f32 {{%fw0, %fw1, %fw2, %fw3}}, [%rd_a + 512];"
+        )
+        .unwrap();
+        writeln!(out, "    bra NT_MB_AN0_BAR_{suffix};").unwrap();
+        writeln!(out, "NT_MB_AN0_ZERO_{suffix}:").unwrap();
+        for j in 0..4u32 {
+            writeln!(out, "    mov.f32 %fa{j}, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %fw{j}, 0f00000000;").unwrap();
+        }
+        writeln!(out, "NT_MB_AN0_BAR_{suffix}:").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        for j in 0..4u32 {
+            writeln!(out, "    st.shared.f32 [%r_wr_a + {}], %fa{j};", j * 256).unwrap();
+        }
+        for j in 0..4u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_wr_a + {}], %fw{j};",
+                128 + j * 256
+            )
+            .unwrap();
+        }
+        if rows > 4 {
+            writeln!(out, "    @!%p_ar1 bra NT_MB_AN1_ZERO_{suffix};").unwrap();
+            writeln!(out, "    ld.param.u32 %r_t2, [param_k];").unwrap();
+            writeln!(out, "    mad.wide.u32 %rd_addr, %r_t2, 16, %rd_a;").unwrap();
+            writeln!(
+                out,
+                "    ld.global.nc.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%rd_addr];"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "    ld.global.nc.v4.f32 {{%fw0, %fw1, %fw2, %fw3}}, [%rd_addr + 512];"
+            )
+            .unwrap();
+            writeln!(out, "    bra NT_MB_AN1_ST_{suffix};").unwrap();
+            writeln!(out, "NT_MB_AN1_ZERO_{suffix}:").unwrap();
+            for j in 0..4u32 {
+                writeln!(out, "    mov.f32 %fa{j}, 0f00000000;").unwrap();
+                writeln!(out, "    mov.f32 %fw{j}, 0f00000000;").unwrap();
+            }
+            writeln!(out, "NT_MB_AN1_ST_{suffix}:").unwrap();
+            for j in 0..4u32 {
+                writeln!(
+                    out,
+                    "    st.shared.f32 [%r_wr_a + {}], %fa{j};",
+                    4096 + j * 256
+                )
+                .unwrap();
+            }
+            for j in 0..4u32 {
+                writeln!(
+                    out,
+                    "    st.shared.f32 [%r_wr_a + {}], %fw{j};",
+                    4096 + 128 + j * 256
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "    bra NT_MB_ADV_{suffix};").unwrap();
+
+        // Rare partial tail tile (kbase < kend < kbase + 256): guarded W + S + A
+        writeln!(out, "NT_MB_TAIL_{suffix}:").unwrap();
+        if stream_k {
+            writeln!(
+                out,
+                "    ld.shared.u32 %r_t1, [smem + {}];",
+                GEMVB_NT_SMEM_BYTES + 24
+            )
+            .unwrap();
+        } else {
+            writeln!(out, "    ld.param.u32 %r_t1, [param_k];").unwrap();
+        }
         writeln!(out, "    shl.b32 %r_t0, %r_lk, 4;").unwrap();
         writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kbase;").unwrap();
         writeln!(out, "    setp.lt.u32 %p_w0, %r_t0, %r_t1;").unwrap();
@@ -5895,8 +6241,8 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             writeln!(out, "    mov.f32 %f_s{c}, 0f00000000;").unwrap();
         }
         writeln!(out, "    ld.param.u32 %r_t2, [param_k];").unwrap();
-        writeln!(out, "    shr.u32 %r_t2, %r_t2, 1;").unwrap();
-        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t2;").unwrap();
+        writeln!(out, "    shr.u32 %r_t0, %r_t2, 1;").unwrap();
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t0;").unwrap();
         writeln!(out, "    mov.u64 %rd_addr, %rd_w0;").unwrap();
         for c in 0..4u32 {
             if c > 0 {
@@ -5911,11 +6257,10 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             )
             .unwrap();
         }
-        writeln!(out, "    ld.param.u32 %r_t0, [param_k];").unwrap();
         if const_scale_step {
-            writeln!(out, "    shr.u32 %r_t0, %r_t0, {gs_shift};").unwrap();
+            writeln!(out, "    shr.u32 %r_t0, %r_t2, {gs_shift};").unwrap();
         } else {
-            emit_div_u32(&mut out, "%r_t0", gs, "%r_t0");
+            emit_div_u32(&mut out, "%r_t2", gs, "%r_t0");
         }
         writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t0;").unwrap();
@@ -5927,20 +6272,12 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             writeln!(out, "    and.pred %p0, %p_w0, %p_c{c};").unwrap();
             writeln!(out, "    @%p0 ld.global.nc.f32 %f_s{c}, [%rd_addr];").unwrap();
         }
-
-        // 2. Cooperatively load A(256 K x rows) with 2-way parallel LDG.128 (%fa0..3 + %fw0..3) into 8KB As!
         writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
-        writeln!(out, "    shr.u32 %r_t2, %r_t0, 5;").unwrap();
-        writeln!(out, "    shl.b32 %r_t2, %r_t2, 3;").unwrap();
-        writeln!(out, "    and.b32 %r_t0, %r_t0, 31;").unwrap();
-        writeln!(out, "    shr.u32 %r_t0, %r_t0, 2;").unwrap();
-        writeln!(out, "    or.b32 %r_t0, %r_t2, %r_t0;").unwrap(); // k_vec (0..31)
-        writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+        writeln!(out, "    and.b32 %r_t0, %r_t0, 0x7C;").unwrap();
         writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kbase;").unwrap();
         writeln!(out, "    setp.lt.u32 %p0, %r_t0, %r_t1;").unwrap();
-        writeln!(out, "    add.u32 %r_t2, %r_t0, 128;").unwrap();
-        writeln!(out, "    setp.lt.u32 %p_w0, %r_t2, %r_t1;").unwrap();
-
+        writeln!(out, "    add.u32 %r_t0, %r_t0, 128;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_w0, %r_t0, %r_t1;").unwrap();
         for j in 0..4u32 {
             writeln!(out, "    mov.f32 %fa{j}, 0f00000000;").unwrap();
             writeln!(out, "    mov.f32 %fw{j}, 0f00000000;").unwrap();
@@ -5957,6 +6294,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             "    @%p1 ld.global.nc.v4.f32 {{%fw0, %fw1, %fw2, %fw3}}, [%rd_a + 512];"
         )
         .unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
         for j in 0..4u32 {
             writeln!(out, "    st.shared.f32 [%r_wr_a + {}], %fa{j};", j * 256).unwrap();
         }
@@ -5968,9 +6306,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             )
             .unwrap();
         }
-
         if rows > 4 {
-            writeln!(out, "    ld.param.u32 %r_t2, [param_k];").unwrap();
             writeln!(out, "    mad.wide.u32 %rd_addr, %r_t2, 16, %rd_a;").unwrap();
             for j in 0..4u32 {
                 writeln!(out, "    mov.f32 %fa{j}, 0f00000000;").unwrap();
@@ -6005,90 +6341,9 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
                 .unwrap();
             }
         }
+
+        writeln!(out, "NT_MB_ADV_{suffix}:").unwrap();
         writeln!(out, "    add.u32 %r_kbase, %r_kbase, {GEMVB_NT_K_STEP};").unwrap();
-        writeln!(out, "    setp.lt.u32 %p_next, %r_kbase, %r_t1;").unwrap();
-        writeln!(out, "    bar.sync 0;").unwrap();
-
-        // 3. Straight-line 16 k_j steps (512 FMAs, 16 FMAs/LDS.128, zero-shift 4-const lop3!)
-        writeln!(out, "    shl.b32 %r_t0, %r_lk, 4;").unwrap();
-        writeln!(out, "    add.u32 %r_rd, %r_smem_base, %r_t0;").unwrap();
-        for k_j in 0..16u32 {
-            let word = k_j / 8;
-            let in_word = k_j & 7;
-            let k_off = k_j * 256;
-            if k_j > 0 && (k_j & 3) == 0 {
-                let xor_imm = if k_j == 8 { 96u32 } else { 32u32 };
-                writeln!(out, "    xor.b32 %r_rd, %r_rd, {xor_imm};").unwrap();
-            }
-            writeln!(
-                out,
-                "    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r_rd + {k_off}];"
-            )
-            .unwrap();
-
-            // Zero-shift 4-const lop3 (ONLY 1 shr per 8 nibbles -> -24 shifts/tile!)
-            let (mask, magic, bias) = match in_word & 3 {
-                0 => ("0x0000000F", "0x4B000000", "0fCB000008"),
-                1 => ("0x000000F0", "0x49000000", "0fC9000080"),
-                2 => ("0x00000F00", "0x47000000", "0fC7000800"),
-                _ => ("0x0000F000", "0x45000000", "0fC5008000"),
-            };
-            for c in 0..4u32 {
-                let q_reg = format!("%rq{}", c * 2 + word);
-                writeln!(
-                    out,
-                    "    lop3.b32 %r_t{c}, {q_reg}, {mask}, {magic}, 0xEA;"
-                )
-                .unwrap();
-            }
-            for c in 0..4u32 {
-                writeln!(out, "    mov.b32 %fw{c}, %r_t{c};").unwrap();
-            }
-            for c in 0..4u32 {
-                writeln!(out, "    add.rn.f32 %fw{c}, %fw{c}, {bias};").unwrap();
-            }
-            for c in 0..4u32 {
-                writeln!(out, "    mul.rn.f32 %fw{c}, %fw{c}, %f_s{c};").unwrap();
-            }
-            if in_word == 3 {
-                for c in 0..4u32 {
-                    let q_reg = format!("%rq{}", c * 2 + word);
-                    writeln!(out, "    shr.b32 {q_reg}, {q_reg}, 16;").unwrap();
-                }
-            }
-
-            for m in 0..4u32 {
-                let c_base = m * 4;
-                for c in 0..4u32 {
-                    let dst = c_base + c;
-                    writeln!(out, "    fma.rn.f32 %fc{dst}, %fw{c}, %fa{m}, %fc{dst};").unwrap();
-                }
-            }
-            if rows > 4 {
-                writeln!(
-                    out,
-                    "    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r_rd + {}];",
-                    4096 + k_off
-                )
-                .unwrap();
-                for m in 4..8u32 {
-                    let c_base = m * 4;
-                    for c in 0..4u32 {
-                        let dst = c_base + c;
-                        writeln!(
-                            out,
-                            "    fma.rn.f32 %fc{dst}, %fw{c}, %fa{}, %fc{dst};",
-                            m - 4
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        }
-
-        // Exit immediately on final tile (skips unnecessary trailing bar.sync 0!)
-        writeln!(out, "    @!%p_next bra NT_MB_REDUCE;").unwrap();
-        writeln!(out, "    bar.sync 0;").unwrap();
         writeln!(out, "    add.u64 %rd_a, %rd_a, 1024;").unwrap();
         writeln!(out, "    add.u64 %rd_w0, %rd_w0, 128;").unwrap();
         if const_scale_step {
@@ -6099,6 +6354,7 @@ fn emit_gemv_batch_q4_nt_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             )
             .unwrap();
         }
+        writeln!(out, "    bar.sync 0;").unwrap();
         writeln!(out, "    bra NT_MB_LOOP_{suffix};").unwrap();
     }
 
@@ -6672,6 +6928,7 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     if stream_k {
         writeln!(out, "    .param .u64 param_bs_c,").unwrap();
         writeln!(out, "    .param .u32 param_dp_tiles,").unwrap();
+        writeln!(out, "    .param .u32 param_tile_offset,").unwrap();
         writeln!(out, "    .param .u32 param_k_chunks,").unwrap();
         writeln!(out, "    .param .u32 param_total_work,").unwrap();
         writeln!(out, "    .param .u64 param_stride_w,").unwrap();
@@ -6690,7 +6947,7 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
 
     writeln!(
         out,
-        "    .reg .pred %p0, %p1, %p_next_st, %p_ld, %p_col, %p_am, %p_m4, %p_c0, %p_c1, %p_ep0;"
+        "    .reg .pred %p0, %p1, %p_next_st, %p_ld, %p_col, %p_am, %p_m4, %p_c0, %p_c1, %p_s_vec, %p_ep0;"
     )
     .unwrap();
     if stream_k {
@@ -6703,7 +6960,7 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     .unwrap();
     writeln!(
         out,
-        "    .reg .u32 %r_col, %r_col1, %r_smem_base, %r_rd_a, %r_wr_a, %r_sw_addr, %r_sr_addr;"
+        "    .reg .u32 %r_col, %r_col1, %r_smem_base, %r_rd_a, %r_rd_s, %r_wr_a, %r_sw_addr, %r_sr_addr;"
     )
     .unwrap();
     writeln!(out, "    .reg .s32 %r_krem;").unwrap();
@@ -6715,19 +6972,15 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    .reg .u32 %rq0, %rq1, %rq2, %rq3;").unwrap();
     writeln!(
         out,
-        "    .reg .u64 %rd_a, %rd_bq, %rd_bs, %rd_c, %rd_bz, %rd_w, %rd_ws, %rd_tmp, %rd_addr;"
+        "    .reg .u64 %rd_a, %rd_bq, %rd_bs, %rd_c, %rd_bz, %rd_w, %rd_tmp, %rd_addr;"
     )
     .unwrap();
     if has_bias {
         writeln!(out, "    .reg .u64 %rd_bias;").unwrap();
         writeln!(out, "    .reg .f32 %fbias0, %fbias1;").unwrap();
     }
-    writeln!(
-        out,
-        "    .reg .f32 %fa<8>, %f_s0, %f_s1, %f_s2, %f_s3, %f_sum0, %f_sum1;"
-    )
-    .unwrap();
-    writeln!(out, "    .reg .f32 %fw<4>;").unwrap();
+    writeln!(out, "    .reg .f32 %fa<8>, %f_s0, %f_sum0, %f_sum1;").unwrap();
+    writeln!(out, "    .reg .f32 %fw<4>, %fs_p<4>;").unwrap();
     writeln!(out, "    .reg .f32 %fc<64>;").unwrap();
     writeln!(out, "    .reg .f32 %f_ep0, %f_ep1, %f_ep2;").unwrap();
     if !stream_k
@@ -6793,12 +7046,8 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    setp.lt.u32 %p_col, %r_col, %r_n;").unwrap();
     writeln!(out, "    setp.le.u32 %p_m4, %r_m, 4;").unwrap();
 
-    // Writer thread mapping for As[2][64][8] (0 STS bank conflicts, 1x ld.global.nc.v4.f32):
-    // w_wr = warp (0..3), am = lane >> 2 (0..7), k_sub = lane & 3 (0..3)
-    // Loads A[am, k_stage + w_wr*16 + k_sub*4 + j] (j=0..3) -> stores at As[stage][j*16 + w_wr*4 + k_sub][am]
-    // Byte offset in stage: (w_wr*4 + k_sub)*32 + am*4 + j*512 (j=0..3 -> +0,+512,+1024,+1536).
-    // Reader warp w owns k = kstart + w + iter*4 (constant +4 stride, ZERO stage jumps!):
-    // At stage-local iter (0..15), reads As[stage][w*16 + iter][0..7] = w*512 + iter*32 (+32 B/iter!).
+    // Writer thread mapping for As[2][64][8] (0..4096) & double-buffered Ss[2][64][8] (8192..12288),
+    // all inside existing 16,640 B reduction SMEM -> 0 extra SMEM!
     writeln!(out, "    shr.u32 %r_t0, %r_lane, 2;").unwrap(); // am (0..7)
     writeln!(out, "    setp.lt.u32 %p_am, %r_t0, %r_m;").unwrap();
     writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
@@ -6807,9 +7056,15 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     let off_kstage = 2 * GEMVB_NN_AS_STAGE_BYTES; // 4096
     let off_stage_idx = off_kstage + 4; // 4100
     let off_kend = off_kstage + 8; // 4104
+    let off_s_base = off_kstage + 12; // 4108: CTA starting scale idx (bn >> gs_shift)
+    let off_n_scales = off_kstage + 16; // 4112: scales per K-row (N >> gs_shift)
     let off_pt_rda = 4608u32;
     let off_pt_wra = 5632u32;
     let off_pt_kst = 6144u32;
+    let off_ss_base = 8192u32; // Ss[0]: [8192..10240), Ss[1]: [10240..12288)
+    let off_pt_rdws = 12288u32;
+    let off_pt_wrs = 13312u32;
+    let off_pt_kss = 13824u32;
 
     // Precompute per-thread A-loader state once in prologue and park in SMEM [4608..6656)
     writeln!(out, "    shl.b32 %r_t1, %r_warp, 7;").unwrap(); // w_wr * 128
@@ -6839,43 +7094,108 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    add.u32 %r_t4, %r_smem_base, %r_t4;").unwrap();
     writeln!(out, "    st.shared.u64 [%r_t4 + {off_pt_rda}], %rd_a;").unwrap();
 
-    // Reader base for warp w: smem + w * 512 (advances +32 B per iter over 16 iters!)
+    // Precompute per-thread Ss[2][64][8] scale-loader state & park in SMEM [12288..14336)
+    // Scale vectorization predicate %p_s_vec (CTA-uniform):
+    //   g32: (N & 127) == 0 && (bn + 256) <= N  -> 128t x ld.global.cs.v4.f32 (32 B/row!)
+    //   g64: (N & 255) == 0                     ->  64t x ld.global.cs.v4.f32 (16 B/row!)
+    //  g128: (N & 255) == 0                     ->  64t x ld.global.cs.v2.f32 ( 8 B/row!)
+    // >=256: always scalar                      ->  64t x ld.global.cs.f32    ( 4 B/row!)
+    if gs == 32 {
+        writeln!(out, "    and.b32 %r_t0, %r_n, 127;").unwrap();
+        writeln!(out, "    setp.eq.u32 %p_s_vec, %r_t0, 0;").unwrap();
+        writeln!(out, "    add.u32 %r_t0, %r_bn, 256;").unwrap();
+        writeln!(out, "    setp.le.and.u32 %p_s_vec, %r_t0, %r_n, %p_s_vec;").unwrap();
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 1;").unwrap(); // k_loc (0..63)
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 1;").unwrap(); // s_half (0..1)
+    } else if gs == 64 || gs == 128 {
+        writeln!(out, "    and.b32 %r_t0, %r_n, 255;").unwrap();
+        writeln!(out, "    setp.eq.u32 %p_s_vec, %r_t0, 0;").unwrap();
+        writeln!(out, "    mov.u32 %r_t0, %r_tid;").unwrap(); // k_loc (0..63 for tid < 64)
+        writeln!(out, "    mov.u32 %r_t1, 0;").unwrap();
+    } else {
+        writeln!(out, "    setp.eq.u32 %p_s_vec, 0, 1;").unwrap();
+        writeln!(out, "    mov.u32 %r_t0, %r_tid;").unwrap();
+        writeln!(out, "    mov.u32 %r_t1, 0;").unwrap();
+    }
+    // Warp-interleaved slot = (k_loc & 3) * 16 + (k_loc >> 2), wr_s = 8192 + slot * 32 + s_half * 16
+    writeln!(out, "    and.b32 %r_t2, %r_t0, 3;").unwrap();
+    writeln!(out, "    shl.b32 %r_t2, %r_t2, 9;").unwrap(); // (k_loc & 3) * 512
+    writeln!(out, "    shr.u32 %r_t3, %r_t0, 2;").unwrap();
+    writeln!(out, "    shl.b32 %r_t3, %r_t3, 5;").unwrap(); // (k_loc >> 2) * 32
+    writeln!(out, "    or.b32 %r_t2, %r_t2, %r_t3;").unwrap();
+    writeln!(out, "    shl.b32 %r_t3, %r_t1, 4;").unwrap(); // s_half * 16
+    writeln!(out, "    or.b32 %r_t2, %r_t2, %r_t3;").unwrap();
+    writeln!(out, "    add.u32 %r_t2, %r_t2, {off_ss_base};").unwrap();
+    writeln!(out, "    shl.b32 %r_t4, %r_tid, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_t4, %r_smem_base, %r_t4;").unwrap();
+    writeln!(out, "    st.shared.u32 [%r_t4 + {off_pt_wrs}], %r_t2;").unwrap();
+
+    // kss = kstart + k_loc; rd_ws = rd_bs + (kss * n_scales + s_base + s_half * 4) * 4
+    writeln!(out, "    add.u32 %r_t0, %r_kstart, %r_t0;").unwrap();
+    writeln!(out, "    st.shared.u32 [%r_t4 + {off_pt_kss}], %r_t0;").unwrap();
+    writeln!(out, "    shr.u32 %r_t2, %r_n, {gs_shift};").unwrap(); // n_scales
+    writeln!(out, "    shr.u32 %r_t3, %r_bn, {gs_shift};").unwrap(); // s_base
+    writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // s_half * 4
+    writeln!(out, "    add.u32 %r_t1, %r_t3, %r_t1;").unwrap(); // s_base + s_off
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+    writeln!(out, "    mad.wide.u32 %rd_tmp, %r_t0, %r_t2, %rd_tmp;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp, %rd_tmp, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_addr, %rd_bs, %rd_tmp;").unwrap();
+    writeln!(out, "    shl.b32 %r_t4, %r_tid, 3;").unwrap();
+    writeln!(out, "    add.u32 %r_t4, %r_smem_base, %r_t4;").unwrap();
+    writeln!(out, "    st.shared.u64 [%r_t4 + {off_pt_rdws}], %rd_addr;").unwrap();
+
+    // Reader bases for warp w:
+    //   %r_rd_a = smem + warp * 512
+    //   %r_rd_s = %r_rd_a + 8192 + lane_s_off (4/8/16/32-way broadcast, 0 bank conflicts!)
     writeln!(out, "    shl.b32 %r_t1, %r_warp, 9;").unwrap();
     writeln!(out, "    add.u32 %r_rd_a, %r_smem_base, %r_t1;").unwrap();
+    writeln!(out, "    add.u32 %r_rd_s, %r_rd_a, {off_ss_base};").unwrap();
+    if gs == 32 {
+        writeln!(out, "    shr.u32 %r_t0, %r_lane, 2;").unwrap();
+        writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, %r_t0;").unwrap();
+    } else if gs == 64 {
+        writeln!(out, "    shr.u32 %r_t0, %r_lane, 3;").unwrap();
+        writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, %r_t0;").unwrap();
+    } else if gs == 128 {
+        writeln!(out, "    shr.u32 %r_t0, %r_lane, 4;").unwrap();
+        writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, %r_t0;").unwrap();
+    }
 
     // Warp w owns interleaved K-rows kcur = kstart + w, striding by constant +4 ALWAYS!
     writeln!(out, "    add.u32 %r_kcur, %r_kstart, %r_warp;").unwrap();
 
-    // W nibble & scale pointers for (kcur, col)
+    // W nibble pointer for (kcur, col) (NO %rd_ws reg in inner loop -> -2 freed regs!)
     writeln!(out, "    shr.u32 %r_t0, %r_n, 1;").unwrap(); // N / 2 bytes per K-row
     writeln!(out, "    shr.u32 %r_t1, %r_col, 1;").unwrap();
     writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
     writeln!(out, "    mad.wide.u32 %rd_tmp, %r_kcur, %r_t0, %rd_tmp;").unwrap();
     writeln!(out, "    add.u64 %rd_w, %rd_bq, %rd_tmp;").unwrap();
 
-    writeln!(out, "    shr.u32 %r_t0, %r_n, {gs_shift};").unwrap(); // N / gs scales per K-row
-    writeln!(out, "    shr.u32 %r_t1, %r_col, {gs_shift};").unwrap();
-    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_tmp, %r_kcur, %r_t0, %rd_tmp;").unwrap();
-    writeln!(out, "    shl.b64 %rd_tmp, %rd_tmp, 2;").unwrap();
-    writeln!(out, "    add.u64 %rd_ws, %rd_bs, %rd_tmp;").unwrap();
-
-    // Helper: cooperatively load 64 K-rows of A using SMEM-parked per-thread state (0 hoisted regs!)
-    let emit_load_a_stage = |out: &mut String| {
+    // Helper: cooperatively load A(next) -> As[next] AND issue S(next) LDG -> %fs_p0..3.
+    // When `commit_s` is false (main loop), S(next) is kept in flight across all 1,024 FMAs of
+    // NN_MB_U_LOOP and committed to Ss[next] right before bar.sync 0 -> 100% hidden scale latency!
+    let s_cache = if gs == 32 { "cs" } else { "nc" };
+    let emit_load_as_stage = |out: &mut String, tag: &str, commit_s: bool| {
         writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
         writeln!(out, "    cvt.u32.u64 %r_t0, %rd_tmp;").unwrap();
         writeln!(out, "    mov.u32 %r_t1, %tid.x;").unwrap();
         writeln!(out, "    shl.b32 %r_t2, %r_t1, 2;").unwrap();
         writeln!(out, "    add.u32 %r_t2, %r_t0, %r_t2;").unwrap();
+        writeln!(out, "    shl.b32 %r_t5, %r_t1, 3;").unwrap();
+        writeln!(out, "    add.u32 %r_t5, %r_t0, %r_t5;").unwrap();
+
+        // 1. Load & store A(next) -> As[next]
         writeln!(out, "    ld.shared.u32 %r_t3, [%r_t2 + {off_pt_kst}];").unwrap();
         writeln!(out, "    ld.shared.u32 %r_t4, [smem + {off_kend}];").unwrap();
         writeln!(out, "    setp.lt.u32 %p0, %r_t3, %r_t4;").unwrap();
         writeln!(out, "    and.pred %p0, %p0, %p_am;").unwrap();
         writeln!(out, "    add.u32 %r_t3, %r_t3, {GEMVB_NN_K_STEP};").unwrap();
         writeln!(out, "    st.shared.u32 [%r_t2 + {off_pt_kst}], %r_t3;").unwrap();
-        writeln!(out, "    shl.b32 %r_t3, %r_t1, 3;").unwrap();
-        writeln!(out, "    add.u32 %r_t3, %r_t0, %r_t3;").unwrap();
-        writeln!(out, "    ld.shared.u64 %rd_addr, [%r_t3 + {off_pt_rda}];").unwrap();
+        writeln!(out, "    ld.shared.u64 %rd_addr, [%r_t5 + {off_pt_rda}];").unwrap();
         for j in 0..4u32 {
             writeln!(out, "    mov.f32 %fa{j}, 0f00000000;").unwrap();
         }
@@ -6885,99 +7205,183 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
         )
         .unwrap();
         writeln!(out, "    add.u64 %rd_addr, %rd_addr, 256;").unwrap();
-        writeln!(out, "    st.shared.u64 [%r_t3 + {off_pt_rda}], %rd_addr;").unwrap();
+        writeln!(out, "    st.shared.u64 [%r_t5 + {off_pt_rda}], %rd_addr;").unwrap();
         writeln!(out, "    ld.shared.u32 %r_t3, [%r_t2 + {off_pt_wra}];").unwrap();
-        writeln!(out, "    add.u32 %r_t1, %r_t0, %r_t3;").unwrap();
+        writeln!(out, "    add.u32 %r_t3, %r_t0, %r_t3;").unwrap();
         for j in 0..4u32 {
-            writeln!(out, "    st.shared.f32 [%r_t1 + {}], %fa{j};", j * 512).unwrap();
+            writeln!(out, "    st.shared.f32 [%r_t3 + {}], %fa{j};", j * 512).unwrap();
         }
+        writeln!(out, "    sub.u32 %r_t3, %r_t3, %r_t0;").unwrap();
         writeln!(out, "    xor.b32 %r_t3, %r_t3, {GEMVB_NN_AS_STAGE_BYTES};").unwrap();
         writeln!(out, "    st.shared.u32 [%r_t2 + {off_pt_wra}], %r_t3;").unwrap();
+
+        // 2. Issue S(next) LDG -> %fs_p0..3 (or %fw0..3 if committing immediately in prologue)
+        let sreg = if commit_s { "%fw" } else { "%fs_p" };
+        if gs > 32 {
+            writeln!(out, "    setp.lt.u32 %p0, %r_t1, 64;").unwrap();
+            writeln!(out, "    @!%p0 bra NN_MB_LS_DONE_{tag};").unwrap();
+        }
+        writeln!(out, "    ld.shared.u32 %r_t3, [%r_t2 + {off_pt_kss}];").unwrap();
+        writeln!(out, "    setp.lt.u32 %p0, %r_t3, %r_t4;").unwrap();
+        writeln!(out, "    add.u32 %r_t3, %r_t3, {GEMVB_NN_K_STEP};").unwrap();
+        writeln!(out, "    st.shared.u32 [%r_t2 + {off_pt_kss}], %r_t3;").unwrap();
+        writeln!(out, "    ld.shared.u64 %rd_addr, [%r_t5 + {off_pt_rdws}];").unwrap();
+        writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_ws];").unwrap();
+        writeln!(out, "    shl.b64 %rd_tmp, %rd_tmp, 4;").unwrap();
+        writeln!(out, "    add.u64 %rd_tmp, %rd_addr, %rd_tmp;").unwrap();
+        writeln!(out, "    st.shared.u64 [%r_t5 + {off_pt_rdws}], %rd_tmp;").unwrap();
+        if commit_s {
+            writeln!(out, "    ld.shared.u32 %r_t3, [%r_t2 + {off_pt_wrs}];").unwrap();
+            writeln!(out, "    add.u32 %r_t5, %r_t0, %r_t3;").unwrap();
+            writeln!(out, "    xor.b32 %r_t3, %r_t3, {GEMVB_NN_AS_STAGE_BYTES};").unwrap();
+            writeln!(out, "    st.shared.u32 [%r_t2 + {off_pt_wrs}], %r_t3;").unwrap();
+        }
+        if gs == 32 || gs == 64 {
+            for j in 0..4u32 {
+                writeln!(out, "    mov.f32 {sreg}{j}, 0f00000000;").unwrap();
+            }
+            writeln!(out, "    @!%p_s_vec bra NN_MB_LS_SCALAR_{tag};").unwrap();
+            writeln!(
+                out,
+                "    @%p0 ld.global.{s_cache}.v4.f32 {{{sreg}0, {sreg}1, {sreg}2, {sreg}3}}, [%rd_addr];"
+            )
+            .unwrap();
+            writeln!(out, "    bra NN_MB_LS_STORE_{tag};").unwrap();
+            writeln!(out, "NN_MB_LS_SCALAR_{tag}:").unwrap();
+            writeln!(out, "    ld.shared.u32 %r_t3, [smem + {off_s_base}];").unwrap();
+            if gs == 32 {
+                writeln!(out, "    and.b32 %r_t4, %r_t1, 1;").unwrap();
+                writeln!(out, "    shl.b32 %r_t4, %r_t4, 2;").unwrap();
+                writeln!(out, "    add.u32 %r_t3, %r_t3, %r_t4;").unwrap();
+            }
+            writeln!(out, "    ld.shared.u32 %r_t4, [smem + {off_n_scales}];").unwrap();
+            for j in 0..4u32 {
+                if j > 0 {
+                    writeln!(out, "    add.u32 %r_t3, %r_t3, 1;").unwrap();
+                }
+                writeln!(out, "    setp.lt.and.u32 %p1, %r_t3, %r_t4, %p0;").unwrap();
+                writeln!(
+                    out,
+                    "    @%p1 ld.global.{s_cache}.f32 {sreg}{j}, [%rd_addr + {}];",
+                    j * 4
+                )
+                .unwrap();
+            }
+            writeln!(out, "NN_MB_LS_STORE_{tag}:").unwrap();
+            if commit_s {
+                writeln!(
+                    out,
+                    "    st.shared.v4.f32 [%r_t5], {{{sreg}0, {sreg}1, {sreg}2, {sreg}3}};"
+                )
+                .unwrap();
+            }
+        } else if gs == 128 {
+            writeln!(out, "    mov.f32 {sreg}0, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 {sreg}1, 0f00000000;").unwrap();
+            writeln!(out, "    @!%p_s_vec bra NN_MB_LS_SCALAR_{tag};").unwrap();
+            writeln!(
+                out,
+                "    @%p0 ld.global.{s_cache}.v2.f32 {{{sreg}0, {sreg}1}}, [%rd_addr];"
+            )
+            .unwrap();
+            writeln!(out, "    bra NN_MB_LS_STORE_{tag};").unwrap();
+            writeln!(out, "NN_MB_LS_SCALAR_{tag}:").unwrap();
+            writeln!(out, "    ld.shared.u32 %r_t3, [smem + {off_s_base}];").unwrap();
+            writeln!(out, "    ld.shared.u32 %r_t4, [smem + {off_n_scales}];").unwrap();
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_t3, %r_t4, %p0;").unwrap();
+            writeln!(out, "    @%p1 ld.global.{s_cache}.f32 {sreg}0, [%rd_addr];").unwrap();
+            writeln!(out, "    add.u32 %r_t3, %r_t3, 1;").unwrap();
+            writeln!(out, "    setp.lt.and.u32 %p1, %r_t3, %r_t4, %p0;").unwrap();
+            writeln!(
+                out,
+                "    @%p1 ld.global.{s_cache}.f32 {sreg}1, [%rd_addr + 4];"
+            )
+            .unwrap();
+            writeln!(out, "NN_MB_LS_STORE_{tag}:").unwrap();
+            if commit_s {
+                writeln!(out, "    st.shared.v2.f32 [%r_t5], {{{sreg}0, {sreg}1}};").unwrap();
+            }
+        } else {
+            writeln!(out, "    mov.f32 {sreg}0, 0f00000000;").unwrap();
+            writeln!(out, "    @%p0 ld.global.{s_cache}.f32 {sreg}0, [%rd_addr];").unwrap();
+            if commit_s {
+                writeln!(out, "    st.shared.f32 [%r_t5], {sreg}0;").unwrap();
+            }
+        }
+        writeln!(out, "NN_MB_LS_DONE_{tag}:").unwrap();
     };
 
-    // Prologue: write SMEM outer-stage state, fill 4-row W shift ring (512 B/warp!), load As[0], bar.sync 0
+    // Prologue: write SMEM outer-stage state, fill 4-row W shift ring, load As[0] & Ss[0], bar.sync 0
     writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
     writeln!(out, "    mov.u32 %r_t0, 0;").unwrap();
     writeln!(out, "    add.u32 %r_t1, %r_kstart, {GEMVB_NN_K_STEP};").unwrap();
+    writeln!(out, "    shr.u32 %r_t2, %r_bn, {gs_shift};").unwrap();
+    writeln!(out, "    shr.u32 %r_t3, %r_n, {gs_shift};").unwrap();
     writeln!(out, "    @%p0 st.shared.u32 [smem + {off_kstage}], %r_t1;").unwrap();
     writeln!(out, "    @%p0 st.shared.u32 [smem + {off_stage_idx}], %r_t0;").unwrap();
     writeln!(out, "    @%p0 st.shared.u32 [smem + {off_kend}], %r_kend;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u32 [smem + {off_s_base}], %r_t2;").unwrap();
+    writeln!(out, "    @%p0 st.shared.u32 [smem + {off_n_scales}], %r_t3;").unwrap();
     writeln!(out, "    bar.sync 0;").unwrap();
 
     writeln!(out, "    sub.s32 %r_krem, %r_kend, %r_kcur;").unwrap();
     writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_w];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_addr, [param_stride_ws];").unwrap();
     for r in 0..4u32 {
-        writeln!(out, "    mov.u32 %rq{r}, 0;").unwrap();
-        writeln!(out, "    mov.f32 %f_s{r}, 0f00000000;").unwrap();
+        writeln!(out, "    mov.u32 %rq{r}, 0x88888888;").unwrap();
         writeln!(out, "    setp.gt.s32 %p_ld, %r_krem, 0;").unwrap();
         writeln!(out, "    and.pred %p_ld, %p_ld, %p_col;").unwrap();
         writeln!(out, "    @%p_ld ld.global.cs.b32 %rq{r}, [%rd_w];").unwrap();
-        writeln!(out, "    @%p_ld ld.global.nc.f32 %f_s{r}, [%rd_ws];").unwrap();
         writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
-        writeln!(out, "    add.u64 %rd_ws, %rd_ws, %rd_addr;").unwrap();
         writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
     }
 
-    emit_load_a_stage(&mut out);
+    emit_load_as_stage(&mut out, "PRO", true);
     writeln!(out, "    bar.sync 0;").unwrap();
 
-    // Helper: 1-constant-pair lop3 unpack of 4 nibbles into %fw0..3 (ONLY 2 const regs -> 0 spills on sm_61 & sm_52!)
-    let emit_fast_1c_lop3_4 = |out: &mut String, src: &str, clobber_src: bool| {
-        writeln!(
-            out,
-            "    lop3.b32 %r_t1, {src}, 0x0000000F, 0x4B000000, 0xEA;"
-        )
-        .unwrap();
-        let sh = if clobber_src { src } else { "%r_t3" };
-        writeln!(out, "    shr.b32 {sh}, {src}, 4;").unwrap();
-        writeln!(
-            out,
-            "    lop3.b32 %r_t2, {sh}, 0x0000000F, 0x4B000000, 0xEA;"
-        )
-        .unwrap();
-        writeln!(out, "    shr.b32 {sh}, {sh}, 4;").unwrap();
-        writeln!(
-            out,
-            "    lop3.b32 %r_t4, {sh}, 0x0000000F, 0x4B000000, 0xEA;"
-        )
-        .unwrap();
-        writeln!(out, "    shr.b32 {sh}, {sh}, 4;").unwrap();
-        writeln!(
-            out,
-            "    lop3.b32 {sh}, {sh}, 0x0000000F, 0x4B000000, 0xEA;"
-        )
-        .unwrap();
-        writeln!(out, "    mov.b32 %fw0, %r_t1;").unwrap();
-        writeln!(out, "    mov.b32 %fw1, %r_t2;").unwrap();
-        writeln!(out, "    mov.b32 %fw2, %r_t4;").unwrap();
-        writeln!(out, "    mov.b32 %fw3, {sh};").unwrap();
+    // Helper: 4-const zero-shift lop3 unpack of 4 nibbles into %fw0..3 (-6 shr/row, single %r_t1 -> -3 regs!)
+    let emit_fast_4c_lop3_4 = |out: &mut String, src: &str| {
+        for (j, (mask, magic)) in [
+            ("0x0000000F", "0x4B000000"),
+            ("0x000000F0", "0x49000000"),
+            ("0x00000F00", "0x47000000"),
+            ("0x0000F000", "0x45000000"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            writeln!(out, "    lop3.b32 %r_t1, {src}, {mask}, {magic}, 0xEA;").unwrap();
+            writeln!(out, "    mov.b32 %fw{j}, %r_t1;").unwrap();
+        }
         writeln!(out, "    add.rn.f32 %fw0, %fw0, 0fCB000008;").unwrap();
-        writeln!(out, "    add.rn.f32 %fw1, %fw1, 0fCB000008;").unwrap();
-        writeln!(out, "    add.rn.f32 %fw2, %fw2, 0fCB000008;").unwrap();
-        writeln!(out, "    add.rn.f32 %fw3, %fw3, 0fCB000008;").unwrap();
+        writeln!(out, "    add.rn.f32 %fw1, %fw1, 0fC9000080;").unwrap();
+        writeln!(out, "    add.rn.f32 %fw2, %fw2, 0fC7000800;").unwrap();
+        writeln!(out, "    add.rn.f32 %fw3, %fw3, 0fC5008000;").unwrap();
     };
 
-    // === MAIN 64-K STAGE LOOP (1 bar.sync / 64 K, 4-row ping-pong = 512 B/warp, 32 FMAs/LDS) ===
+    // === MAIN 64-K STAGE LOOP (1 bar.sync / 64 K, Ss[2][64][8] + 4-const lop3!) ===
+    // For g32 (2 MB streaming .cs scales -> ~250 cyc DRAM latency), keep S(next) in flight in
+    // %fs_p0..3 across all 1,024 FMAs and commit to Ss[next] right before bar.sync 0 (+11%!).
+    // For g64/g128 (0.5-1 MB L2-resident .nc scales), commit immediately to avoid extra live regs
+    // across the inner loop and keep 0 spills under both fresh JIT and cuLinkAddData_v2!
+    let overlap_s_loop = gs == 32;
     writeln!(out, "\nNN_MB_STAGE_LOOP:").unwrap();
     writeln!(out, "    ld.shared.u32 %r_t0, [smem + {off_kstage}];").unwrap();
     writeln!(out, "    ld.shared.u32 %r_t1, [smem + {off_kend}];").unwrap();
     writeln!(out, "    setp.lt.u32 %p_next_st, %r_t0, %r_t1;").unwrap();
-    writeln!(out, "    @!%p_next_st bra NN_MB_SKIP_NEXT_A;").unwrap();
-    emit_load_a_stage(&mut out);
-    writeln!(out, "NN_MB_SKIP_NEXT_A:").unwrap();
+    writeln!(out, "    @!%p_next_st bra NN_MB_SKIP_NEXT_AS;").unwrap();
+    emit_load_as_stage(&mut out, "LOOP", !overlap_s_loop);
+    writeln!(out, "NN_MB_SKIP_NEXT_AS:").unwrap();
 
     writeln!(out, "    @%p_m4 bra NN_MB_U_LOOP_M4;").unwrap();
 
-    // --- True unrolled 4-row ping-pong M = 5..8 loop (512 B/warp in flight, ZERO mov stalls,
-    //     2x LDS.128 = 32 FMAs/LDS, 1-const-pair lop3, c[0x0] param_stride_w/ws -> 0 spills!) ---
+    // --- True unrolled 4-row ping-pong M = 5..8 loop (Ss 4-way bcast + 4-const zero-shift lop3!) ---
     writeln!(out, "NN_MB_U_LOOP_M8:").unwrap();
     for r in 0..4u32 {
         let rq = format!("%rq{r}");
-        let fs = format!("%f_s{r}");
         let a_off = r * 32;
 
-        // 1. 2x ld.shared.v4.f32 (32-way uniform bcast, 32 FMAs/LDS) + pre-scale A[0..7] * s_r
+        // 1. Issue 2x ld.shared.v4.f32 (As) + 1x ld.shared.f32 (Ss) FIRST, then unpack cols 0..3 &
+        //    re-issue W(next) to hide the 25-cycle LDS latency before mul A * s_r!
         writeln!(
             out,
             "    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r_rd_a + {a_off}];"
@@ -6989,19 +7393,17 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             a_off + 16
         )
         .unwrap();
-        for m in 0..8u32 {
-            writeln!(out, "    mul.rn.f32 %fa{m}, %fa{m}, {fs};").unwrap();
-        }
-        // Immediately re-issue scale load 4 K-rows ahead (256 FMAs before next use!)
+        writeln!(out, "    ld.shared.f32 %f_s0, [%r_rd_s + {a_off}];").unwrap();
         writeln!(out, "    setp.gt.s32 %p_ld, %r_krem, 0;").unwrap();
         writeln!(out, "    and.pred %p_ld, %p_ld, %p_col;").unwrap();
-        writeln!(out, "    mov.f32 {fs}, 0f00000000;").unwrap();
-        writeln!(out, "    @%p_ld ld.global.nc.f32 {fs}, [%rd_ws];").unwrap();
 
-        // 2. Unpack cols 0..3 -> IMMEDIATELY extract high 16b & re-issue nibble load (256 FMAs hiding!)
-        emit_fast_1c_lop3_4(&mut out, &rq, false);
+        // 2. 4-const zero-shift lop3 cols 0..3 -> extract hi 16b & re-issue nibble load (256 FMAs hiding!)
+        emit_fast_4c_lop3_4(&mut out, &rq);
         writeln!(out, "    shr.b32 %r_t0, {rq}, 16;").unwrap();
         writeln!(out, "    @%p_ld ld.global.cs.b32 {rq}, [%rd_w];").unwrap();
+        for m in 0..8u32 {
+            writeln!(out, "    mul.rn.f32 %fa{m}, %fa{m}, %f_s0;").unwrap();
+        }
         for m in 0..8u32 {
             let base = m * 8;
             for c in 0..4u32 {
@@ -7010,8 +7412,8 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             }
         }
 
-        // 3. Unpack cols 4..7 -> 32 FMAs (8 rows x 4 cols)
-        emit_fast_1c_lop3_4(&mut out, "%r_t0", true);
+        // 3. 4-const zero-shift lop3 cols 4..7 -> 32 FMAs (8 rows x 4 cols)
+        emit_fast_4c_lop3_4(&mut out, "%r_t0");
         for m in 0..8u32 {
             let base = m * 8 + 4;
             for c in 0..4u32 {
@@ -7020,14 +7422,13 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             }
         }
 
-        // 5. Advance pointers via constant-bank c[0x0] param strides
+        // 4. Advance W pointer ONLY (scales come from Ss!)
         writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_w];").unwrap();
         writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
-        writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_ws];").unwrap();
-        writeln!(out, "    add.u64 %rd_ws, %rd_ws, %rd_tmp;").unwrap();
         writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
     }
     writeln!(out, "    add.u32 %r_rd_a, %r_rd_a, 128;").unwrap();
+    writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, 128;").unwrap();
     writeln!(out, "    and.b32 %r_t0, %r_rd_a, 511;").unwrap();
     writeln!(out, "    setp.ne.u32 %p0, %r_t0, 0;").unwrap();
     writeln!(out, "    @%p0 bra NN_MB_U_LOOP_M8;").unwrap();
@@ -7037,7 +7438,6 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "NN_MB_U_LOOP_M4:").unwrap();
     for r in 0..4u32 {
         let rq = format!("%rq{r}");
-        let fs = format!("%f_s{r}");
         let a_off = r * 32;
 
         writeln!(
@@ -7045,15 +7445,16 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             "    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r_rd_a + {a_off}];"
         )
         .unwrap();
-        for m in 0..4u32 {
-            writeln!(out, "    mul.rn.f32 %fa{m}, %fa{m}, {fs};").unwrap();
-        }
+        writeln!(out, "    ld.shared.f32 %f_s0, [%r_rd_s + {a_off}];").unwrap();
         writeln!(out, "    setp.gt.s32 %p_ld, %r_krem, 0;").unwrap();
         writeln!(out, "    and.pred %p_ld, %p_ld, %p_col;").unwrap();
-        writeln!(out, "    mov.f32 {fs}, 0f00000000;").unwrap();
-        writeln!(out, "    @%p_ld ld.global.nc.f32 {fs}, [%rd_ws];").unwrap();
 
-        emit_fast_1c_lop3_4(&mut out, &rq, false);
+        emit_fast_4c_lop3_4(&mut out, &rq);
+        writeln!(out, "    shr.b32 %r_t0, {rq}, 16;").unwrap();
+        writeln!(out, "    @%p_ld ld.global.cs.b32 {rq}, [%rd_w];").unwrap();
+        for m in 0..4u32 {
+            writeln!(out, "    mul.rn.f32 %fa{m}, %fa{m}, %f_s0;").unwrap();
+        }
         for m in 0..4u32 {
             let base = m * 8;
             for c in 0..4u32 {
@@ -7062,10 +7463,7 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
             }
         }
 
-        writeln!(out, "    shr.b32 %r_t0, {rq}, 16;").unwrap();
-        writeln!(out, "    @%p_ld ld.global.cs.b32 {rq}, [%rd_w];").unwrap();
-
-        emit_fast_1c_lop3_4(&mut out, "%r_t0", true);
+        emit_fast_4c_lop3_4(&mut out, "%r_t0");
         for m in 0..4u32 {
             let base = m * 8 + 4;
             for c in 0..4u32 {
@@ -7076,11 +7474,10 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
 
         writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_w];").unwrap();
         writeln!(out, "    add.u64 %rd_w, %rd_w, %rd_tmp;").unwrap();
-        writeln!(out, "    ld.param.u64 %rd_tmp, [param_stride_ws];").unwrap();
-        writeln!(out, "    add.u64 %rd_ws, %rd_ws, %rd_tmp;").unwrap();
         writeln!(out, "    sub.s32 %r_krem, %r_krem, 4;").unwrap();
     }
     writeln!(out, "    add.u32 %r_rd_a, %r_rd_a, 128;").unwrap();
+    writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, 128;").unwrap();
     writeln!(out, "    and.b32 %r_t0, %r_rd_a, 511;").unwrap();
     writeln!(out, "    setp.ne.u32 %p0, %r_t0, 0;").unwrap();
     writeln!(out, "    @%p0 bra NN_MB_U_LOOP_M4;").unwrap();
@@ -7088,6 +7485,22 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "NN_MB_U_DONE:").unwrap();
     writeln!(out, "    @!%p_next_st bra NN_MB_REDUCE;").unwrap();
     writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
+    if overlap_s_loop {
+        // Commit overlapped g32 S(next) -> Ss[next] right before bar.sync 0 (1,024 FMAs hid DRAM latency!)
+        writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
+        writeln!(out, "    cvt.u32.u64 %r_t1, %rd_tmp;").unwrap();
+        writeln!(out, "    shl.b32 %r_t2, %r_t0, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_t1, %r_t2;").unwrap();
+        writeln!(out, "    ld.shared.u32 %r_t3, [%r_t2 + {off_pt_wrs}];").unwrap();
+        writeln!(out, "    add.u32 %r_t4, %r_t1, %r_t3;").unwrap();
+        writeln!(out, "    xor.b32 %r_t3, %r_t3, {GEMVB_NN_AS_STAGE_BYTES};").unwrap();
+        writeln!(out, "    st.shared.u32 [%r_t2 + {off_pt_wrs}], %r_t3;").unwrap();
+        writeln!(
+            out,
+            "    st.shared.v4.f32 [%r_t4], {{%fs_p0, %fs_p1, %fs_p2, %fs_p3}};"
+        )
+        .unwrap();
+    }
     writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
     writeln!(out, "    @!%p0 bra NN_MB_ST_SYNC;").unwrap();
     writeln!(out, "    ld.shared.u32 %r_t1, [smem + {off_kstage}];").unwrap();
@@ -7098,16 +7511,33 @@ fn emit_gemv_batch_q4_nn_ptx_impl(config: &GemmQ4Config, stream_k: bool) -> Stri
     writeln!(out, "    st.shared.u32 [smem + {off_stage_idx}], %r_t2;").unwrap();
     writeln!(out, "NN_MB_ST_SYNC:").unwrap();
     writeln!(out, "    bar.sync 0;").unwrap();
-    // Recompute %r_rd_a = smem + stage_idx * 2048 + warp * 512
+    // Recompute %r_rd_a = smem + stage_idx * 2048 + warp * 512, %r_rd_s = %r_rd_a + 8192 + lane_s_off
     writeln!(out, "    ld.shared.u32 %r_t0, [smem + {off_stage_idx}];").unwrap();
     writeln!(out, "    shl.b32 %r_t0, %r_t0, 11;").unwrap();
     writeln!(out, "    mov.u32 %r_t1, %tid.x;").unwrap();
-    writeln!(out, "    shr.u32 %r_t1, %r_t1, 5;").unwrap();
-    writeln!(out, "    shl.b32 %r_t1, %r_t1, 9;").unwrap();
-    writeln!(out, "    or.b32 %r_t0, %r_t0, %r_t1;").unwrap();
+    writeln!(out, "    shr.u32 %r_t2, %r_t1, 5;").unwrap();
+    writeln!(out, "    shl.b32 %r_t2, %r_t2, 9;").unwrap();
+    writeln!(out, "    or.b32 %r_t0, %r_t0, %r_t2;").unwrap();
     writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
-    writeln!(out, "    cvt.u32.u64 %r_t1, %rd_tmp;").unwrap();
-    writeln!(out, "    add.u32 %r_rd_a, %r_t1, %r_t0;").unwrap();
+    writeln!(out, "    cvt.u32.u64 %r_t2, %rd_tmp;").unwrap();
+    writeln!(out, "    add.u32 %r_rd_a, %r_t2, %r_t0;").unwrap();
+    writeln!(out, "    add.u32 %r_rd_s, %r_rd_a, {off_ss_base};").unwrap();
+    if gs == 32 {
+        writeln!(out, "    and.b32 %r_t1, %r_t1, 31;").unwrap();
+        writeln!(out, "    shr.u32 %r_t1, %r_t1, 2;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, %r_t1;").unwrap();
+    } else if gs == 64 {
+        writeln!(out, "    and.b32 %r_t1, %r_t1, 31;").unwrap();
+        writeln!(out, "    shr.u32 %r_t1, %r_t1, 3;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, %r_t1;").unwrap();
+    } else if gs == 128 {
+        writeln!(out, "    and.b32 %r_t1, %r_t1, 31;").unwrap();
+        writeln!(out, "    shr.u32 %r_t1, %r_t1, 4;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_rd_s, %r_rd_s, %r_t1;").unwrap();
+    }
     writeln!(out, "    bra NN_MB_STAGE_LOOP;").unwrap();
 
     // === 2-STEP SMEM REDUCTION REUSING 16,640 B (4 rows x 4 warps x 260 floats x 4 B) ===

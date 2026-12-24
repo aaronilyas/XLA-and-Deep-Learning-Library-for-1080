@@ -4542,3 +4542,414 @@ fn verify_gemm_q4_gemv_batch_streamk_and_dp_variants() {
         agg_sk.cases, agg_sk.max_abs, agg_batched.cases, agg_batched.max_abs, agg_ep.cases, agg_ep.max_abs
     );
 }
+
+#[test]
+fn verify_gemm_f32_split_dp_tail_streamk_2d_batched_odd_and_canaries() {
+    let ctx = DeviceContext::new(0).expect("init CUDA device 0");
+    let mut arena = VramArena::new(&ctx, 192 * 1024 * 1024).expect("alloc 192MB arena");
+
+    let cfg_nt = GemmF32Config::baseline(false, true, EpilogueKind::None, TargetArch::Sm61);
+    let kern_nt = GemmF32Kernel::compile(&ctx, cfg_nt).expect("compile f32 NT");
+    let cfg_nn = GemmF32Config::baseline(false, false, EpilogueKind::None, TargetArch::Sm61);
+    let kern_nn = GemmF32Kernel::compile(&ctx, cfg_nn).expect("compile f32 NN");
+    let cfg_nt_relu = GemmF32Config::baseline(false, true, EpilogueKind::Bias, TargetArch::Sm61);
+    let kern_nt_relu = GemmF32Kernel::compile(&ctx, cfg_nt_relu).expect("compile f32 NT Bias");
+
+    // 1. Dispatch predicate checks
+    assert!(kern_nt.uses_split_dp_stream_k(2048, 2048, 5504, 1, false));
+    assert!(kern_nt.uses_split_dp_stream_k(4096, 4096, 4096, 1, false));
+    assert!(kern_nt.uses_split_dp_stream_k(1408, 1920, 4096, 1, false)); // 165 = 160 + 5 (Tail-Stream-K)
+    assert!(!kern_nt.uses_split_dp_stream_k(2048, 2048, 2048, 1, false)); // k < 4096
+    assert!(!kern_nt.uses_split_dp_stream_k(1280, 1024, 4096, 1, false)); // 80 <= 128 tiles
+    assert!(!kern_nt.uses_split_dp_stream_k(2560, 2560, 4096, 1, false)); // 400 % 40 == 0
+    assert!(!kern_nt.uses_split_dp_stream_k(2048, 2048, 5504, 1, true)); // has_workspace
+    assert!(!kern_nn.uses_split_dp_stream_k(2048, 2048, 5504, 1, false)); // NN
+    assert!(!kern_nt_relu.uses_split_dp_stream_k(2048, 2048, 5504, 1, false)); // non-None epilogue
+
+    let canary_bytes = 128usize;
+    let canary_byte = 0x5Au8;
+    let mut agg_2d = AggStats::default();
+    let mut agg_batched = AggStats::default();
+    let mut agg_auto = AggStats::default();
+
+    // 2. Explicit 2D Split-DP + Tail-Lockstep-SK / Tail-Stream-K (CpuEvaluator for k <= 256,
+    //    pure 1-launch DP sk=1 GPU ref for k >= 1024) + leading/trailing 128B OOB canaries.
+    let cases_2d: &[(bool, u32, u32, u32)] = &[
+        // (transpose_rhs, m, n, k)
+        (true, 640, 1280, 1024),   // 50 = 40 + 10 -> Lockstep Tail-SK (tail_sk=4)
+        (true, 1152, 1280, 1024),  // 90 = 80 + 10 -> Lockstep Tail-SK (tail_sk=4)
+        (true, 1157, 1283, 1029),  // odd 110 = 80 + 30 -> Lockstep Tail-SK (tail_sk=4)
+        (true, 640, 1152, 1024),   // 45 = 40 + 5 -> Tail-Stream-K (tail_tiles < 8)
+        (true, 515, 1027, 1031),   // odd 45 = 40 + 5 -> Tail-Stream-K
+        (true, 1024, 1152, 256),   // 72 = 40 + 32, k < 1024 -> Tail-Stream-K (CpuEvaluator)
+        (true, 1408, 1536, 96),    // 132 = 120 + 12, k < 1024 -> Tail-Stream-K (CpuEvaluator)
+        (true, 640, 1152, 0),      // K == 0
+        (false, 640, 1280, 1024),  // NN Lockstep Tail-SK parity check
+        (false, 515, 1027, 256),   // NN odd Tail-Stream-K parity check (CpuEvaluator)
+    ];
+
+    for (idx, &(t_rhs, m, n, k)) in cases_2d.iter().enumerate() {
+        let kernel = if t_rhs { &kern_nt } else { &kern_nn };
+        let a_vals = det_f32((m * k) as usize, 20100 + idx * 13, 0.5);
+        let b_vals = det_f32((k * n) as usize, 20200 + idx * 17, 0.5);
+        let b_shape = if t_rhs {
+            vec![n as usize, k as usize]
+        } else {
+            vec![k as usize, n as usize]
+        };
+
+        arena.reset();
+        let a_dev = arena.alloc_aligned((a_vals.len() * 4).max(16)).unwrap();
+        let b_dev = arena.alloc_aligned((b_vals.len() * 4).max(16)).unwrap();
+        let mat_c_bytes = (m * n) as usize * 4;
+        let c_ref_dev = arena.alloc_aligned(mat_c_bytes.max(16)).unwrap();
+        let c_guard = arena.alloc_aligned(canary_bytes * 2 + mat_c_bytes).unwrap();
+        let c_dev = c_guard.subslice(canary_bytes, mat_c_bytes).unwrap();
+        let guard_init = vec![canary_byte; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            if !a_vals.is_empty() {
+                arena
+                    .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(b_dev, f32_as_bytes(&b_vals), ctx.compute_stream())
+                    .unwrap();
+            }
+            arena
+                .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                .unwrap();
+        }
+
+        let expected = if k == 0 {
+            vec![0.0f32; (m * n) as usize]
+        } else if k <= 256 {
+            let mut gb = GraphBuilder::new();
+            let a_id = gb
+                .input("a", vec![m as usize, k as usize], DType::F32)
+                .unwrap();
+            let b_id = gb.input("b", b_shape.clone(), DType::F32).unwrap();
+            let c_id = gb
+                .gemm(a_id, b_id, false, t_rhs, GemmEpilogue::None)
+                .unwrap();
+            let graph = gb.build(vec![c_id]).unwrap();
+            let mut feeds = HashMap::new();
+            feeds.insert(
+                a_id,
+                TensorData::from_f32(vec![m as usize, k as usize], &a_vals).unwrap(),
+            );
+            feeds.insert(b_id, TensorData::from_f32(b_shape, &b_vals).unwrap());
+            CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec()
+        } else {
+            let ref_args = GemmF32LaunchArgs::gemm_2d(a_dev, b_dev, c_ref_dev, None, m, n, k);
+            kernel
+                .launch_with_split_k(&arena, ctx.compute_stream(), &ref_args, 1, None)
+                .unwrap();
+            let mut ref_out = vec![0u8; mat_c_bytes];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut ref_out, c_ref_dev, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+            decode_output_to_f32(&ref_out, vec![m as usize, n as usize], DType::F32)
+        };
+
+        let args = GemmF32LaunchArgs::gemm_2d(a_dev, b_dev, c_dev, None, m, n, k);
+        kernel
+            .launch_with_split_dp_stream_k(&arena, ctx.compute_stream(), &args)
+            .unwrap();
+
+        let mut guard_out = vec![0u8; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            arena
+                .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                .unwrap();
+        }
+        ctx.compute_stream().synchronize().unwrap();
+
+        assert!(
+            guard_out[..canary_bytes].iter().all(|&b| b == canary_byte),
+            "f32 split_dp leading canary corrupted tr={t_rhs} {m}x{n}x{k}"
+        );
+        assert!(
+            guard_out[canary_bytes + mat_c_bytes..]
+                .iter()
+                .all(|&b| b == canary_byte),
+            "f32 split_dp trailing canary corrupted tr={t_rhs} {m}x{n}x{k}"
+        );
+        let actual = decode_output_to_f32(
+            &guard_out[canary_bytes..canary_bytes + mat_c_bytes],
+            vec![m as usize, n as usize],
+            DType::F32,
+        );
+        let stats = compare_f32(&actual, &expected);
+        assert_epilogue_values(
+            &format!("f32_split_dp_2d(tr={t_rhs},{m}x{n}x{k})"),
+            EpilogueKind::None,
+            &actual,
+            &expected,
+            stats,
+            true,
+        );
+        agg_2d.record(stats);
+    }
+
+    // 3. Batched 3D Split-DP + Tail-SK/Stream-K with 128B inter-batch gap canaries
+    for (idx, &(batch, m, n, k)) in [
+        (3u32, 640u32, 1280u32, 1024u32), // Lockstep Tail-SK (50 = 40 + 10, tail_sk=4)
+        (3, 640, 1152, 256),              // Tail-Stream-K (45 = 40 + 5, k < 1024, CpuEvaluator)
+        (2, 515, 1027, 1031),             // Odd + Tail-Stream-K (45 = 40 + 5)
+        (2, 643, 1285, 1029),             // Odd + Lockstep Tail-SK (66 = 40 + 26, tail_sk=3)
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mat_a_elems = (m * k) as usize;
+        let mat_b_elems = (k * n) as usize;
+        let mat_c_elems = (m * n) as usize;
+        let mat_c_bytes = mat_c_elems * 4;
+        let gap_bytes = 128usize;
+        let bs_c = mat_c_bytes + gap_bytes;
+        let total_c_bytes = (batch as usize - 1) * bs_c + mat_c_bytes;
+
+        let a_all = det_f32(batch as usize * mat_a_elems, 20400 + idx * 19, 0.5);
+        let b_all = det_f32(batch as usize * mat_b_elems, 20500 + idx * 23, 0.5);
+
+        arena.reset();
+        let a_dev = arena.alloc_aligned(a_all.len() * 4).unwrap();
+        let b_dev = arena.alloc_aligned(b_all.len() * 4).unwrap();
+        let c_ref_dev = arena.alloc_aligned(total_c_bytes).unwrap();
+        let c_guard = arena.alloc_aligned(canary_bytes * 2 + total_c_bytes).unwrap();
+        let c_dev = c_guard.subslice(canary_bytes, total_c_bytes).unwrap();
+        let guard_init = vec![canary_byte; canary_bytes * 2 + total_c_bytes];
+        unsafe {
+            arena
+                .copy_htod_async(a_dev, f32_as_bytes(&a_all), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(b_dev, f32_as_bytes(&b_all), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                .unwrap();
+        }
+
+        let expected_batches: Vec<Vec<f32>> = if k <= 256 {
+            let mut out = Vec::with_capacity(batch as usize);
+            for bi in 0..batch as usize {
+                let mut gb = GraphBuilder::new();
+                let a_id = gb
+                    .input("a", vec![m as usize, k as usize], DType::F32)
+                    .unwrap();
+                let b_id = gb
+                    .input("b", vec![n as usize, k as usize], DType::F32)
+                    .unwrap();
+                let c_id = gb
+                    .gemm(a_id, b_id, false, true, GemmEpilogue::None)
+                    .unwrap();
+                let graph = gb.build(vec![c_id]).unwrap();
+                let mut feeds = HashMap::new();
+                feeds.insert(
+                    a_id,
+                    TensorData::from_f32(
+                        vec![m as usize, k as usize],
+                        &a_all[bi * mat_a_elems..(bi + 1) * mat_a_elems],
+                    )
+                    .unwrap(),
+                );
+                feeds.insert(
+                    b_id,
+                    TensorData::from_f32(
+                        vec![n as usize, k as usize],
+                        &b_all[bi * mat_b_elems..(bi + 1) * mat_b_elems],
+                    )
+                    .unwrap(),
+                );
+                out.push(CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec());
+            }
+            out
+        } else {
+            let ref_args = GemmF32LaunchArgs {
+                a: a_dev,
+                b: b_dev,
+                c: c_ref_dev,
+                bias: None,
+                m,
+                n,
+                k,
+                batch,
+                batch_stride_a_bytes: (mat_a_elems * 4) as u64,
+                batch_stride_b_bytes: (mat_b_elems * 4) as u64,
+                batch_stride_c_bytes: bs_c as u64,
+            };
+            kern_nt
+                .launch_with_split_k(&arena, ctx.compute_stream(), &ref_args, 1, None)
+                .unwrap();
+            let mut ref_out = vec![0u8; total_c_bytes];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut ref_out, c_ref_dev, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+            (0..batch as usize)
+                .map(|bi| {
+                    decode_output_to_f32(
+                        &ref_out[bi * bs_c..bi * bs_c + mat_c_bytes],
+                        vec![m as usize, n as usize],
+                        DType::F32,
+                    )
+                })
+                .collect()
+        };
+
+        let args = GemmF32LaunchArgs {
+            a: a_dev,
+            b: b_dev,
+            c: c_dev,
+            bias: None,
+            m,
+            n,
+            k,
+            batch,
+            batch_stride_a_bytes: (mat_a_elems * 4) as u64,
+            batch_stride_b_bytes: (mat_b_elems * 4) as u64,
+            batch_stride_c_bytes: bs_c as u64,
+        };
+        kern_nt
+            .launch_with_split_dp_stream_k(&arena, ctx.compute_stream(), &args)
+            .unwrap();
+
+        let mut guard_out = vec![0u8; canary_bytes * 2 + total_c_bytes];
+        unsafe {
+            arena
+                .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                .unwrap();
+        }
+        ctx.compute_stream().synchronize().unwrap();
+
+        assert!(guard_out[..canary_bytes].iter().all(|&b| b == canary_byte));
+        assert!(
+            guard_out[canary_bytes + total_c_bytes..]
+                .iter()
+                .all(|&b| b == canary_byte)
+        );
+        for (bi, exp) in expected_batches.iter().enumerate() {
+            let start = canary_bytes + bi * bs_c;
+            let actual = decode_output_to_f32(
+                &guard_out[start..start + mat_c_bytes],
+                vec![m as usize, n as usize],
+                DType::F32,
+            );
+            let stats = compare_f32(&actual, exp);
+            assert_epilogue_values(
+                &format!("f32_split_dp_batched(b={bi}/{batch},{m}x{n}x{k})"),
+                EpilogueKind::None,
+                &actual,
+                exp,
+                stats,
+                true,
+            );
+            agg_batched.record(stats);
+            if bi + 1 < batch as usize {
+                let gap = &guard_out[start + mat_c_bytes..start + bs_c];
+                assert!(
+                    gap.iter().all(|&b| b == canary_byte),
+                    "f32 split_dp inter-batch gap canary corrupted b={bi} {m}x{n}x{k}"
+                );
+            }
+        }
+    }
+
+    // 4. Real auto-dispatched `kernel.launch(...)` on deep-K NT shapes (>128 tiles, k >= 4096)
+    //    verified against pure 1-launch DP (`sk = 1`) reference + OOB canaries.
+    for (idx, &(m, n, k)) in [
+        (2048u32, 2048u32, 5504u32), // 256 = 240 + 16 (Lockstep Tail-SK tail_sk=5)
+        (1408, 1920, 4096),          // 165 = 160 + 5 (Tail-Stream-K)
+        (1411, 1539, 4103),          // odd 156 = 120 + 36 (Lockstep Tail-SK tail_sk=2)
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            kern_nt.uses_split_dp_stream_k(m, n, k, 1, false),
+            "expected auto-dispatch Split-DP+Tail for {m}x{n}x{k}"
+        );
+        let a_vals = det_f32((m * k) as usize, 20700 + idx * 29, 0.25);
+        let b_vals = det_f32((k * n) as usize, 20800 + idx * 31, 0.25);
+        let mat_c_bytes = (m * n) as usize * 4;
+
+        arena.reset();
+        let a_dev = arena.alloc_aligned(a_vals.len() * 4).unwrap();
+        let b_dev = arena.alloc_aligned(b_vals.len() * 4).unwrap();
+        let c_ref_dev = arena.alloc_aligned(mat_c_bytes).unwrap();
+        let c_guard = arena.alloc_aligned(canary_bytes * 2 + mat_c_bytes).unwrap();
+        let c_dev = c_guard.subslice(canary_bytes, mat_c_bytes).unwrap();
+        let guard_init = vec![canary_byte; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            arena
+                .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(b_dev, f32_as_bytes(&b_vals), ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                .unwrap();
+        }
+
+        let ref_args = GemmF32LaunchArgs::gemm_2d(a_dev, b_dev, c_ref_dev, None, m, n, k);
+        kern_nt
+            .launch_with_split_k(&arena, ctx.compute_stream(), &ref_args, 1, None)
+            .unwrap();
+
+        let auto_args = GemmF32LaunchArgs::gemm_2d(a_dev, b_dev, c_dev, None, m, n, k);
+        kern_nt
+            .launch(&arena, ctx.compute_stream(), &auto_args)
+            .unwrap();
+
+        let mut ref_out = vec![0u8; mat_c_bytes];
+        let mut guard_out = vec![0u8; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            arena
+                .copy_dtoh_async(&mut ref_out, c_ref_dev, ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                .unwrap();
+        }
+        ctx.compute_stream().synchronize().unwrap();
+
+        assert!(
+            guard_out[..canary_bytes].iter().all(|&b| b == canary_byte),
+            "f32 split_dp auto leading canary corrupted {m}x{n}x{k}"
+        );
+        assert!(
+            guard_out[canary_bytes + mat_c_bytes..]
+                .iter()
+                .all(|&b| b == canary_byte),
+            "f32 split_dp auto trailing canary corrupted {m}x{n}x{k}"
+        );
+        let expected = decode_output_to_f32(&ref_out, vec![m as usize, n as usize], DType::F32);
+        let actual = decode_output_to_f32(
+            &guard_out[canary_bytes..canary_bytes + mat_c_bytes],
+            vec![m as usize, n as usize],
+            DType::F32,
+        );
+        let stats = compare_f32(&actual, &expected);
+        assert_epilogue_values(
+            &format!("f32_split_dp_auto({m}x{n}x{k})"),
+            EpilogueKind::None,
+            &actual,
+            &expected,
+            stats,
+            true,
+        );
+        agg_auto.record(stats);
+    }
+
+    println!(
+        "[METRIC] gemm_f32_split_dp_tail: cases_2d={} max_abs_2d={:.3e} cases_batched={} max_abs_batched={:.3e} cases_auto={} max_abs_auto={:.3e}",
+        agg_2d.cases, agg_2d.max_abs, agg_batched.cases, agg_batched.max_abs, agg_auto.cases, agg_auto.max_abs
+    );
+}

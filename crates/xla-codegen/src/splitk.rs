@@ -374,12 +374,16 @@ impl SplitKReduceKernel {
 /// Host-side Hybrid Data-Parallel + Persistent Stream-K work partitioning plan for a single launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamKPlan {
-    /// Number of leading full-wave output tiles executed Data-Parallel in lockstep (0 atomics,
-    /// full L2 super-tile reuse). Always a multiple of `num_ctas` (or `0` when `total_tiles < max_ctas`).
+    /// Number of leading full-wave output tiles executed Data-Parallel in lockstep inside the
+    /// persistent Stream-K kernel (0 atomics, full L2 super-tile reuse). Always a multiple of
+    /// `num_ctas`, or `0` when `total_tiles < max_ctas` or when DP tiles ran in a separate Launch 1.
     pub dp_tiles: u32,
+    /// Linear swizzled `tile_id` offset where Stream-K tail tiles start (`== dp_tiles` in 1-launch
+    /// Hybrid Stream-K; `== skipped_dp_tiles` while `dp_tiles == 0` in 2-launch Split-DP+Tail-Stream-K).
+    pub tile_offset: u32,
     /// Number of K-chunks per output tile (`ceil(K / chunk_k)`).
     pub k_chunks: u32,
-    /// Total Stream-K tail work units (`(total_tiles - dp_tiles) * k_chunks`).
+    /// Total Stream-K tail work units (`sk_tiles * k_chunks`).
     pub sk_total_work: u32,
     /// Persistent CTA count launched on `grid.x`.
     pub num_ctas: u32,
@@ -433,11 +437,70 @@ impl StreamKPlan {
 
         Some(Self {
             dp_tiles,
+            tile_offset: dp_tiles,
             k_chunks,
             sk_total_work,
             num_ctas,
             has_split_tiles,
         })
+    }
+
+    /// Computes a 2-launch Split-DP + Tail-Stream-K plan:
+    /// - Launch 1 executes the first `dp_tiles = (total_tiles / max_ctas) * max_ctas` tiles via
+    ///   non-persistent 1D-swizzled DP (`grid = [dp_tiles, 1, batch]`).
+    /// - Launch 2 executes ONLY the remaining `tail_tiles = total_tiles - dp_tiles` tiles via
+    ///   Stream-K (`dp_tiles = 0`, `tile_offset = dp_tiles`, `sk_total_work = tail_tiles * k_chunks`).
+    ///
+    /// Returns `Some((launch1_dp_tiles, launch2_plan))` (where `launch2_plan.sk_total_work == 0`
+    /// if `tail_tiles == 0`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_split_dp_tail(
+        m: u32,
+        n: u32,
+        k: u32,
+        bm: u32,
+        bn: u32,
+        chunk_k: u32,
+        sm_count: u32,
+        ctas_per_sm: u32,
+    ) -> Option<(u32, Self)> {
+        if m == 0 || n == 0 || k == 0 || bm == 0 || bn == 0 || chunk_k == 0 {
+            return None;
+        }
+        let grid_m = m.div_ceil(bm);
+        let grid_n = n.div_ceil(bn);
+        let total_tiles = u32::try_from(u64::from(grid_m) * u64::from(grid_n)).ok()?;
+        let k_chunks = k.div_ceil(chunk_k);
+        let max_ctas = sm_count.max(1).saturating_mul(ctas_per_sm.max(1));
+
+        let launch1_dp_tiles = (total_tiles / max_ctas) * max_ctas;
+        let tail_tiles = total_tiles - launch1_dp_tiles;
+        let sk_total_work = u32::try_from(u64::from(tail_tiles) * u64::from(k_chunks)).ok()?;
+        let num_ctas = if sk_total_work == 0 {
+            0
+        } else {
+            max_ctas.min(sk_total_work)
+        };
+        let has_split_tiles = if sk_total_work == 0 || num_ctas <= 1 || k_chunks <= 1 {
+            false
+        } else {
+            let base = sk_total_work / num_ctas;
+            let rem = sk_total_work % num_ctas;
+            !(rem == 0 && base.is_multiple_of(k_chunks))
+        };
+
+        Some((
+            launch1_dp_tiles,
+            Self {
+                dp_tiles: 0,
+                tile_offset: launch1_dp_tiles,
+                k_chunks,
+                sk_total_work,
+                num_ctas,
+                has_split_tiles,
+            },
+        ))
     }
 }
 
@@ -657,8 +720,8 @@ pub(crate) fn emit_streamk_loop_header(
     }
     writeln!(out, "    st.shared.u32 [smem + {off_ks}], %r_kstart;").unwrap();
     writeln!(out, "    st.shared.u32 [smem + {off_ke}], %r_kend;").unwrap();
-    writeln!(out, "    ld.param.u32 %r_t1, [param_dp_tiles];").unwrap();
-    writeln!(out, "    add.u32 %r_t2, %r_t2, %r_t1;").unwrap(); // tile_id = dp_tiles + local_tile_id
+    writeln!(out, "    ld.param.u32 %r_t1, [param_tile_offset];").unwrap();
+    writeln!(out, "    add.u32 %r_t2, %r_t2, %r_t1;").unwrap(); // tile_id = tile_offset + local_tile_id
 
     writeln!(out, "SK_SCHED_SWIZZLE:").unwrap();
     // Map tile_id (%r_t2) -> (bm, bn) via 2D L2 snake swizzle (GROUP_M = 8)
@@ -897,7 +960,7 @@ impl StreamKZeroSplitsKernel {
         if !plan.has_split_tiles || plan.num_ctas <= 1 {
             return Ok(());
         }
-        let mut dp_tiles = plan.dp_tiles;
+        let mut dp_tiles = plan.tile_offset;
         let mut num_ctas = plan.num_ctas;
         let mut k_chunks = plan.k_chunks;
         let mut total_work = plan.sk_total_work;
