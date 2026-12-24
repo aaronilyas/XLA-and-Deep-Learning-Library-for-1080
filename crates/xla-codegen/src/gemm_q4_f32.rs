@@ -26,8 +26,9 @@ use crate::arch::{occupancy_from_jit_stats, OccupancyInfo, TargetArch};
 use crate::epilogue::{emit_epilogue_store, EpilogueKind};
 use crate::error::{CodegenError, Result};
 use crate::splitk::{
-    emit_splitk_chunk_bounds, lcm_u32, memset_c_for_atomic_splitk, splitk_workspace_bytes,
-    SplitKReduceKernel,
+    emit_splitk_chunk_bounds, emit_streamk_loop_header, lcm_u32, memset_c_for_atomic_splitk,
+    splitk_workspace_bytes, SplitKReduceKernel, StreamKPlan, StreamKZeroSplitsKernel,
+    STREAMK_SMEM_TAIL_BYTES,
 };
 
 /// CTA super-tile group height along `M` for 2D L2 cache swizzling.
@@ -35,7 +36,7 @@ const SWIZZLE_GROUP_M: u32 = 8;
 
 /// Maximum `M` dispatched to the dedicated NT/NN small-batch kernel (`2 <= M <= 8`).
 const GEMV_BATCH_MAX_M: u32 = 8;
-/// Maximum `M` dispatched to the skinny-M `32x64x16` tiled Q4 GEMM kernel.
+/// Maximum `M` dispatched to the skinny-M `32x128x16` tiled Q4 GEMM kernel.
 const SKINNY_MAX_M: u32 = 64;
 
 /// Dedicated `M == 1` NT Q4 GEMV (`8` warps = `256` threads, `1` col/warp = `8` cols/CTA,
@@ -73,11 +74,10 @@ const GEMVB_NT_K_STEP: u32 = 256;
 const GEMVB_NT_SMEM_STAGE_BYTES: u32 = 8 * GEMVB_NT_K_STEP * 4;
 const GEMVB_NT_SMEM_BYTES: u32 = 2 * GEMVB_NT_SMEM_STAGE_BYTES;
 
-/// Batched `2 <= M <= 8` NN Q4 GEMV (`4` warps = `128` threads, `32` N-threads/warp x `8` cols/t
-/// = `BN = 256`, `2`-row K-unrolled ping-pong `2x ld.global.cs.b32` = `320 B/warp` in flight +
-/// `ld.global.nc.v2.b32` `A` loads, `0` SMEM & `0` barriers inside K-loop, `64` accumulators,
-/// `<= 80` regs = `6 CTAs/SM = 37.5%` occ = `154 KB` in flight on 20 SMs, `0` spills, `4,160 B`
-/// final cross-warp reduction SMEM, Split-K along `grid.y` when `epilogue == None`).
+/// Batched `2 <= M <= 8` NN Q4 GEMV (`4` warps = `128` threads, `32` N-threads/warp x `4` cols/t
+/// = `BN = 128`, K-unrolled `ld.global.cs` weight loads + `ld.global.nc` `A` loads, `0` SMEM &
+/// `0` barriers inside K-loop, `<= 72` regs = `7 CTAs/SM = 43.8%` occ, `0` spills, `8,448 B`
+/// 4-row batched cross-warp reduction SMEM, Split-K along `grid.y` when `epilogue == None`).
 const GEMVB_NN_BN: u32 = 128;
 const GEMVB_NN_THREADS: u32 = 128;
 const GEMVB_NN_WARPS: u32 = GEMVB_NN_THREADS / 32;
@@ -205,6 +205,45 @@ const fn compute_q4_tiled_split_k(
     best_sk
 }
 
+/// Decides whether Persistent Stream-K (`grid = (min(sm_count*2, total_work), 1, batch)`)
+/// should run for `gemm_q4_f32` `Large` (`128x128x16`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+const fn should_use_q4_stream_k(
+    epilogue: EpilogueKind,
+    has_workspace: bool,
+    sm_count: u32,
+    bm: u32,
+    bn: u32,
+    chunk_k: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+) -> bool {
+    if has_workspace
+        || !matches!(epilogue, EpilogueKind::None)
+        || m <= SKINNY_MAX_M
+        || n == 0
+        || k < 1024
+        || batch == 0
+    {
+        return false;
+    }
+    let grid_m = m.div_ceil(bm);
+    let grid_n = n.div_ceil(bn);
+    let total_tiles = (grid_m as u64) * (grid_n as u64);
+    let wave_ctas = (sm_count as u64) * 2;
+    if total_tiles == 0 || wave_ctas == 0 || total_tiles > 256 {
+        return false;
+    }
+    if total_tiles >= wave_ctas && total_tiles.is_multiple_of(wave_ctas) {
+        return false;
+    }
+    let k_chunks = k.div_ceil(chunk_k) as u64;
+    total_tiles * k_chunks >= wave_ctas * 16
+}
+
 /// Active internal kernel variant dispatched by [`GemmQ4Kernel::launch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmQ4Variant {
@@ -212,8 +251,8 @@ pub enum GemmQ4Variant {
     Gemv,
     /// Dedicated `2 <= M <= 8` batched Q4 GEMV kernel (small-batch decode / speculative decode).
     GemvBatch,
-    /// Skinny-M tiled `32x128x8` (`8x8` 2-warp double-buffered cooperative `lop3` dequant,
-    /// `64` threads, `10,752 B` SMEM -> `8 CTAs/SM = 25%` occ) kernel for small `M <= 64`.
+    /// Skinny-M tiled `32x128x16` (`8x8` 2-warp double-buffered cooperative `lop3` dequant,
+    /// `64` threads, `21,504 B` / `23,552 B` SMEM) kernel for small `M <= 64`.
     Skinny,
     /// Full compute-bound `128x128x16` (`8x8` warp-tiled, `256` threads) kernel for large `M`.
     Large,
@@ -562,13 +601,19 @@ impl GemmQ4Config {
 
     /// Deterministic PTX entry-point symbol name.
     pub fn kernel_name(&self) -> String {
-        self.kernel_name_with_mode(false)
+        self.kernel_name_with_mode(false, false)
     }
 
-    fn kernel_name_with_mode(&self, split_k: bool) -> String {
+    fn kernel_name_with_mode(&self, split_k: bool, stream_k: bool) -> String {
         let trans_a = if self.transpose_lhs { "t" } else { "n" };
         let trans_b = if self.transpose_rhs { "t" } else { "n" };
-        let sk_suffix = if split_k { "_sk" } else { "" };
+        let sk_suffix = if stream_k {
+            "_streamk"
+        } else if split_k {
+            "_sk"
+        } else {
+            ""
+        };
         format!(
             "gemm_q4_f32_{trans_a}{trans_b}_g{}_{}x{}x{}_{}x{}{sk_suffix}_{}_{}",
             self.group_size,
@@ -694,10 +739,12 @@ struct CompiledSubKernel {
 }
 
 /// Compiled `gemm_q4_f32` PTX kernel suite ready for zero-allocation launches, with automatic
-/// small-M dispatch (`Gemv` / `GemvBatch` / `Skinny` / `Large`) and unified Split-K.
+/// small-M dispatch (`Gemv` / `GemvBatch` / `Skinny` / `Large`), Persistent Stream-K, and
+/// unified Split-K.
 #[derive(Debug, Clone)]
 pub struct GemmQ4Kernel {
     config: GemmQ4Config,
+    sm_count: u32,
     kernel: PtxKernel,
     ptx_source: String,
     skinny: Option<CompiledSubKernel>,
@@ -705,16 +752,19 @@ pub struct GemmQ4Kernel {
     gemv: Option<CompiledSubKernel>,
     gemv_batch: Option<CompiledSubKernel>,
     large_sk: CompiledSubKernel,
+    large_streamk: Option<CompiledSubKernel>,
+    streamk_zero: Option<StreamKZeroSplitsKernel>,
     skinny_sk: Option<CompiledSubKernel>,
     splitk_reduce: SplitKReduceKernel,
 }
 
 impl GemmQ4Kernel {
-    /// Generates PTX for `config` (plus companion small-M GEMV, tiny-M, skinny-M, and Split-K
-    /// kernels for standard non-transposed LHS baseline configs), JIT-compiles them on `ctx`,
-    /// and looks up entry points.
+    /// Generates PTX for `config` (plus companion small-M GEMV, tiny-M, skinny-M, Persistent
+    /// Stream-K, and Split-K kernels for standard non-transposed LHS baseline configs),
+    /// JIT-compiles them on `ctx`, and looks up entry points.
     pub fn compile(ctx: &DeviceContext, config: GemmQ4Config) -> Result<Self> {
         config.validate()?;
+        let sm_count = ctx.props().sm_count.max(1) as u32;
         let ptx_source = emit_gemm_q4_f32_ptx(&config)?;
         let module = PtxModule::load(ctx, &ptx_source, config.max_registers)?;
         let name = config.kernel_name();
@@ -724,9 +774,9 @@ impl GemmQ4Kernel {
             epilogue: EpilogueKind::None,
             ..config
         };
-        let sk_ptx = emit_gemm_q4_f32_ptx_impl(&sk_base_cfg, true)?;
+        let sk_ptx = emit_gemm_q4_f32_ptx_impl(&sk_base_cfg, true, false)?;
         let sk_mod = PtxModule::load(ctx, &sk_ptx, sk_base_cfg.max_registers)?;
-        let sk_kern = sk_mod.kernel(&sk_base_cfg.kernel_name_with_mode(true))?;
+        let sk_kern = sk_mod.kernel(&sk_base_cfg.kernel_name_with_mode(true, false))?;
         let large_sk = CompiledSubKernel {
             kernel: sk_kern,
             num_threads: sk_base_cfg.num_threads(),
@@ -735,6 +785,26 @@ impl GemmQ4Kernel {
             bn: sk_base_cfg.bn,
         };
         let splitk_reduce = SplitKReduceKernel::compile(ctx, config.epilogue, config.target)?;
+
+        let (large_streamk, streamk_zero) =
+            if config.epilogue == EpilogueKind::None && config.uses_warp_tile() {
+                let st_ptx = emit_gemm_q4_f32_ptx_impl(&sk_base_cfg, false, true)?;
+                let st_mod = PtxModule::load(ctx, &st_ptx, sk_base_cfg.max_registers)?;
+                let st_kern = st_mod.kernel(&sk_base_cfg.kernel_name_with_mode(false, true))?;
+                let st_sub = CompiledSubKernel {
+                    kernel: st_kern,
+                    num_threads: sk_base_cfg.num_threads(),
+                    smem_bytes: align_up(sk_base_cfg.smem_bytes() as usize, 16) as u32
+                        + STREAMK_SMEM_TAIL_BYTES,
+                    bm: sk_base_cfg.bm,
+                    bn: sk_base_cfg.bn,
+                };
+                let st_zero =
+                    StreamKZeroSplitsKernel::compile(ctx, config.bm, config.bn, config.target)?;
+                (Some(st_sub), Some(st_zero))
+            } else {
+                (None, None)
+            };
 
         let (skinny, skinny_sk) = if !config.transpose_lhs && config.uses_warp_tile() {
             let s_cfg = config.skinny_config();
@@ -750,9 +820,9 @@ impl GemmQ4Kernel {
                     bn: s_cfg.bn,
                 };
                 let s_sk_cfg = sk_base_cfg.skinny_config();
-                let s_sk_ptx = emit_gemm_q4_f32_ptx_impl(&s_sk_cfg, true)?;
+                let s_sk_ptx = emit_gemm_q4_f32_ptx_impl(&s_sk_cfg, true, false)?;
                 let s_sk_mod = PtxModule::load(ctx, &s_sk_ptx, s_sk_cfg.max_registers)?;
-                let s_sk_kern = s_sk_mod.kernel(&s_sk_cfg.kernel_name_with_mode(true))?;
+                let s_sk_kern = s_sk_mod.kernel(&s_sk_cfg.kernel_name_with_mode(true, false))?;
                 let s_sk_sub = CompiledSubKernel {
                     kernel: s_sk_kern,
                     num_threads: s_sk_cfg.num_threads(),
@@ -856,6 +926,7 @@ impl GemmQ4Kernel {
 
         Ok(Self {
             config,
+            sm_count,
             kernel,
             ptx_source,
             skinny,
@@ -863,6 +934,8 @@ impl GemmQ4Kernel {
             gemv,
             gemv_batch,
             large_sk,
+            large_streamk,
+            streamk_zero,
             skinny_sk,
             splitk_reduce,
         })
@@ -1001,6 +1074,40 @@ impl GemmQ4Kernel {
         self.splitk_reduce.jit_stats()
     }
 
+    /// Returns `(&JitStats, threads_per_block, smem_bytes)` for the compiled Persistent Stream-K
+    /// `Large` kernel (present when `epilogue == EpilogueKind::None` and `128x128` warp-tiled).
+    #[inline]
+    pub fn streamk_jit_stats(&self) -> Option<(&JitStats, u32, u32)> {
+        self.large_streamk
+            .as_ref()
+            .map(|sub| (sub.kernel.jit_stats(), sub.num_threads, sub.smem_bytes))
+    }
+
+    /// Returns JIT statistics for the companion Stream-K split-tile zeroing kernel.
+    #[inline]
+    pub fn streamk_zero_jit_stats(&self) -> Option<&JitStats> {
+        self.streamk_zero.as_ref().map(|z| z.jit_stats())
+    }
+
+    /// Returns `true` if [`Self::launch`] / [`Self::launch_with_workspace`] will dispatch
+    /// Persistent Stream-K (`Large` `128x128x16`) for `(m, n, k, batch)`.
+    #[inline]
+    pub fn uses_stream_k(&self, m: u32, n: u32, k: u32, batch: u32, has_workspace: bool) -> bool {
+        self.large_streamk.is_some()
+            && should_use_q4_stream_k(
+                self.config.epilogue,
+                has_workspace,
+                self.sm_count,
+                self.config.bm,
+                self.config.bn,
+                self.config.splitk_chunk_k(),
+                m,
+                n,
+                k,
+                batch,
+            )
+    }
+
     /// Selects the Split-K factor (`1` disables Split-K) for `(m, n, k, batch)`.
     #[inline]
     pub fn select_split_k(&self, m: u32, n: u32, k: u32, batch: u32, has_workspace: bool) -> u32 {
@@ -1083,6 +1190,11 @@ impl GemmQ4Kernel {
     /// `launch` dispatches for shape `(m, n, k)`.
     #[inline]
     pub fn jit_stats_for(&self, m: u32, n: u32, k: u32) -> (&JitStats, u32, u32, GemmQ4Variant) {
+        if self.uses_stream_k(m, n, k, 1, false) {
+            if let Some((stats, threads, smem)) = self.streamk_jit_stats() {
+                return (stats, threads, smem, GemmQ4Variant::Large);
+            }
+        }
         let variant = self.select_variant(m, n, k);
         if variant == GemmQ4Variant::GemvBatch && !self.can_use_gemv_batch_shape(m, n, k) {
             if let Some(ref sub) = self.tiny_m {
@@ -1137,6 +1249,15 @@ impl GemmQ4Kernel {
         args: &GemmQ4LaunchArgs,
         splitk_workspace: Option<BufferSlice>,
     ) -> Result<()> {
+        if self.uses_stream_k(
+            args.m,
+            args.n,
+            args.k,
+            args.batch,
+            splitk_workspace.is_some(),
+        ) {
+            return self.launch_with_stream_k(arena, stream, args);
+        }
         let sk = self.select_split_k(
             args.m,
             args.n,
@@ -1145,6 +1266,134 @@ impl GemmQ4Kernel {
             splitk_workspace.is_some(),
         );
         self.launch_internal(arena, stream, args, Some(sk), splitk_workspace, false)
+    }
+
+    /// Launches the `Large` (`128x128x16`) Persistent Stream-K Q4 GEMM kernel explicitly
+    /// (for `EpilogueKind::None`).
+    pub fn launch_with_stream_k(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &GemmQ4LaunchArgs,
+    ) -> Result<()> {
+        if self.config.epilogue != EpilogueKind::None {
+            return Err(CodegenError::InvalidLaunch(
+                "Stream-K only supports EpilogueKind::None".into(),
+            ));
+        }
+        let (sub, zero_kern) = match (self.large_streamk.as_ref(), self.streamk_zero.as_ref()) {
+            (Some(s), Some(z)) => (s, z),
+            _ => {
+                return Err(CodegenError::InvalidLaunch(
+                    "Stream-K kernel not compiled for this GemmQ4Config".into(),
+                ));
+            }
+        };
+        if args.batch == 0 || args.m == 0 || args.n == 0 {
+            return Ok(());
+        }
+
+        let b_elems = (args.k as usize) * (args.n as usize);
+        let b_layout = q4_layout(b_elems, self.config.group_size as usize)?;
+        let mat_a_bytes = (args.m as usize) * (args.k as usize) * 4;
+        let mat_c_bytes = (args.m as usize) * (args.n as usize) * 4;
+        let last_b = (args.batch - 1) as usize;
+        let req_a = last_b * (args.batch_stride_a_bytes as usize) + mat_a_bytes;
+        let req_b = last_b * (args.batch_stride_b_bytes as usize) + b_layout.total_bytes;
+        let req_c = last_b * (args.batch_stride_c_bytes as usize) + mat_c_bytes;
+        if args.a.len < req_a {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "A buffer too small: len {} < required {req_a}",
+                args.a.len
+            )));
+        }
+        if args.b_q4.len < req_b {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "B Q4 buffer too small: len {} < required {req_b}",
+                args.b_q4.len
+            )));
+        }
+        if args.c.len < req_c {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "C buffer too small: len {} < required {req_c}",
+                args.c.len
+            )));
+        }
+
+        if args.k == 0 {
+            return memset_c_for_atomic_splitk(
+                arena,
+                stream,
+                args.c,
+                args.batch,
+                mat_c_bytes,
+                args.batch_stride_c_bytes,
+            );
+        }
+
+        let chunk_k = self.config.splitk_chunk_k();
+        let plan = StreamKPlan::compute(
+            args.m,
+            args.n,
+            args.k,
+            sub.bm,
+            sub.bn,
+            chunk_k,
+            self.sm_count,
+        )
+        .ok_or_else(|| {
+            CodegenError::InvalidLaunch("Stream-K total_work overflowed u32".into())
+        })?;
+
+        let mut ptr_a = arena.device_ptr(args.a)?;
+        let mut ptr_b_nibbles = arena.device_ptr(args.b_q4)?;
+        let mut ptr_b_scales = ptr_b_nibbles + b_layout.scales_offset as u64;
+        let mut num_b_blocks = b_layout.num_blocks as u32;
+        let mut ptr_c = arena.device_ptr(args.c)?;
+        let mut m = args.m;
+        let mut n = args.n;
+        let mut k = args.k;
+        let mut bs_a = args.batch_stride_a_bytes;
+        let mut bs_b = args.batch_stride_b_bytes;
+        let mut bs_c = args.batch_stride_c_bytes;
+        let mut dp_tiles = plan.dp_tiles;
+        let mut k_chunks = plan.k_chunks;
+        let mut total_work = plan.sk_total_work;
+
+        if plan.has_split_tiles {
+            zero_kern.launch(
+                stream,
+                ptr_c,
+                args.m,
+                args.n,
+                args.batch,
+                args.batch_stride_c_bytes,
+                plan,
+            )?;
+        }
+
+        let grid = [plan.num_ctas, 1, args.batch];
+        let block = [sub.num_threads, 1, 1];
+        let mut params: [*mut c_void; 14] = [
+            (&mut ptr_a as *mut u64).cast(),
+            (&mut ptr_b_nibbles as *mut u64).cast(),
+            (&mut ptr_b_scales as *mut u64).cast(),
+            (&mut ptr_c as *mut u64).cast(),
+            (&mut m as *mut u32).cast(),
+            (&mut n as *mut u32).cast(),
+            (&mut k as *mut u32).cast(),
+            (&mut num_b_blocks as *mut u32).cast(),
+            (&mut bs_a as *mut u64).cast(),
+            (&mut bs_b as *mut u64).cast(),
+            (&mut bs_c as *mut u64).cast(),
+            (&mut dp_tiles as *mut u32).cast(),
+            (&mut k_chunks as *mut u32).cast(),
+            (&mut total_work as *mut u32).cast(),
+        ];
+        unsafe {
+            sub.kernel.launch(stream, grid, block, 0, &mut params)?;
+        }
+        Ok(())
     }
 
     /// Launches the tiled Q4 GEMM (`Skinny` / `Large`) with an explicit `split_k >= 1` factor
@@ -1474,21 +1723,34 @@ impl GemmQ4Kernel {
 
 /// Emits complete PTX `.version 7.8` source for `gemm_q4_f32` according to `config`.
 pub fn emit_gemm_q4_f32_ptx(config: &GemmQ4Config) -> Result<String> {
-    emit_gemm_q4_f32_ptx_impl(config, false)
+    emit_gemm_q4_f32_ptx_impl(config, false, false)
 }
 
-fn emit_gemm_q4_f32_ptx_impl(config: &GemmQ4Config, split_k: bool) -> Result<String> {
+fn emit_gemm_q4_f32_ptx_impl(
+    config: &GemmQ4Config,
+    split_k: bool,
+    stream_k: bool,
+) -> Result<String> {
+    debug_assert!(!(split_k && stream_k));
     config.validate()?;
 
+    let bm = config.bm;
+    let bn = config.bn;
     let tm = config.tm;
     let tn = config.tn;
     let num_threads = config.num_threads();
-    let total_smem_bytes = config.smem_bytes();
+    let base_smem_bytes = config.smem_bytes();
+    let smem_tail_off = align_up(base_smem_bytes as usize, 16) as u32;
+    let total_smem_bytes = if stream_k {
+        smem_tail_off + STREAMK_SMEM_TAIL_BYTES
+    } else {
+        base_smem_bytes
+    };
     let use_warp_tile = config.uses_warp_tile();
     let use_warp_layout = config.uses_8x8_warp_layout();
     let has_fast = config.supports_fast_path();
-    let has_bias = !split_k && config.epilogue.has_bias();
-    let kernel_name = config.kernel_name_with_mode(split_k);
+    let has_bias = !split_k && !stream_k && config.epilogue.has_bias();
+    let kernel_name = config.kernel_name_with_mode(split_k, stream_k);
     let chunk_k = config.splitk_chunk_k();
 
     let mut out = String::with_capacity(64 * 1024);
@@ -1515,6 +1777,11 @@ fn emit_gemm_q4_f32_ptx_impl(config: &GemmQ4Config, split_k: bool) -> Result<Str
         writeln!(out, "    .param .u64 param_bs_c,").unwrap();
         writeln!(out, "    .param .u32 param_split_k,").unwrap();
         writeln!(out, "    .param .u32 param_use_atomic").unwrap();
+    } else if stream_k {
+        writeln!(out, "    .param .u64 param_bs_c,").unwrap();
+        writeln!(out, "    .param .u32 param_dp_tiles,").unwrap();
+        writeln!(out, "    .param .u32 param_k_chunks,").unwrap();
+        writeln!(out, "    .param .u32 param_total_work").unwrap();
     } else {
         writeln!(out, "    .param .u64 param_bs_c").unwrap();
     }
@@ -1533,7 +1800,7 @@ fn emit_gemm_q4_f32_ptx_impl(config: &GemmQ4Config, split_k: bool) -> Result<Str
     if has_fast && config.uses_skinny_tile() {
         writeln!(out, "    .reg .pred %p_b1;").unwrap();
     }
-    if split_k {
+    if split_k || stream_k {
         writeln!(out, "    .reg .pred %p_atomic;").unwrap();
     }
 
@@ -1553,7 +1820,7 @@ fn emit_gemm_q4_f32_ptx_impl(config: &GemmQ4Config, split_k: bool) -> Result<Str
         "    .reg .u32 %r_row, %r_col, %r_col_c, %r_kbase, %r_kt_rem, %r_kc, %r_pair;"
     )
     .unwrap();
-    if split_k {
+    if split_k || stream_k {
         writeln!(out, "    .reg .u32 %r_kstart, %r_kend;").unwrap();
     }
     writeln!(
@@ -1656,49 +1923,53 @@ fn emit_gemm_q4_f32_ptx_impl(config: &GemmQ4Config, split_k: bool) -> Result<Str
         writeln!(out, "    .reg .s32 %r_ep0;").unwrap();
     }
 
-    // === ZERO ACCUMULATORS & CHECK K == 0 ===
-    writeln!(out, "\n    // Zero accumulators").unwrap();
-    for idx in 0..acc_count {
-        writeln!(out, "    mov.f32 %fc{idx}, 0f00000000;").unwrap();
-    }
-    writeln!(out, "\n    ld.param.u32 %r_k, [param_k];").unwrap();
-    if split_k {
-        writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
-        writeln!(out, "    @%p0 bra SK_EMPTY_SLICE;").unwrap();
-        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
-        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
-        writeln!(out, "    rem.u32 %r_t5, %r_t0, %r_t1;").unwrap();
-        emit_splitk_chunk_bounds(
-            &mut out,
-            "%r_k",
-            "%r_t1",
-            "%r_t5",
-            chunk_k,
-            "%r_kstart",
-            "%r_kend",
-            "%r_t0",
-            "%r_t2",
-            "%r_t3",
-            "%r_t4",
-            "%p0",
-        );
-        writeln!(out, "    setp.lt.u32 %p0, %r_kstart, %r_kend;").unwrap();
-        writeln!(out, "    @%p0 bra SK_NONEMPTY;").unwrap();
-        writeln!(out, "SK_EMPTY_SLICE:").unwrap();
-        writeln!(out, "    ld.param.u32 %r_t0, [param_use_atomic];").unwrap();
-        writeln!(out, "    setp.ne.u32 %p_atomic, %r_t0, 0;").unwrap();
-        writeln!(out, "    @%p_atomic bra SK_EARLY_RET;").unwrap();
-        writeln!(out, "    bra EPILOGUE;").unwrap();
-        writeln!(out, "SK_NONEMPTY:").unwrap();
+    if stream_k {
+        emit_streamk_loop_header(&mut out, bm, bn, chunk_k, acc_count, smem_tail_off);
     } else {
-        writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
-        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        // === ZERO ACCUMULATORS & CHECK K == 0 ===
+        writeln!(out, "\n    // Zero accumulators").unwrap();
+        for idx in 0..acc_count {
+            writeln!(out, "    mov.f32 %fc{idx}, 0f00000000;").unwrap();
+        }
+        writeln!(out, "\n    ld.param.u32 %r_k, [param_k];").unwrap();
+        if split_k {
+            writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
+            writeln!(out, "    @%p0 bra SK_EMPTY_SLICE;").unwrap();
+            writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+            writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+            writeln!(out, "    rem.u32 %r_t5, %r_t0, %r_t1;").unwrap();
+            emit_splitk_chunk_bounds(
+                &mut out,
+                "%r_k",
+                "%r_t1",
+                "%r_t5",
+                chunk_k,
+                "%r_kstart",
+                "%r_kend",
+                "%r_t0",
+                "%r_t2",
+                "%r_t3",
+                "%r_t4",
+                "%p0",
+            );
+            writeln!(out, "    setp.lt.u32 %p0, %r_kstart, %r_kend;").unwrap();
+            writeln!(out, "    @%p0 bra SK_NONEMPTY;").unwrap();
+            writeln!(out, "SK_EMPTY_SLICE:").unwrap();
+            writeln!(out, "    ld.param.u32 %r_t0, [param_use_atomic];").unwrap();
+            writeln!(out, "    setp.ne.u32 %p_atomic, %r_t0, 0;").unwrap();
+            writeln!(out, "    @%p_atomic bra SK_EARLY_RET;").unwrap();
+            writeln!(out, "    bra EPILOGUE;").unwrap();
+            writeln!(out, "SK_NONEMPTY:").unwrap();
+        } else {
+            writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
+            writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        }
     }
 
     // === FAST PIPELINED PATH (cooperative lop3.b32 dequant-to-SMEM, 128x128x16) ===
     if has_fast {
-        emit_fast_path(&mut out, config, split_k);
-    } else if split_k {
+        emit_fast_path(&mut out, config, split_k, stream_k, smem_tail_off);
+    } else if split_k || stream_k {
         writeln!(out, "    mov.u32 %r_kbase, %r_kstart;").unwrap();
         writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
     } else {
@@ -1707,12 +1978,12 @@ fn emit_gemm_q4_f32_ptx_impl(config: &GemmQ4Config, split_k: bool) -> Result<Str
     }
 
     // === GENERAL / TAIL / UNALIGNED FALLBACK PATH ===
-    emit_fallback_path(&mut out, config, split_k);
+    emit_fallback_path(&mut out, config, split_k, stream_k, smem_tail_off);
 
     // === EPILOGUE ===
-    emit_epilogue(&mut out, config, split_k);
+    emit_epilogue(&mut out, config, split_k, stream_k, smem_tail_off);
 
-    if split_k {
+    if split_k || stream_k {
         writeln!(out, "SK_EARLY_RET:").unwrap();
     }
     writeln!(out, "    ret;").unwrap();
@@ -2668,7 +2939,13 @@ fn emit_fast_commit_ab(out: &mut String, config: &GemmQ4Config) {
 /// Emits the unified cooperative `lop3.b32` dequant-to-SMEM fast path (`128x128x16`,
 /// `33,792 B` double-buffered SMEM, `<= 128` regs, `0` spills, `2 CTAs/SM = 25%` occ)
 /// supporting both NT (`group_size >= 16`, multiple of 16) and NN (pow2 `group_size >= 8`).
-fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
+fn emit_fast_path(
+    out: &mut String,
+    config: &GemmQ4Config,
+    split_k: bool,
+    stream_k: bool,
+    smem_tail_off: u32,
+) {
     let bm = config.bm;
     let bn = config.bn;
     let bk = config.bk;
@@ -2679,6 +2956,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
     let as_stage_bytes = config.as_stage_bytes();
     let stage_bytes = config.fast_stage_bytes();
     let inner_pairs = (bk / 2) - 1; // 7 pairs for BK=16
+    let use_k_slice = split_k || stream_k;
 
     writeln!(
         out,
@@ -2728,14 +3006,14 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    and.b32 %r_t0, %r_n, {};", gs - 1).unwrap();
     }
     writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
-    if split_k {
+    if use_k_slice {
         writeln!(out, "    sub.u32 %r_t0, %r_kend, %r_kstart;").unwrap();
         writeln!(out, "    setp.ge.and.u32 %p0, %r_t0, {bk}, %p0;").unwrap();
     } else {
         writeln!(out, "    setp.ge.and.u32 %p0, %r_k, {bk}, %p0;").unwrap();
     }
     writeln!(out, "    @%p0 bra FAST_ENTER;").unwrap();
-    if split_k {
+    if use_k_slice {
         writeln!(out, "    mov.u32 %r_kbase, %r_kstart;").unwrap();
     } else {
         writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
@@ -2743,7 +3021,22 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
     writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
 
     writeln!(out, "\nFAST_ENTER:").unwrap();
-    emit_cta_swizzle(out, bm, bn);
+    if stream_k {
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bm, [smem + {}];",
+            smem_tail_off + 12
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bn, [smem + {}];",
+            smem_tail_off + 16
+        )
+        .unwrap();
+    } else {
+        emit_cta_swizzle(out, bm, bn);
+    }
     emit_thread_tile_coords(out, config);
 
     let skinny = config.uses_skinny_tile();
@@ -2784,7 +3077,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    add.u32 %r_wr_a, %r_smem_base, %r_t2;").unwrap();
         writeln!(out, "    add.u32 %r_t0, %r_bm, %r_t0;").unwrap();
         writeln!(out, "    setp.lt.and.u32 %p_a0, %r_t0, %r_m, %p_a1;").unwrap();
-        if split_k {
+        if use_k_slice {
             writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
         }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
@@ -2803,7 +3096,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    setp.lt.u32 %p_a0, %r_t0, %r_m;").unwrap();
         writeln!(out, "    add.u32 %r_t2, %r_t0, 16;").unwrap();
         writeln!(out, "    setp.lt.u32 %p_a1, %r_t2, %r_m;").unwrap();
-        if split_k {
+        if use_k_slice {
             writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
         }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
@@ -2822,7 +3115,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    setp.lt.u32 %p_a0, %r_t0, %r_m;").unwrap();
         writeln!(out, "    add.u32 %r_t2, %r_t0, 64;").unwrap();
         writeln!(out, "    setp.lt.u32 %p_a1, %r_t2, %r_m;").unwrap();
-        if split_k {
+        if use_k_slice {
             writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
         }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
@@ -2839,7 +3132,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    add.u32 %r_wr_a, %r_smem_base, %r_t2;").unwrap();
         writeln!(out, "    add.u32 %r_t1, %r_bm, %r_t1;").unwrap();
         writeln!(out, "    setp.lt.u32 %p_a0, %r_t1, %r_m;").unwrap();
-        if split_k {
+        if use_k_slice {
             writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kstart;").unwrap();
         }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
@@ -2850,7 +3143,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
 
     // Setup B hoisted global & SMEM write pointers
     if config.transpose_rhs && skinny {
-        // 2-warp skinny 32x128x8 NT: each thread owns 2 cols (bn + tid and bn + tid + 64), b32 each
+        // 2-warp skinny 32x128x16 NT: each thread owns 2 cols (bn + tid and bn + tid + 64), v2.u32 each
         writeln!(out, "    shl.b32 %r_t3, %r_tid, 2;").unwrap();
         writeln!(out, "    add.u32 %r_t3, %r_t3, {as_stage_bytes};").unwrap();
         writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_t3;").unwrap();
@@ -2860,7 +3153,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    add.u32 %r_t1, %r_t0, 64;").unwrap(); // global col1
         writeln!(out, "    setp.lt.u32 %p_b1, %r_t1, %r_n;").unwrap();
         writeln!(out, "    shr.u32 %r_t2, %r_k, 1;").unwrap(); // K / 2 bytes per row
-        if split_k {
+        if use_k_slice {
             writeln!(out, "    shr.u32 %r_t3, %r_kstart, 1;").unwrap();
             writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t3;").unwrap();
             writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_t2, %rd_tmp;").unwrap();
@@ -2870,7 +3163,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    add.u64 %rd_gb, %rd_bq, %rd_elem;").unwrap();
 
         emit_div_u32(out, "%r_k", gs, "%r_t2"); // blocks_per_row = K / gs
-        if split_k {
+        if use_k_slice {
             emit_div_u32(out, "%r_kstart", gs, "%r_t3");
             writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t3;").unwrap();
             writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_t2, %rd_tmp;").unwrap();
@@ -2895,7 +3188,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    setp.lt.u32 %p_b0, %r_t0, %r_n;").unwrap();
         writeln!(out, "    shr.u32 %r_t2, %r_k, 1;").unwrap(); // K / 2 bytes per row
         writeln!(out, "    shl.b32 %r_t3, %r_t1, 2;").unwrap(); // k_half * 4 bytes
-        if split_k {
+        if use_k_slice {
             writeln!(out, "    shr.u32 %r_t4, %r_kstart, 1;").unwrap();
             writeln!(out, "    add.u32 %r_t3, %r_t3, %r_t4;").unwrap();
         }
@@ -2904,7 +3197,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    add.u64 %rd_gb, %rd_bq, %rd_elem;").unwrap();
 
         emit_div_u32(out, "%r_k", gs, "%r_t2"); // blocks_per_row = K / gs
-        if split_k {
+        if use_k_slice {
             emit_div_u32(out, "%r_kstart", gs, "%r_t3");
             writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t3;").unwrap();
             writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_t2, %rd_tmp;").unwrap();
@@ -2927,7 +3220,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    add.u32 %r_t2, %r_t2, {as_stage_bytes};").unwrap();
         writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_t2;").unwrap();
 
-        if split_k {
+        if use_k_slice {
             writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kstart;").unwrap();
         }
         writeln!(out, "    add.u32 %r_t1, %r_bn, %r_t1;").unwrap(); // global col_n
@@ -2987,7 +3280,7 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
 
     // Remaining full tiles after tile 0: kt_rem = (klen / BK) - 1
     let bk_shift = bk.trailing_zeros();
-    if split_k {
+    if use_k_slice {
         writeln!(out, "    sub.u32 %r_t0, %r_kend, %r_kstart;").unwrap();
         writeln!(out, "    shr.u32 %r_kt_rem, %r_t0, {bk_shift};").unwrap();
     } else {
@@ -3133,6 +3426,26 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
     if config.transpose_rhs {
         // K % gs == 0 and gs % 16 == 0 => klen % 16 == 0 always
         writeln!(out, "    bra EPILOGUE;").unwrap();
+    } else if stream_k {
+        // Reload kstart/kend from SMEM tail so neither was live inside FAST_K_LOOP.
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_kstart, [smem + {}];",
+            smem_tail_off + 20
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_kend, [smem + {}];",
+            smem_tail_off + 24
+        )
+        .unwrap();
+        writeln!(out, "    sub.u32 %r_t1, %r_kend, %r_kstart;").unwrap();
+        writeln!(out, "    and.b32 %r_t0, %r_t1, {};", bk - 1).unwrap();
+        writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    sub.u32 %r_kbase, %r_kend, %r_t0;").unwrap();
     } else if split_k {
         // Recompute kstart/kend so neither was live inside FAST_K_LOOP.
         writeln!(out, "    ld.param.u32 %r_k, [param_k];").unwrap();
@@ -3172,7 +3485,13 @@ fn emit_fast_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
 
 /// Emits the compact, exact scalar-guarded fallback path for odd/unaligned shapes,
 /// arbitrary even `group_size >= 2`, and `K % BK != 0` tails.
-fn emit_fallback_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
+fn emit_fallback_path(
+    out: &mut String,
+    config: &GemmQ4Config,
+    split_k: bool,
+    stream_k: bool,
+    smem_tail_off: u32,
+) {
     let bm = config.bm;
     let bn = config.bn;
     let bk = config.bk;
@@ -3190,7 +3509,11 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
     let use_warp_tile = config.uses_8x8_warp_layout();
     let vec_cols = tn.is_multiple_of(4);
     let col_group_stride = config.col_group_stride();
-    let k_end_reg = if split_k { "%r_kend" } else { "%r_k" };
+    let k_end_reg = if split_k || stream_k {
+        "%r_kend"
+    } else {
+        "%r_k"
+    };
 
     let total_a_vec4 = (bm * bk) / 4;
     let total_bq_u32 = (bn * bk) / 8;
@@ -3222,6 +3545,14 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
             "%r_t4",
             "%p0",
         );
+    } else if stream_k {
+        writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_kend, [smem + {}];",
+            smem_tail_off + 24
+        )
+        .unwrap();
     } else {
         writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
     }
@@ -3232,7 +3563,22 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
     writeln!(out, "    mad.lo.u64 %rd_bq, %rd_bz, %rd_tmp, %rd_bq;").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_bs, %rd_bz, %rd_tmp, %rd_bs;").unwrap();
 
-    emit_cta_swizzle(out, bm, bn);
+    if stream_k {
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bm, [smem + {}];",
+            smem_tail_off + 12
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bn, [smem + {}];",
+            smem_tail_off + 16
+        )
+        .unwrap();
+    } else {
+        emit_cta_swizzle(out, bm, bn);
+    }
     emit_thread_tile_coords(out, config);
 
     writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
@@ -3796,16 +4142,22 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config, split_k: bool) {
 }
 
 /// Emits the fused scalar epilogue, reloading output parameters so they are not live across K-loop.
-fn emit_epilogue(out: &mut String, config: &GemmQ4Config, split_k: bool) {
+fn emit_epilogue(
+    out: &mut String,
+    config: &GemmQ4Config,
+    split_k: bool,
+    stream_k: bool,
+    smem_tail_off: u32,
+) {
     let bm = config.bm;
     let bn = config.bn;
     let tm = config.tm;
     let tn = config.tn;
-    let has_bias = !split_k && config.epilogue.has_bias();
+    let has_bias = !split_k && !stream_k && config.epilogue.has_bias();
     let use_warp_tile = config.uses_8x8_warp_layout();
     let vec_cols = tn.is_multiple_of(4);
     let col_group_stride = config.col_group_stride();
-    let out_elem_bytes = if split_k {
+    let out_elem_bytes = if split_k || stream_k {
         4u32
     } else {
         config.epilogue.output_elem_bytes() as u32
@@ -3825,6 +4177,15 @@ fn emit_epilogue(out: &mut String, config: &GemmQ4Config, split_k: bool) {
         writeln!(out, "    ld.param.u32 %r_t1, [param_use_atomic];").unwrap();
         writeln!(out, "    setp.ne.u32 %p_atomic, %r_t1, 0;").unwrap();
         writeln!(out, "    selp.u32 %r_bz, %r_t2, %r_t0, %p_atomic;").unwrap();
+    } else if stream_k {
+        writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_t0, [smem + {}];",
+            smem_tail_off + 8
+        )
+        .unwrap();
+        writeln!(out, "    setp.eq.u32 %p_atomic, %r_t0, 0;").unwrap();
     } else {
         writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
     }
@@ -3832,7 +4193,22 @@ fn emit_epilogue(out: &mut String, config: &GemmQ4Config, split_k: bool) {
     writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_c];").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_c, %rd_bz, %rd_tmp, %rd_c;").unwrap();
 
-    emit_cta_swizzle(out, bm, bn);
+    if stream_k {
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bm, [smem + {}];",
+            smem_tail_off + 12
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bn, [smem + {}];",
+            smem_tail_off + 16
+        )
+        .unwrap();
+    } else {
+        emit_cta_swizzle(out, bm, bn);
+    }
     emit_thread_tile_coords(out, config);
 
     if use_warp_tile {
@@ -3894,7 +4270,7 @@ fn emit_epilogue(out: &mut String, config: &GemmQ4Config, split_k: bool) {
             writeln!(out, "    add.u64 %rd_addr, %rd_row_base, %rd_tmp;").unwrap();
             let c_idx = i * tn + j;
             let val_reg = format!("%fc{c_idx}");
-            if split_k {
+            if split_k || stream_k {
                 writeln!(out, "    @%p_atomic red.global.add.f32 [%rd_addr], {val_reg};").unwrap();
                 writeln!(out, "    @!%p_atomic st.global.f32 [%rd_addr], {val_reg};").unwrap();
             } else {
@@ -3910,6 +4286,10 @@ fn emit_epilogue(out: &mut String, config: &GemmQ4Config, split_k: bool) {
             writeln!(out, "EP_SKIP_{i}_{j}:").unwrap();
         }
         writeln!(out, "EP_ROW_DONE_{i}:").unwrap();
+    }
+    if stream_k {
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    bra SK_TILE_LOOP;").unwrap();
     }
 }
 
@@ -5873,6 +6253,40 @@ mod tests {
                             0
                         );
                         assert_eq!(red_st.stack_frame_bytes.unwrap_or(0), 0);
+
+                        // 2c. Persistent Stream-K Large + ZeroSplits (when ep == None): <= 120 regs, 0 spills, 0 stack, 2 CTAs/SM
+                        if ep == EpilogueKind::None {
+                            let (st_st, st_t, st_sm) =
+                                kernel.streamk_jit_stats().expect("q4 streamk compiled");
+                            let st_regs = st_st.registers.expect("q4 streamk regs");
+                            let st_spills = st_st.spill_stores_bytes.unwrap_or(0)
+                                + st_st.spill_loads_bytes.unwrap_or(0);
+                            let st_stack = st_st.stack_frame_bytes.unwrap_or(0);
+                            let st_occ =
+                                crate::arch::compute_occupancy(target, st_t, st_regs, st_sm);
+                            if gs == 32 && target == TargetArch::Sm61 {
+                                eprintln!(
+                                    "[JIT] streamk {mode} g{gs} {target}: regs={st_regs} spills={st_spills} stack={st_stack} smem={st_sm} occ={:.1}%",
+                                    st_occ.percent()
+                                );
+                            }
+                            assert!(
+                                st_regs <= 120,
+                                "q4 streamk {mode} g{gs} {target} exceeded 120 regs: {st_regs}"
+                            );
+                            assert_eq!(st_spills, 0);
+                            assert_eq!(st_stack, 0);
+                            assert_eq!(st_sm, 33_856);
+                            assert_eq!(st_occ.active_blocks_per_sm, 2);
+
+                            let z_st = kernel.streamk_zero_jit_stats().expect("q4 streamk zero");
+                            assert_eq!(
+                                z_st.spill_stores_bytes.unwrap_or(0)
+                                    + z_st.spill_loads_bytes.unwrap_or(0),
+                                0
+                            );
+                            assert_eq!(z_st.stack_frame_bytes.unwrap_or(0), 0);
+                        }
 
                         // 3. M==1 GEMV kernel: <= 64 regs, 0 spills, >= 50% occ
                         let (g_stats, _, g_smem) = kernel.variant_jit_stats(GemmQ4Variant::Gemv);
