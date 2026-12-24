@@ -22,6 +22,10 @@ use xla_runtime::{BufferSlice, DeviceContext, GpuStream, JitStats, PtxKernel, Pt
 use crate::arch::{occupancy_from_jit_stats, OccupancyInfo, TargetArch};
 use crate::epilogue::{emit_epilogue_store, EpilogueKind};
 use crate::error::{CodegenError, Result};
+use crate::splitk::{
+    emit_splitk_chunk_bounds, memset_c_for_atomic_splitk, splitk_workspace_bytes,
+    SplitKReduceKernel,
+};
 
 /// CTA super-tile group height along `M` for 2D L2 cache swizzling.
 const SWIZZLE_GROUP_M: u32 = 8;
@@ -258,12 +262,12 @@ impl GemmF32Config {
 
     /// Deterministic PTX entry-point symbol name for this configuration.
     pub fn kernel_name(&self) -> String {
-        self.kernel_name_with_mode(false, false)
+        self.kernel_name_with_mode(false, false, false)
     }
 
-    /// Deterministic PTX entry-point symbol name including internal SMEM/streaming mode suffix so
-    /// distinct variants never collide in the CUDA driver JIT cache.
-    fn kernel_name_with_mode(&self, single_buf_smem: bool, stream_a: bool) -> String {
+    /// Deterministic PTX entry-point symbol name including internal SMEM/streaming/Split-K suffix
+    /// so distinct variants never collide in the CUDA driver JIT cache.
+    fn kernel_name_with_mode(&self, single_buf_smem: bool, stream_a: bool, split_k: bool) -> String {
         let trans_a = if self.transpose_lhs { "t" } else { "n" };
         let trans_b = if self.transpose_rhs { "t" } else { "n" };
         let mode_suffix = match (single_buf_smem, stream_a) {
@@ -272,8 +276,9 @@ impl GemmF32Config {
             (true, true) => "_sb_stra",
             (false, true) => "_stra",
         };
+        let sk_suffix = if split_k { "_sk" } else { "" };
         format!(
-            "gemm_f32_{trans_a}{trans_b}_{}x{}x{}_{}x{}{mode_suffix}_{}_{}",
+            "gemm_f32_{trans_a}{trans_b}_{}x{}x{}_{}x{}{mode_suffix}{sk_suffix}_{}_{}",
             self.bm,
             self.bn,
             self.bk,
@@ -419,8 +424,100 @@ struct CompiledSubKernel {
     bn: u32,
 }
 
+/// Computes the Split-K factor for a `gemm_f32` launch on 20-SM Pascal (`sm_61`) / Maxwell (`sm_52`).
+///
+/// Only activates on low-CTA tall-K / skinny-M shapes (`m <= 128`, `base_ctas <= 64`, `k >= 1024`,
+/// `k_per_split >= 512`, input bytes `>= 8x` output bytes) so compute-bound large shapes stay at
+/// `split_k == 1` with zero regression.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+const fn compute_f32_split_k(
+    epilogue: EpilogueKind,
+    has_workspace: bool,
+    transpose_rhs: bool,
+    bm: u32,
+    bn: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+) -> u32 {
+    if (!has_workspace && !matches!(epilogue, EpilogueKind::None))
+        || m == 0
+        || n == 0
+        || k < 1024
+        || batch == 0
+        || m > 128
+    {
+        return 1;
+    }
+    let ctas_m = m.div_ceil(bm);
+    let ctas_n = n.div_ceil(bn);
+    let base_ctas = ctas_m.saturating_mul(ctas_n).saturating_mul(batch);
+    if base_ctas == 0 || base_ctas > 64 {
+        return 1;
+    }
+    // Skinny16 (16x128x32) is DRAM-bandwidth saturated at >= 20 CTAs (e.g. 16x4096^2 at 245 GB/s);
+    // only use Split-K on Skinny16 when base_ctas < 20 (idle SMs) and K is deep.
+    if bm <= 16 && (base_ctas >= 20 || k < 2048) {
+        return 1;
+    }
+    // Skinny32 (32x64x32): NN is bandwidth-saturated at >= 20 CTAs, while NT benefits from sk=2 at 64 CTAs.
+    if bm == 32 && base_ctas >= 20 {
+        if transpose_rhs && k >= 2048 && base_ctas <= 64 && !base_ctas.is_multiple_of(20) {
+            return 2;
+        }
+        return 1;
+    }
+    // Already an exact multiple of 20 SMs with >= 2 CTAs/SM: no wave tail to fix.
+    if base_ctas >= 40 && base_ctas.is_multiple_of(20) {
+        return 1;
+    }
+    // Guard against output atomic/workspace traffic dominating input memory traffic.
+    let out_elems = (m as u64) * (n as u64);
+    let in_elems = (m as u64) * (k as u64) + (k as u64) * (n as u64);
+    if in_elems < 8 * out_elems {
+        return 1;
+    }
+    let max_sk_by_k = k / 512;
+    let max_sk = if max_sk_by_k > 8 { 8 } else { max_sk_by_k };
+    if max_sk < 2 {
+        return 1;
+    }
+    // Prefer exact multiple of 40 CTAs (2 full waves on 20 SMs) with >= 80 total CTAs.
+    let mut best_sk = 1u32;
+    let mut best_eff = 0u64;
+    let mut sk = 2u32;
+    while sk <= max_sk {
+        let total = (base_ctas as u64) * (sk as u64);
+        let wave = if total >= 80 { 40u64 } else { 20u64 };
+        let waves = total.div_ceil(wave);
+        let eff = (total * 1000) / (waves * wave);
+        let bonus = if total >= 80 && total.is_multiple_of(40) {
+            200
+        } else if total.is_multiple_of(20) {
+            100
+        } else {
+            0
+        };
+        let score = eff + bonus;
+        if score > best_eff {
+            best_eff = score;
+            best_sk = sk;
+        }
+        sk += 1;
+    }
+    let base_waves = (base_ctas as u64).div_ceil(20);
+    let base_eff = ((base_ctas as u64) * 1000) / (base_waves * 20);
+    if best_sk > 1 && (base_ctas < 40 || best_eff > base_eff + 50) {
+        best_sk
+    } else {
+        1
+    }
+}
+
 /// Compiled `gemm_f32` PTX kernel suite ready for zero-allocation launches, with automatic
-/// multi-variant dispatch (`Skinny16` / `Skinny32` / `LargeBk32` / `Large`).
+/// multi-variant dispatch (`Skinny16` / `Skinny32` / `LargeBk32` / `Large`) and unified Split-K.
 #[derive(Debug, Clone)]
 pub struct GemmF32Kernel {
     config: GemmF32Config,
@@ -429,11 +526,16 @@ pub struct GemmF32Kernel {
     skinny16: Option<CompiledSubKernel>,
     skinny32: Option<CompiledSubKernel>,
     large_bk32: Option<CompiledSubKernel>,
+    large_sk: CompiledSubKernel,
+    skinny16_sk: Option<CompiledSubKernel>,
+    skinny32_sk: Option<CompiledSubKernel>,
+    large_bk32_sk: Option<CompiledSubKernel>,
+    splitk_reduce: SplitKReduceKernel,
 }
 
 impl GemmF32Kernel {
-    /// Generates PTX for `config` (plus companion small-M and low-CTA `BK=32` variants for
-    /// standard `128x128x16` configs), JIT-compiles them on `ctx`, and looks up entry points.
+    /// Generates PTX for `config` (plus companion small-M, low-CTA `BK=32`, and Split-K variants
+    /// for standard `128x128x16` configs), JIT-compiles them on `ctx`, and looks up entry points.
     pub fn compile(ctx: &DeviceContext, config: GemmF32Config) -> Result<Self> {
         config.validate()?;
         let ptx_source = emit_gemm_f32_ptx(&config)?;
@@ -441,23 +543,52 @@ impl GemmF32Kernel {
         let name = config.kernel_name();
         let kernel = module.kernel(&name)?;
 
-        let (skinny16, skinny32, large_bk32) = if config.uses_warp_tile() && config.bk == 16 {
-            let s16 = compile_sub_kernel(ctx, config.skinny16_config(), true, false)?;
-            let s32 = compile_sub_kernel(ctx, config.skinny32_config(), true, false)?;
-            let bk32 = if config.transpose_rhs {
-                Some(compile_sub_kernel(
-                    ctx,
-                    config.large_bk32_config(),
-                    true,
-                    true,
-                )?)
-            } else {
-                None
-            };
-            (Some(s16), Some(s32), bk32)
-        } else {
-            (None, None, None)
+        let sk_base_cfg = GemmF32Config {
+            epilogue: EpilogueKind::None,
+            ..config
         };
+        let large_sk = compile_sub_kernel(ctx, sk_base_cfg, false, false, true)?;
+        let splitk_reduce = SplitKReduceKernel::compile(ctx, config.epilogue, config.target)?;
+
+        let (skinny16, skinny32, large_bk32, skinny16_sk, skinny32_sk, large_bk32_sk) =
+            if config.uses_warp_tile() && config.bk == 16 {
+                let s16 = compile_sub_kernel(ctx, config.skinny16_config(), true, false, false)?;
+                let s32 = compile_sub_kernel(ctx, config.skinny32_config(), true, false, false)?;
+                let s16_sk =
+                    compile_sub_kernel(ctx, sk_base_cfg.skinny16_config(), true, false, true)?;
+                let s32_sk =
+                    compile_sub_kernel(ctx, sk_base_cfg.skinny32_config(), true, false, true)?;
+                let (bk32, bk32_sk) = if config.transpose_rhs {
+                    (
+                        Some(compile_sub_kernel(
+                            ctx,
+                            config.large_bk32_config(),
+                            true,
+                            true,
+                            false,
+                        )?),
+                        Some(compile_sub_kernel(
+                            ctx,
+                            sk_base_cfg.large_bk32_config(),
+                            true,
+                            true,
+                            true,
+                        )?),
+                    )
+                } else {
+                    (None, None)
+                };
+                (
+                    Some(s16),
+                    Some(s32),
+                    bk32,
+                    Some(s16_sk),
+                    Some(s32_sk),
+                    bk32_sk,
+                )
+            } else {
+                (None, None, None, None, None, None)
+            };
 
         Ok(Self {
             config,
@@ -466,6 +597,11 @@ impl GemmF32Kernel {
             skinny16,
             skinny32,
             large_bk32,
+            large_sk,
+            skinny16_sk,
+            skinny32_sk,
+            large_bk32_sk,
+            splitk_reduce,
         })
     }
 
@@ -542,8 +678,66 @@ impl GemmF32Kernel {
         }
     }
 
+    /// Returns `(&JitStats, threads_per_block, smem_bytes)` for a specific Split-K Pass-1 variant.
+    #[inline]
+    pub fn variant_splitk_jit_stats(&self, variant: GemmF32Variant) -> (&JitStats, u32, u32) {
+        let sub = match variant {
+            GemmF32Variant::Skinny16 => self.skinny16_sk.as_ref().unwrap_or(&self.large_sk),
+            GemmF32Variant::Skinny32 => self.skinny32_sk.as_ref().unwrap_or(&self.large_sk),
+            GemmF32Variant::LargeBk32 => self.large_bk32_sk.as_ref().unwrap_or(&self.large_sk),
+            GemmF32Variant::Large => &self.large_sk,
+        };
+        (sub.kernel.jit_stats(), sub.num_threads, sub.smem_bytes)
+    }
+
+    /// Returns JIT statistics for the compiled Pass-2 `splitk_reduce` kernel.
+    #[inline]
+    pub fn splitk_reduce_jit_stats(&self) -> &JitStats {
+        self.splitk_reduce.jit_stats()
+    }
+
+    /// Selects the Split-K factor (`1` disables Split-K) for `(m, n, k, batch)`.
+    #[inline]
+    pub fn select_split_k(&self, m: u32, n: u32, k: u32, batch: u32, has_workspace: bool) -> u32 {
+        let variant = self.select_variant(m, n, k, batch);
+        let (bm, bn) = match variant {
+            GemmF32Variant::Skinny16 => self
+                .skinny16
+                .as_ref()
+                .map_or((self.config.bm, self.config.bn), |s| (s.bm, s.bn)),
+            GemmF32Variant::Skinny32 => self
+                .skinny32
+                .as_ref()
+                .map_or((self.config.bm, self.config.bn), |s| (s.bm, s.bn)),
+            GemmF32Variant::LargeBk32 => self
+                .large_bk32
+                .as_ref()
+                .map_or((self.config.bm, self.config.bn), |s| (s.bm, s.bn)),
+            GemmF32Variant::Large => (self.config.bm, self.config.bn),
+        };
+        compute_f32_split_k(
+            self.config.epilogue,
+            has_workspace,
+            self.config.transpose_rhs,
+            bm,
+            bn,
+            m,
+            n,
+            k,
+            batch,
+        )
+    }
+
+    /// Returns the workspace size in bytes needed to run 2-pass Split-K reduction for `(m, n, k, batch)`
+    /// (returns `0` if the heuristic selects `split_k == 1`).
+    #[inline]
+    pub fn splitk_workspace_bytes(&self, m: u32, n: u32, k: u32, batch: u32) -> usize {
+        let sk = self.select_split_k(m, n, k, batch, true);
+        splitk_workspace_bytes(batch, m, n, sk)
+    }
+
     /// Returns `(&JitStats, threads_per_block, smem_bytes, variant)` for the variant dispatched
-    /// for `(m, n, k, batch)`.
+    /// for `(m, n, k, batch)` (without workspace).
     #[inline]
     pub fn jit_stats_for(
         &self,
@@ -553,7 +747,12 @@ impl GemmF32Kernel {
         batch: u32,
     ) -> (&JitStats, u32, u32, GemmF32Variant) {
         let v = self.select_variant(m, n, k, batch);
-        let (stats, threads, smem) = self.variant_jit_stats(v);
+        let sk = self.select_split_k(m, n, k, batch, false);
+        let (stats, threads, smem) = if sk > 1 {
+            self.variant_splitk_jit_stats(v)
+        } else {
+            self.variant_jit_stats(v)
+        };
         (stats, threads, smem, v)
     }
 
@@ -581,12 +780,58 @@ impl GemmF32Kernel {
     }
 
     /// Launches the GEMM asynchronously on `stream` using buffers residing in `arena`.
+    ///
+    /// Automatically uses zero-VRAM atomic Split-K when `epilogue == EpilogueKind::None` and
+    /// [`Self::select_split_k`] selects `split_k > 1`; falls back to `split_k == 1` for
+    /// non-`None` epilogues (use [`Self::launch_with_workspace`] for 2-pass Split-K with any epilogue).
     pub fn launch(
         &self,
         arena: &VramArena,
         stream: &GpuStream,
         args: &GemmF32LaunchArgs,
     ) -> Result<()> {
+        self.launch_with_workspace(arena, stream, args, None)
+    }
+
+    /// Launches the GEMM asynchronously with an optional FP32 Split-K reduction workspace.
+    ///
+    /// - When `splitk_workspace` is `Some(ws)` and `select_split_k(...) > 1`, executes Pass-1
+    ///   Split-K into `ws` followed by Pass-2 `splitk_reduce` applying any of the 8 epilogues.
+    /// - When `splitk_workspace` is `None`, uses zero-VRAM atomic Split-K for `EpilogueKind::None`
+    ///   (or falls back to `split_k == 1` for other epilogues).
+    pub fn launch_with_workspace(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &GemmF32LaunchArgs,
+        splitk_workspace: Option<BufferSlice>,
+    ) -> Result<()> {
+        let sk = self.select_split_k(
+            args.m,
+            args.n,
+            args.k,
+            args.batch,
+            splitk_workspace.is_some(),
+        );
+        self.launch_with_split_k(arena, stream, args, sk, splitk_workspace)
+    }
+
+    /// Launches the GEMM asynchronously with an explicit `split_k >= 1` factor and optional
+    /// workspace (if `split_k > 1 && epilogue != None && splitk_workspace.is_none()`, cleanly
+    /// falls back to `split_k == 1`).
+    pub fn launch_with_split_k(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &GemmF32LaunchArgs,
+        split_k: u32,
+        splitk_workspace: Option<BufferSlice>,
+    ) -> Result<()> {
+        if split_k == 0 {
+            return Err(CodegenError::InvalidLaunch(
+                "split_k must be >= 1".into(),
+            ));
+        }
         if args.batch == 0 || args.m == 0 || args.n == 0 {
             return Ok(());
         }
@@ -639,6 +884,14 @@ impl GemmF32Kernel {
             ptr_bias = arena.device_ptr(bias_slice)?;
         }
 
+        let eff_split_k = if split_k > 1
+            && (splitk_workspace.is_some() || self.config.epilogue == EpilogueKind::None)
+        {
+            split_k
+        } else {
+            1
+        };
+
         let mut m = args.m;
         let mut n = args.n;
         let mut k = args.k;
@@ -647,6 +900,90 @@ impl GemmF32Kernel {
         let mut bs_c = args.batch_stride_c_bytes;
 
         let variant = self.select_variant(args.m, args.n, args.k, args.batch);
+
+        if eff_split_k > 1 {
+            let sub = match variant {
+                GemmF32Variant::Skinny16 => self.skinny16_sk.as_ref().unwrap_or(&self.large_sk),
+                GemmF32Variant::Skinny32 => self.skinny32_sk.as_ref().unwrap_or(&self.large_sk),
+                GemmF32Variant::LargeBk32 => self.large_bk32_sk.as_ref().unwrap_or(&self.large_sk),
+                GemmF32Variant::Large => &self.large_sk,
+            };
+            let grid_z = args.batch.checked_mul(eff_split_k).ok_or_else(|| {
+                CodegenError::InvalidLaunch("batch * split_k overflowed u32".into())
+            })?;
+            let grid = [args.n.div_ceil(sub.bn), args.m.div_ceil(sub.bm), grid_z];
+            let block = [sub.num_threads, 1, 1];
+            let mut sk_param = eff_split_k;
+
+            if let Some(ws_slice) = splitk_workspace {
+                let req_ws = splitk_workspace_bytes(args.batch, args.m, args.n, eff_split_k);
+                if ws_slice.len < req_ws {
+                    return Err(CodegenError::InvalidLaunch(format!(
+                        "Split-K workspace too small: len {} < required {req_ws}",
+                        ws_slice.len
+                    )));
+                }
+                let mut ptr_ws = arena.device_ptr(ws_slice)?;
+                let mut ws_slice_stride = (args.m as u64) * (args.n as u64) * 4;
+                let mut use_atomic: u32 = 0;
+                let mut params: [*mut c_void; 11] = [
+                    (&mut ptr_a as *mut u64).cast(),
+                    (&mut ptr_b as *mut u64).cast(),
+                    (&mut ptr_ws as *mut u64).cast(),
+                    (&mut m as *mut u32).cast(),
+                    (&mut n as *mut u32).cast(),
+                    (&mut k as *mut u32).cast(),
+                    (&mut bs_a as *mut u64).cast(),
+                    (&mut bs_b as *mut u64).cast(),
+                    (&mut ws_slice_stride as *mut u64).cast(),
+                    (&mut sk_param as *mut u32).cast(),
+                    (&mut use_atomic as *mut u32).cast(),
+                ];
+                unsafe {
+                    sub.kernel.launch(stream, grid, block, 0, &mut params)?;
+                }
+                self.splitk_reduce.launch(
+                    stream,
+                    ptr_ws,
+                    ptr_c,
+                    ptr_bias,
+                    args.batch,
+                    args.m,
+                    args.n,
+                    eff_split_k,
+                    args.batch_stride_c_bytes,
+                )?;
+            } else {
+                debug_assert_eq!(self.config.epilogue, EpilogueKind::None);
+                memset_c_for_atomic_splitk(
+                    arena,
+                    stream,
+                    args.c,
+                    args.batch,
+                    mat_c_bytes,
+                    args.batch_stride_c_bytes,
+                )?;
+                let mut use_atomic: u32 = 1;
+                let mut params: [*mut c_void; 11] = [
+                    (&mut ptr_a as *mut u64).cast(),
+                    (&mut ptr_b as *mut u64).cast(),
+                    (&mut ptr_c as *mut u64).cast(),
+                    (&mut m as *mut u32).cast(),
+                    (&mut n as *mut u32).cast(),
+                    (&mut k as *mut u32).cast(),
+                    (&mut bs_a as *mut u64).cast(),
+                    (&mut bs_b as *mut u64).cast(),
+                    (&mut bs_c as *mut u64).cast(),
+                    (&mut sk_param as *mut u32).cast(),
+                    (&mut use_atomic as *mut u32).cast(),
+                ];
+                unsafe {
+                    sub.kernel.launch(stream, grid, block, 0, &mut params)?;
+                }
+            }
+            return Ok(());
+        }
+
         let (target_kernel, grid, block) = match variant {
             GemmF32Variant::Skinny16 => {
                 let sub = self.skinny16.as_ref().expect("skinny16 compiled");
@@ -720,10 +1057,11 @@ fn compile_sub_kernel(
     cfg: GemmF32Config,
     single_buf_smem: bool,
     stream_a: bool,
+    split_k: bool,
 ) -> Result<CompiledSubKernel> {
-    let ptx = emit_gemm_f32_ptx_impl(&cfg, single_buf_smem, stream_a)?;
+    let ptx = emit_gemm_f32_ptx_impl(&cfg, single_buf_smem, stream_a, split_k)?;
     let module = PtxModule::load(ctx, &ptx, cfg.max_registers)?;
-    let name = cfg.kernel_name_with_mode(single_buf_smem, stream_a);
+    let name = cfg.kernel_name_with_mode(single_buf_smem, stream_a, split_k);
     let kernel = module.kernel(&name)?;
     let smem_bytes = if single_buf_smem {
         cfg.as_stage_bytes() + cfg.bs_stage_bytes()
@@ -741,13 +1079,14 @@ fn compile_sub_kernel(
 
 /// Emits complete PTX `.version 7.8` source for `gemm_f32` according to `config`.
 pub fn emit_gemm_f32_ptx(config: &GemmF32Config) -> Result<String> {
-    emit_gemm_f32_ptx_impl(config, false, false)
+    emit_gemm_f32_ptx_impl(config, false, false, false)
 }
 
 fn emit_gemm_f32_ptx_impl(
     config: &GemmF32Config,
     single_buf_smem: bool,
     stream_a: bool,
+    split_k: bool,
 ) -> Result<String> {
     if !single_buf_smem {
         config.validate()?;
@@ -774,8 +1113,8 @@ fn emit_gemm_f32_ptx_impl(
 
     let use_warp_tile = config.uses_warp_tile();
     let can_fast_path = config.supports_fast_path();
-    let has_bias = config.epilogue.has_bias();
-    let kernel_name = config.kernel_name_with_mode(single_buf_smem, stream_a);
+    let has_bias = !split_k && config.epilogue.has_bias();
+    let kernel_name = config.kernel_name_with_mode(single_buf_smem, stream_a, split_k);
 
     let mut out = String::with_capacity(96 * 1024);
 
@@ -796,7 +1135,13 @@ fn emit_gemm_f32_ptx_impl(
     writeln!(out, "    .param .u32 param_k,").unwrap();
     writeln!(out, "    .param .u64 param_bs_a,").unwrap();
     writeln!(out, "    .param .u64 param_bs_b,").unwrap();
-    writeln!(out, "    .param .u64 param_bs_c").unwrap();
+    if split_k {
+        writeln!(out, "    .param .u64 param_bs_c,").unwrap();
+        writeln!(out, "    .param .u32 param_split_k,").unwrap();
+        writeln!(out, "    .param .u32 param_use_atomic").unwrap();
+    } else {
+        writeln!(out, "    .param .u64 param_bs_c").unwrap();
+    }
     writeln!(out, ")").unwrap();
     writeln!(out, ".maxntid {num_threads}, 1, 1").unwrap();
     writeln!(out, "{{").unwrap();
@@ -810,6 +1155,9 @@ fn emit_gemm_f32_ptx_impl(
         "    .reg .pred %p_a_vec, %p_b_vec, %p_has_next, %p0, %p1, %p_ep0;"
     )
     .unwrap();
+    if split_k {
+        writeln!(out, "    .reg .pred %p_atomic;").unwrap();
+    }
     if can_fast_path {
         let a_pred_count = if config.transpose_lhs { 1 } else { a_steps };
         let b_pred_count = if config.transpose_rhs { b_steps } else { 1 };
@@ -836,6 +1184,9 @@ fn emit_gemm_f32_ptx_impl(
         "    .reg .u32 %r_row, %r_col, %r_col_c, %r_kbase, %r_kt_rem, %r_kk;"
     )
     .unwrap();
+    if split_k {
+        writeln!(out, "    .reg .u32 %r_kstart, %r_kend;").unwrap();
+    }
     writeln!(
         out,
         "    .reg .u32 %r_smem_base, %r_rd_a, %r_rd_b, %r_wr_a, %r_wr_b, %r_cur_a, %r_cur_b, %r_sw_addr;"
@@ -913,8 +1264,38 @@ fn emit_gemm_f32_ptx_impl(
         writeln!(out, "    mov.f32 %fc{idx}, 0f00000000;").unwrap();
     }
     writeln!(out, "\n    ld.param.u32 %r_k, [param_k];").unwrap();
-    writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
-    writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+    if split_k {
+        writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
+        writeln!(out, "    @%p0 bra SK_EMPTY_SLICE;").unwrap();
+        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+        writeln!(out, "    rem.u32 %r_t5, %r_t0, %r_t1;").unwrap();
+        emit_splitk_chunk_bounds(
+            &mut out,
+            "%r_k",
+            "%r_t1",
+            "%r_t5",
+            bk,
+            "%r_kstart",
+            "%r_kend",
+            "%r_t0",
+            "%r_t2",
+            "%r_t3",
+            "%r_t4",
+            "%p0",
+        );
+        writeln!(out, "    setp.lt.u32 %p0, %r_kstart, %r_kend;").unwrap();
+        writeln!(out, "    @%p0 bra SK_NONEMPTY;").unwrap();
+        writeln!(out, "SK_EMPTY_SLICE:").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t0, [param_use_atomic];").unwrap();
+        writeln!(out, "    setp.ne.u32 %p_atomic, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p_atomic bra SK_EARLY_RET;").unwrap();
+        writeln!(out, "    bra EPILOGUE;").unwrap();
+        writeln!(out, "SK_NONEMPTY:").unwrap();
+    } else {
+        writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+    }
 
     // === FAST PIPELINED PATH (aligned full K-tiles) ===
     if can_fast_path {
@@ -926,18 +1307,25 @@ fn emit_gemm_f32_ptx_impl(
             stage_bytes,
             single_buf_smem,
             stream_a,
+            split_k,
         );
+    } else if split_k {
+        writeln!(out, "    mov.u32 %r_kbase, %r_kstart;").unwrap();
+        writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
     } else {
         writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
         writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
     }
 
     // === GENERAL / TAIL / UNALIGNED FALLBACK PATH ===
-    emit_fallback_path(&mut out, config, a_steps, b_steps);
+    emit_fallback_path(&mut out, config, a_steps, b_steps, split_k);
 
     // === EPILOGUE ===
-    emit_epilogue(&mut out, config);
+    emit_epilogue(&mut out, config, split_k);
 
+    if split_k {
+        writeln!(out, "SK_EARLY_RET:").unwrap();
+    }
     writeln!(out, "    ret;").unwrap();
     writeln!(out, "}}").unwrap();
 
@@ -1029,6 +1417,7 @@ fn emit_smem_read_ptrs(out: &mut String, config: &GemmF32Config) {
 }
 
 /// Emits the hoisted-pointer, double-buffered, fragment-pipelined fast K-loop for `128x128x{8,16}`.
+#[allow(clippy::too_many_arguments)]
 fn emit_fast_path(
     out: &mut String,
     config: &GemmF32Config,
@@ -1037,6 +1426,7 @@ fn emit_fast_path(
     stage_bytes: u32,
     single_buf_smem: bool,
     stream_a: bool,
+    split_k: bool,
 ) {
     let bm = config.bm;
     let bn = config.bn;
@@ -1051,14 +1441,20 @@ fn emit_fast_path(
     writeln!(out, "    ld.param.u64 %rd_b, [param_b];").unwrap();
     writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
     writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
-    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    if split_k {
+        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+        writeln!(out, "    div.u32 %r_bz, %r_t0, %r_t1;").unwrap();
+    } else {
+        writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    }
     writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
     writeln!(out, "    ld.param.u64 %rd_bs, [param_bs_a];").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_a, %rd_bz, %rd_bs, %rd_a;").unwrap();
     writeln!(out, "    ld.param.u64 %rd_bs, [param_bs_b];").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_b, %rd_bz, %rd_bs, %rd_b;").unwrap();
 
-    // Check 16B pointer alignment, ld % 4 == 0, and K >= BK
+    // Check 16B pointer alignment, ld % 4 == 0, and K (or klen for Split-K) >= BK
     let ld_a_reg = if config.transpose_lhs { "%r_m" } else { "%r_k" };
     let ld_b_reg = if config.transpose_rhs { "%r_k" } else { "%r_n" };
     writeln!(out, "    and.b64 %rd_tmp, %rd_a, 15;").unwrap();
@@ -1071,10 +1467,19 @@ fn emit_fast_path(
     writeln!(out, "    and.b32 %r_t0, {ld_b_reg}, 3;").unwrap();
     writeln!(out, "    setp.eq.and.u32 %p_b_vec, %r_t0, 0, %p_b_vec;").unwrap();
 
-    writeln!(out, "    setp.ge.and.u32 %p0, %r_k, {bk}, %p_a_vec;").unwrap();
+    if split_k {
+        writeln!(out, "    sub.u32 %r_t1, %r_kend, %r_kstart;").unwrap();
+        writeln!(out, "    setp.ge.and.u32 %p0, %r_t1, {bk}, %p_a_vec;").unwrap();
+    } else {
+        writeln!(out, "    setp.ge.and.u32 %p0, %r_k, {bk}, %p_a_vec;").unwrap();
+    }
     writeln!(out, "    and.pred %p0, %p0, %p_b_vec;").unwrap();
     writeln!(out, "    @%p0 bra FAST_ENTER;").unwrap();
-    writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
+    if split_k {
+        writeln!(out, "    mov.u32 %r_kbase, %r_kstart;").unwrap();
+    } else {
+        writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
+    }
     writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
 
     writeln!(out, "\nFAST_ENTER:").unwrap();
@@ -1103,7 +1508,10 @@ fn emit_fast_path(
                 writeln!(out, "    setp.lt.u32 %p_a_{s}, %r_t2, %r_m;").unwrap();
             }
         }
-        // %rd_ga = %rd_a + (row0 * K + k_local) * 4
+        // %rd_ga = %rd_a + (row0 * K + kstart + k_local) * 4
+        if split_k {
+            writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
+        }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
         writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_k, %rd_tmp;").unwrap();
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
@@ -1120,7 +1528,10 @@ fn emit_fast_path(
         // Global col = bm + m_local
         writeln!(out, "    add.u32 %r_t1, %r_bm, %r_t1;").unwrap();
         writeln!(out, "    setp.lt.u32 %p_a_0, %r_t1, %r_m;").unwrap();
-        // %rd_ga = %rd_a + (k0_local * M + col) * 4
+        // %rd_ga = %rd_a + ((kstart + k0_local) * M + col) * 4
+        if split_k {
+            writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kstart;").unwrap();
+        }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
         writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_m, %rd_tmp;").unwrap();
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
@@ -1141,7 +1552,10 @@ fn emit_fast_path(
         // Global col = bn + n_local
         writeln!(out, "    add.u32 %r_t1, %r_bn, %r_t1;").unwrap();
         writeln!(out, "    setp.lt.u32 %p_b_0, %r_t1, %r_n;").unwrap();
-        // %rd_gb = %rd_b + (k0_local * N + col) * 4
+        // %rd_gb = %rd_b + ((kstart + k0_local) * N + col) * 4
+        if split_k {
+            writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kstart;").unwrap();
+        }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
         writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_n, %rd_tmp;").unwrap();
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
@@ -1167,7 +1581,10 @@ fn emit_fast_path(
                 writeln!(out, "    setp.lt.u32 %p_b_{s}, %r_t2, %r_n;").unwrap();
             }
         }
-        // %rd_gb = %rd_b + (row0 * K + k_local) * 4
+        // %rd_gb = %rd_b + (row0 * K + kstart + k_local) * 4
+        if split_k {
+            writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
+        }
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
         writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_k, %rd_tmp;").unwrap();
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
@@ -1214,8 +1631,20 @@ fn emit_fast_path(
         emit_general_lds_b(out, config, "%r_rd_b", 0, 0);
     }
 
-    // Remaining full tiles after tile 0: kt_rem = (K / BK) - 1
-    if bk.is_power_of_two() {
+    // Remaining full tiles after tile 0: kt_rem = (klen / BK) - 1
+    if split_k {
+        writeln!(out, "    sub.u32 %r_t0, %r_kend, %r_kstart;").unwrap();
+        if bk.is_power_of_two() {
+            writeln!(
+                out,
+                "    shr.u32 %r_kt_rem, %r_t0, {};",
+                bk.trailing_zeros()
+            )
+            .unwrap();
+        } else {
+            writeln!(out, "    div.u32 %r_kt_rem, %r_t0, {bk};").unwrap();
+        }
+    } else if bk.is_power_of_two() {
         writeln!(
             out,
             "    shr.u32 %r_kt_rem, %r_k, {};",
@@ -1391,18 +1820,49 @@ fn emit_fast_path(
     writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
     writeln!(out, "    bra FAST_K_LOOP;").unwrap();
 
-    // Check if K % BK != 0 requires a single tail tile in the fallback path
+    // Check if K % BK != 0 (or klen % BK != 0 for Split-K) requires a single tail tile in fallback
     writeln!(out, "\nFAST_LOOP_DONE:").unwrap();
     writeln!(out, "    ld.param.u32 %r_k, [param_k];").unwrap();
-    if bk.is_power_of_two() {
-        writeln!(out, "    and.b32 %r_t0, %r_k, {};", bk - 1).unwrap();
+    if split_k {
+        // Recompute kstart/kend after FAST_K_LOOP so neither was live inside the hot K-loop.
+        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+        writeln!(out, "    rem.u32 %r_t5, %r_t0, %r_t1;").unwrap();
+        emit_splitk_chunk_bounds(
+            out,
+            "%r_k",
+            "%r_t1",
+            "%r_t5",
+            bk,
+            "%r_kstart",
+            "%r_kend",
+            "%r_t0",
+            "%r_t2",
+            "%r_t3",
+            "%r_t4",
+            "%p0",
+        );
+        writeln!(out, "    sub.u32 %r_t1, %r_kend, %r_kstart;").unwrap();
+        if bk.is_power_of_two() {
+            writeln!(out, "    and.b32 %r_t0, %r_t1, {};", bk - 1).unwrap();
+        } else {
+            writeln!(out, "    rem.u32 %r_t0, %r_t1, {bk};").unwrap();
+        }
+        writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    sub.u32 %r_kbase, %r_kend, %r_t0;").unwrap();
     } else {
-        writeln!(out, "    rem.u32 %r_t0, %r_k, {bk};").unwrap();
+        if bk.is_power_of_two() {
+            writeln!(out, "    and.b32 %r_t0, %r_k, {};", bk - 1).unwrap();
+        } else {
+            writeln!(out, "    rem.u32 %r_t0, %r_k, {bk};").unwrap();
+        }
+        writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    sub.u32 %r_kbase, %r_k, %r_t0;").unwrap();
     }
-    writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
-    writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
-    writeln!(out, "    bar.sync 0;").unwrap();
-    writeln!(out, "    sub.u32 %r_kbase, %r_k, %r_t0;").unwrap();
 }
 
 /// Loads A in parallel batches reusing `%fpb_0..(b_steps)` after B is committed to SMEM.
@@ -1871,7 +2331,13 @@ fn emit_k_step_interleaved(
 }
 
 /// Emits the compact, exact scalar-guarded fallback loop for odd/unaligned shapes and `K % BK != 0` tails.
-fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_steps: u32) {
+fn emit_fallback_path(
+    out: &mut String,
+    config: &GemmF32Config,
+    a_steps: u32,
+    b_steps: u32,
+    split_k: bool,
+) {
     let bm = config.bm;
     let bn = config.bn;
     let bk = config.bk;
@@ -1888,6 +2354,7 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
     let use_warp_tile = config.uses_warp_tile();
     let vec_cols = tn.is_multiple_of(4);
     let col_group_stride = config.col_group_stride();
+    let k_end_reg = if split_k { "%r_kend" } else { "%r_k" };
 
     writeln!(out, "\nFALLBACK_ENTRY:").unwrap();
     writeln!(out, "    ld.param.u64 %rd_a, [param_a];").unwrap();
@@ -1895,7 +2362,28 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
     writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
     writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
     writeln!(out, "    ld.param.u32 %r_k, [param_k];").unwrap();
-    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    if split_k {
+        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+        writeln!(out, "    div.u32 %r_bz, %r_t0, %r_t1;").unwrap();
+        writeln!(out, "    rem.u32 %r_t5, %r_t0, %r_t1;").unwrap();
+        emit_splitk_chunk_bounds(
+            out,
+            "%r_k",
+            "%r_t1",
+            "%r_t5",
+            bk,
+            "%r_kstart",
+            "%r_kend",
+            "%r_t0",
+            "%r_t2",
+            "%r_t3",
+            "%r_t4",
+            "%p0",
+        );
+    } else {
+        writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    }
     writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
     writeln!(out, "    ld.param.u64 %rd_bs, [param_bs_a];").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_a, %rd_bz, %rd_bs, %rd_a;").unwrap();
@@ -1922,7 +2410,7 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
         for c in 0..4u32 {
             writeln!(out, "    mov.f32 %fpa_0_{c}, 0f00000000;").unwrap();
         }
-        let (outer_reg, ld_reg) = if !config.transpose_lhs {
+        let (outer_reg, ld_reg, col_bound_reg) = if !config.transpose_lhs {
             let vpr = bk / 4;
             emit_div_rem(out, "%r_t0", vpr, "%r_t1", "%r_t2"); // t1=m_local, t2=k_vec
             writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap(); // k_local
@@ -1931,7 +2419,7 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
             writeln!(out, "    add.u32 %r_sw_addr, %r_smem_base, %r_sw_addr;").unwrap();
             writeln!(out, "    add.u32 %r_row, %r_bm, %r_t1;").unwrap();
             writeln!(out, "    add.u32 %r_col, %r_kbase, %r_t2;").unwrap();
-            ("%r_m", "%r_k")
+            ("%r_m", "%r_k", k_end_reg)
         } else {
             let vpr = bm / 4;
             emit_div_rem(out, "%r_t0", vpr, "%r_t1", "%r_t2"); // t1=k_local, t2=m_vec
@@ -1941,7 +2429,7 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
             writeln!(out, "    add.u32 %r_sw_addr, %r_smem_base, %r_sw_addr;").unwrap();
             writeln!(out, "    add.u32 %r_row, %r_kbase, %r_t1;").unwrap();
             writeln!(out, "    add.u32 %r_col, %r_bm, %r_t2;").unwrap();
-            ("%r_k", "%r_m")
+            (k_end_reg, "%r_m", "%r_m")
         };
 
         writeln!(out, "    setp.ge.u32 %p0, %r_row, {outer_reg};").unwrap();
@@ -1952,11 +2440,11 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
         writeln!(out, "    add.u64 %rd_addr, %rd_a, %rd_elem;").unwrap();
         for c in 0..4u32 {
             if c == 0 {
-                writeln!(out, "    setp.lt.u32 %p0, %r_col, {ld_reg};").unwrap();
+                writeln!(out, "    setp.lt.u32 %p0, %r_col, {col_bound_reg};").unwrap();
                 writeln!(out, "    @%p0 ld.global.f32 %fpa_0_0, [%rd_addr];").unwrap();
             } else {
                 writeln!(out, "    add.u32 %r_col_c, %r_col, {c};").unwrap();
-                writeln!(out, "    setp.lt.u32 %p0, %r_col_c, {ld_reg};").unwrap();
+                writeln!(out, "    setp.lt.u32 %p0, %r_col_c, {col_bound_reg};").unwrap();
                 writeln!(
                     out,
                     "    @%p0 ld.global.f32 %fpa_0_{c}, [%rd_addr + {}];",
@@ -1998,7 +2486,7 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
         for c in 0..4u32 {
             writeln!(out, "    mov.f32 %fpb_0_{c}, 0f00000000;").unwrap();
         }
-        let (outer_reg, ld_reg) = if !config.transpose_rhs {
+        let (outer_reg, ld_reg, col_bound_reg) = if !config.transpose_rhs {
             let vpr = bn / 4;
             emit_div_rem(out, "%r_t0", vpr, "%r_t1", "%r_t2"); // t1=k_local, t2=n_vec
             writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap(); // n_local
@@ -2008,7 +2496,7 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
             writeln!(out, "    add.u32 %r_sw_addr, %r_smem_base, %r_sw_addr;").unwrap();
             writeln!(out, "    add.u32 %r_row, %r_kbase, %r_t1;").unwrap();
             writeln!(out, "    add.u32 %r_col, %r_bn, %r_t2;").unwrap();
-            ("%r_k", "%r_n")
+            (k_end_reg, "%r_n", "%r_n")
         } else {
             let vpr = bk / 4;
             emit_div_rem(out, "%r_t0", vpr, "%r_t1", "%r_t2"); // t1=n_local, t2=k_vec
@@ -2019,7 +2507,7 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
             writeln!(out, "    add.u32 %r_sw_addr, %r_smem_base, %r_sw_addr;").unwrap();
             writeln!(out, "    add.u32 %r_row, %r_bn, %r_t1;").unwrap();
             writeln!(out, "    add.u32 %r_col, %r_kbase, %r_t2;").unwrap();
-            ("%r_n", "%r_k")
+            ("%r_n", "%r_k", k_end_reg)
         };
 
         writeln!(out, "    setp.ge.u32 %p0, %r_row, {outer_reg};").unwrap();
@@ -2030,11 +2518,11 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
         writeln!(out, "    add.u64 %rd_addr, %rd_b, %rd_elem;").unwrap();
         for c in 0..4u32 {
             if c == 0 {
-                writeln!(out, "    setp.lt.u32 %p0, %r_col, {ld_reg};").unwrap();
+                writeln!(out, "    setp.lt.u32 %p0, %r_col, {col_bound_reg};").unwrap();
                 writeln!(out, "    @%p0 ld.global.f32 %fpb_0_0, [%rd_addr];").unwrap();
             } else {
                 writeln!(out, "    add.u32 %r_col_c, %r_col, {c};").unwrap();
-                writeln!(out, "    setp.lt.u32 %p0, %r_col_c, {ld_reg};").unwrap();
+                writeln!(out, "    setp.lt.u32 %p0, %r_col_c, {col_bound_reg};").unwrap();
                 writeln!(
                     out,
                     "    @%p0 ld.global.f32 %fpb_0_{c}, [%rd_addr + {}];",
@@ -2143,21 +2631,25 @@ fn emit_fallback_path(out: &mut String, config: &GemmF32Config, a_steps: u32, b_
 
     writeln!(out, "    bar.sync 0;").unwrap();
     writeln!(out, "    add.u32 %r_kbase, %r_kbase, {bk};").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_kbase, %r_k;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p0, %r_kbase, {k_end_reg};").unwrap();
     writeln!(out, "    @%p0 bra FALLBACK_K_LOOP;").unwrap();
 }
 
 /// Emits the fused epilogue, reloading output parameters so they are not live across the K-loop.
-fn emit_epilogue(out: &mut String, config: &GemmF32Config) {
+fn emit_epilogue(out: &mut String, config: &GemmF32Config, split_k: bool) {
     let bm = config.bm;
     let bn = config.bn;
     let tm = config.tm;
     let tn = config.tn;
-    let has_bias = config.epilogue.has_bias();
+    let has_bias = !split_k && config.epilogue.has_bias();
     let use_warp_tile = config.uses_warp_tile();
     let vec_cols = tn.is_multiple_of(4);
     let col_group_stride = config.col_group_stride();
-    let out_elem_bytes = config.epilogue.output_elem_bytes() as u32;
+    let out_elem_bytes = if split_k {
+        4u32
+    } else {
+        config.epilogue.output_elem_bytes() as u32
+    };
 
     writeln!(out, "\nEPILOGUE:").unwrap();
     writeln!(out, "    ld.param.u64 %rd_c, [param_c];").unwrap();
@@ -2166,7 +2658,16 @@ fn emit_epilogue(out: &mut String, config: &GemmF32Config) {
     }
     writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
     writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
-    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    if split_k {
+        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+        writeln!(out, "    div.u32 %r_t2, %r_t0, %r_t1;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_use_atomic];").unwrap();
+        writeln!(out, "    setp.ne.u32 %p_atomic, %r_t1, 0;").unwrap();
+        writeln!(out, "    selp.u32 %r_bz, %r_t2, %r_t0, %p_atomic;").unwrap();
+    } else {
+        writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    }
     writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
     writeln!(out, "    ld.param.u64 %rd_bs, [param_bs_c];").unwrap();
     writeln!(out, "    mad.lo.u64 %rd_c, %rd_bz, %rd_bs, %rd_c;").unwrap();
@@ -2235,14 +2736,19 @@ fn emit_epilogue(out: &mut String, config: &GemmF32Config) {
             writeln!(out, "    add.u64 %rd_addr, %rd_row_base, %rd_tmp;").unwrap();
             let c_idx = i * tn + j;
             let val_reg = format!("%fc{c_idx}");
-            let bias_reg = has_bias.then(|| format!("%fbias{j}"));
-            emit_epilogue_store(
-                out,
-                config.epilogue,
-                &val_reg,
-                bias_reg.as_deref(),
-                "%rd_addr",
-            );
+            if split_k {
+                writeln!(out, "    @%p_atomic red.global.add.f32 [%rd_addr], {val_reg};").unwrap();
+                writeln!(out, "    @!%p_atomic st.global.f32 [%rd_addr], {val_reg};").unwrap();
+            } else {
+                let bias_reg = has_bias.then(|| format!("%fbias{j}"));
+                emit_epilogue_store(
+                    out,
+                    config.epilogue,
+                    &val_reg,
+                    bias_reg.as_deref(),
+                    "%rd_addr",
+                );
+            }
             writeln!(out, "EP_SKIP_{i}_{j}:").unwrap();
         }
         writeln!(out, "EP_ROW_DONE_{i}:").unwrap();
@@ -2437,7 +2943,7 @@ mod tests {
             for ep in [EpilogueKind::None, EpilogueKind::BiasSiLU] {
                 let base_cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm61);
                 let bk32_cfg = base_cfg.large_bk32_config();
-                let sub = compile_sub_kernel(&ctx, bk32_cfg, true, true).expect("compile bk32");
+                let sub = compile_sub_kernel(&ctx, bk32_cfg, true, true, false).expect("compile bk32");
 
                 for &(m, n, k) in &[(128u32, 128u32, 64u32), (131, 129, 67), (37, 53, 35), (64, 64, 17)] {
                     let a_f32: Vec<f32> = (0..(m * k) as usize)

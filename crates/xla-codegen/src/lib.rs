@@ -13,6 +13,7 @@ pub mod epilogue;
 pub mod error;
 pub mod gemm_f32;
 pub mod gemm_q4_f32;
+pub mod splitk;
 
 pub use arch::{compute_occupancy, occupancy_from_jit_stats, OccupancyInfo, TargetArch};
 pub use epilogue::EpilogueKind;
@@ -23,6 +24,7 @@ pub use gemm_f32::{
 pub use gemm_q4_f32::{
     emit_gemm_q4_f32_ptx, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant,
 };
+pub use splitk::{emit_splitk_reduce_ptx, splitk_reduce_kernel_name, splitk_workspace_bytes};
 
 #[cfg(test)]
 mod tests {

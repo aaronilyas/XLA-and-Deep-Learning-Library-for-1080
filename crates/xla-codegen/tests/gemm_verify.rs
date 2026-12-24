@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use xla_codegen::{
-    compute_occupancy, EpilogueKind, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs,
-    GemmF32Variant, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant, TargetArch,
+    compute_occupancy, splitk_workspace_bytes, EpilogueKind, GemmF32Config, GemmF32Kernel,
+    GemmF32LaunchArgs, GemmF32Variant, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs,
+    GemmQ4Variant, TargetArch,
 };
 use xla_cpu_ref::{allclose_f32, compare_f32, CpuEvaluator, ErrorStats, TensorData};
 use xla_ir::{DType, GemmEpilogue, GraphBuilder, NodeId, TensorMeta};
@@ -1423,10 +1424,14 @@ fn verify_gemm_f32_large_bk32_real_dispatch_epilogues_batched_and_canary() {
                 ep,
             );
             let stats = compare_f32(&actual, &expected);
-            assert_epilogue_stats(
+            let k_reassoc = kernel.select_split_k(m, n, k, 1, false) > 1;
+            assert_epilogue_values(
                 &format!("large_bk32({mode_name},{ep:?},{m}x{n}x{k})"),
                 ep,
+                &actual,
+                &expected,
                 stats,
+                k_reassoc,
             );
             match ep {
                 EpilogueKind::None | EpilogueKind::Bias => agg_f32.record(stats),
@@ -1543,10 +1548,14 @@ fn verify_gemm_f32_large_bk32_real_dispatch_epilogues_batched_and_canary() {
                 ep,
             );
             let stats = compare_f32(&actual, &expected);
-            assert_epilogue_stats(
+            let k_reassoc = kernel.select_split_k(m, n, k, batch, false) > 1;
+            assert_epilogue_values(
                 &format!("large_bk32_batched({mode_name},{ep:?},{batch}x{m}x{n}x{k})"),
                 ep,
+                &actual,
+                &expected,
                 stats,
+                k_reassoc,
             );
             agg_batched.record(stats);
         }
@@ -1633,10 +1642,14 @@ fn verify_gemm_f32_large_bk32_real_dispatch_epilogues_batched_and_canary() {
             DType::F32,
         );
         let stats_odd = compare_f32(&actual_odd, &expected_odd);
-        assert_epilogue_stats(
+        let k_reassoc_odd = kernel.select_split_k(om, on, ok, 1, false) > 1;
+        assert_epilogue_values(
             &format!("large_bk32_odd({mode_name},{om}x{on}x{ok})"),
             EpilogueKind::None,
+            &actual_odd,
+            &expected_odd,
             stats_odd,
+            k_reassoc_odd,
         );
         agg_f32.record(stats_odd);
     }
@@ -2001,7 +2014,41 @@ fn verify_sm52_ptx_jit_all_variants() {
                     if target == TargetArch::Sm52 {
                         f32_variants += 1;
                     }
+                    // Also verify Split-K Pass-1 variant (0 spills, 0 stack, <= 128 regs, >= 2 CTAs/SM)
+                    let (sk_st, sk_t, sk_sm) = kernel.variant_splitk_jit_stats(variant);
+                    let sk_regs = sk_st.registers.unwrap_or(0);
+                    let sk_spills = sk_st.spill_stores_bytes.unwrap_or(0)
+                        + sk_st.spill_loads_bytes.unwrap_or(0);
+                    let sk_stack = sk_st.stack_frame_bytes.unwrap_or(0);
+                    let sk_occ = compute_occupancy(target, sk_t, sk_regs, sk_sm);
+                    assert!(
+                        sk_regs > 0 && sk_regs <= 128,
+                        "{target} gemm_f32_sk {variant:?} {mode_name} {ep:?} regs={sk_regs} > 128"
+                    );
+                    assert_eq!(
+                        sk_spills, 0,
+                        "{target} gemm_f32_sk {variant:?} {mode_name} {ep:?} spilled={sk_spills}"
+                    );
+                    assert_eq!(
+                        sk_stack, 0,
+                        "{target} gemm_f32_sk {variant:?} {mode_name} {ep:?} stack={sk_stack}"
+                    );
+                    assert!(
+                        sk_occ.active_blocks_per_sm >= 2,
+                        "{target} gemm_f32_sk {variant:?} {mode_name} {ep:?} occ < 2 CTAs/SM ({sk_occ:?})"
+                    );
                 }
+                let red_st = kernel.splitk_reduce_jit_stats();
+                assert_eq!(
+                    red_st.spill_stores_bytes.unwrap_or(0) + red_st.spill_loads_bytes.unwrap_or(0),
+                    0,
+                    "{target} splitk_reduce {ep:?} spilled"
+                );
+                assert_eq!(
+                    red_st.stack_frame_bytes.unwrap_or(0),
+                    0,
+                    "{target} splitk_reduce {ep:?} stack != 0"
+                );
             }
         }
     }
@@ -2071,7 +2118,7 @@ fn verify_sm52_ptx_jit_all_variants() {
                             s.spill_stores_bytes.unwrap_or(0) + s.spill_loads_bytes.unwrap_or(0);
                         let sstack = s.stack_frame_bytes.unwrap_or(0);
                         let max_regs = match v {
-                            GemmQ4Variant::GemvBatch => 96,
+                            GemmQ4Variant::GemvBatch | GemmQ4Variant::Skinny => 96,
                             _ => 64,
                         };
                         assert!(
@@ -2087,6 +2134,31 @@ fn verify_sm52_ptx_jit_all_variants() {
                             "{target} gemm_q4_f32 {mode_name} {ep:?} {v:?}({pm}x{pn}x{pk}) stack={sstack}"
                         );
                     }
+                    // Verify Q4 Split-K Pass-1 (Large & Skinny) + Pass-2 reduce
+                    for (sk_var, reg_cap) in
+                        [(GemmQ4Variant::Large, 128u32), (GemmQ4Variant::Skinny, 96u32)]
+                    {
+                        let (sk_st, sk_t, sk_sm) = kernel.variant_splitk_jit_stats(sk_var);
+                        let sk_regs = sk_st.registers.unwrap_or(0);
+                        let sk_spills = sk_st.spill_stores_bytes.unwrap_or(0)
+                            + sk_st.spill_loads_bytes.unwrap_or(0);
+                        let sk_stack = sk_st.stack_frame_bytes.unwrap_or(0);
+                        let sk_occ = compute_occupancy(target, sk_t, sk_regs, sk_sm);
+                        assert!(
+                            sk_regs > 0 && sk_regs <= reg_cap,
+                            "{target} gemm_q4_sk {sk_var:?} {mode_name} {ep:?} regs={sk_regs} > {reg_cap}"
+                        );
+                        assert_eq!(sk_spills, 0);
+                        assert_eq!(sk_stack, 0);
+                        assert!(sk_occ.active_blocks_per_sm >= 2);
+                    }
+                    let red_st = kernel.splitk_reduce_jit_stats();
+                    assert_eq!(
+                        red_st.spill_stores_bytes.unwrap_or(0)
+                            + red_st.spill_loads_bytes.unwrap_or(0),
+                        0
+                    );
+                    assert_eq!(red_st.stack_frame_bytes.unwrap_or(0), 0);
                 }
                 if target == TargetArch::Sm52 {
                     q4_variants += 1;
@@ -2420,5 +2492,591 @@ fn verify_gemm_q4_small_m_decode_splitk_canaries_and_edge_cases() {
         agg.max_abs,
         agg.max_rel,
         agg.rmse()
+    );
+}
+
+#[test]
+fn verify_gemm_f32_splitk_atomic_workspace_and_canaries() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("arena");
+    let canary_bytes = 256usize;
+    let canary_byte = 0x5Cu8;
+    let mut agg_atomic = AggStats::default();
+    let mut agg_ws = AggStats::default();
+
+    // 1. Atomic Split-K (epilogue == None, ws == None) across ALL 4 transpose modes,
+    //    aligned, tail-K, odd prime, empty-split (K < BK * split_k), and K == 0, covering
+    //    Skinny16, Skinny32, and Large with leading/trailing OOB canaries.
+    let shapes: &[(u32, u32, u32, u32)] = &[
+        (16, 128, 128, 5), // Skinny16 aligned
+        (13, 37, 19, 5),   // Skinny16 odd + empty splits
+        (32, 64, 160, 4),  // Skinny32 aligned
+        (29, 67, 69, 3),   // Skinny32 odd + tail
+        (128, 128, 256, 5), // Large aligned
+        (129, 131, 97, 5), // Large odd + tail
+        (37, 53, 29, 5),   // Large small odd + empty splits
+        (37, 53, 0, 4),    // K == 0
+    ];
+
+    for (m_idx, &(t_lhs, t_rhs, mode_name)) in ALL_TRANSPOSE_MODES.iter().enumerate() {
+        let cfg = GemmF32Config::baseline(t_lhs, t_rhs, EpilogueKind::None, TargetArch::Sm61);
+        let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile f32 splitk");
+
+        for (s_idx, &(m, n, k, sk)) in shapes.iter().enumerate() {
+            let a_shape = if t_lhs {
+                vec![k as usize, m as usize]
+            } else {
+                vec![m as usize, k as usize]
+            };
+            let b_shape = if t_rhs {
+                vec![n as usize, k as usize]
+            } else {
+                vec![k as usize, n as usize]
+            };
+            let a_vals = det_f32((m * k) as usize, 6000 + m_idx * 17 + s_idx, 0.75);
+            let b_vals = det_f32((k * n) as usize, 6100 + m_idx * 19 + s_idx, 0.75);
+
+            let expected = if k == 0 {
+                vec![0.0f32; (m * n) as usize]
+            } else {
+                let mut gb = GraphBuilder::new();
+                let a_id = gb.input("a", a_shape.clone(), DType::F32).unwrap();
+                let b_id = gb.input("b", b_shape.clone(), DType::F32).unwrap();
+                let c_id = gb.gemm(a_id, b_id, t_lhs, t_rhs, GemmEpilogue::None).unwrap();
+                let graph = gb.build(vec![c_id]).unwrap();
+                let mut feeds = HashMap::new();
+                feeds.insert(a_id, TensorData::from_f32(a_shape, &a_vals).unwrap());
+                feeds.insert(b_id, TensorData::from_f32(b_shape, &b_vals).unwrap());
+                CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec()
+            };
+
+            arena.reset();
+            let a_dev = arena.alloc_aligned((a_vals.len() * 4).max(4)).unwrap();
+            let b_dev = arena.alloc_aligned((b_vals.len() * 4).max(4)).unwrap();
+            let mat_c_bytes = (m * n) as usize * 4;
+            let c_guard = arena.alloc_aligned(canary_bytes * 2 + mat_c_bytes).unwrap();
+            let c_dev = c_guard.subslice(canary_bytes, mat_c_bytes).unwrap();
+            let guard_init = vec![canary_byte; canary_bytes * 2 + mat_c_bytes];
+            unsafe {
+                if !a_vals.is_empty() {
+                    arena
+                        .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                        .unwrap();
+                }
+                if !b_vals.is_empty() {
+                    arena
+                        .copy_htod_async(b_dev, f32_as_bytes(&b_vals), ctx.compute_stream())
+                        .unwrap();
+                }
+                arena
+                    .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                    .unwrap();
+            }
+
+            let args = GemmF32LaunchArgs::gemm_2d(a_dev, b_dev, c_dev, None, m, n, k);
+            kernel
+                .launch_with_split_k(&arena, ctx.compute_stream(), &args, sk, None)
+                .unwrap();
+
+            let mut guard_out = vec![0u8; canary_bytes * 2 + mat_c_bytes];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+
+            assert!(
+                guard_out[..canary_bytes].iter().all(|&b| b == canary_byte),
+                "f32 splitk atomic leading canary corrupted {mode_name} {m}x{n}x{k} sk={sk}"
+            );
+            assert!(
+                guard_out[canary_bytes + mat_c_bytes..]
+                    .iter()
+                    .all(|&b| b == canary_byte),
+                "f32 splitk atomic trailing canary corrupted {mode_name} {m}x{n}x{k} sk={sk}"
+            );
+            let actual = decode_output_to_f32(
+                &guard_out[canary_bytes..canary_bytes + mat_c_bytes],
+                vec![m as usize, n as usize],
+                DType::F32,
+            );
+            let stats = compare_f32(&actual, &expected);
+            assert_epilogue_values(
+                &format!("f32_splitk_atomic({mode_name},{m}x{n}x{k},sk={sk})"),
+                EpilogueKind::None,
+                &actual,
+                &expected,
+                stats,
+                true,
+            );
+            agg_atomic.record(stats);
+        }
+    }
+
+    // 2. Workspace 2-pass Split-K across ALL 8 epilogues (including empty-split, odd dims,
+    //    batch = 3 strided with gap canaries, and verifying ws == None fallback for ep != None).
+    for (ep_idx, &ep) in ALL_EPILOGUES.iter().enumerate() {
+        for &(t_lhs, t_rhs, mode_name) in &[(false, false, "NN"), (false, true, "NT"), (true, true, "TT")] {
+            let cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm61);
+            let kernel = GemmF32Kernel::compile(&ctx, cfg).expect("compile f32 splitk ws");
+
+            // Odd shape with batch = 3, strided C with 128B inter-batch gap canaries, sk = 5
+            let (batch, m, n, k, sk) = (3u32, 37u32, 43u32, 53u32, 5u32);
+            let a_shape = if t_lhs {
+                vec![batch as usize, k as usize, m as usize]
+            } else {
+                vec![batch as usize, m as usize, k as usize]
+            };
+            let b_shape = if t_rhs {
+                vec![batch as usize, n as usize, k as usize]
+            } else {
+                vec![batch as usize, k as usize, n as usize]
+            };
+            let a_vals = det_f32((batch * m * k) as usize, 6300 + ep_idx * 7, 1.2);
+            let b_vals = det_f32((batch * k * n) as usize, 6400 + ep_idx * 11, 1.2);
+            let bias_vals = det_f32(n as usize, 6500 + ep_idx * 13, 2.0);
+
+            let mut gb = GraphBuilder::new();
+            let a_id = gb.input("a", a_shape.clone(), DType::F32).unwrap();
+            let b_id = gb.input("b", b_shape.clone(), DType::F32).unwrap();
+            let bias_id = ep
+                .has_bias()
+                .then(|| gb.input("bias", vec![n as usize], DType::F32).unwrap());
+            let c_id = gb
+                .gemm(a_id, b_id, t_lhs, t_rhs, ir_epilogue(ep, bias_id))
+                .unwrap();
+            let graph = gb.build(vec![c_id]).unwrap();
+            let mut feeds = HashMap::new();
+            feeds.insert(a_id, TensorData::from_f32(a_shape, &a_vals).unwrap());
+            feeds.insert(b_id, TensorData::from_f32(b_shape, &b_vals).unwrap());
+            if let Some(bid) = bias_id {
+                feeds.insert(
+                    bid,
+                    TensorData::from_f32(vec![n as usize], &bias_vals).unwrap(),
+                );
+            }
+            let expected = CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec();
+
+            let mat_c_bytes = (m * n) as usize * ep.output_elem_bytes();
+            let gap_bytes = 128usize;
+            let bs_c = mat_c_bytes + gap_bytes;
+            let total_c_span = (batch as usize - 1) * bs_c + mat_c_bytes;
+            let ws_bytes = splitk_workspace_bytes(batch, m, n, sk);
+
+            arena.reset();
+            let a_dev = arena.alloc_aligned(a_vals.len() * 4).unwrap();
+            let b_dev = arena.alloc_aligned(b_vals.len() * 4).unwrap();
+            let c_guard = arena.alloc_aligned(canary_bytes * 2 + total_c_span).unwrap();
+            let c_dev = c_guard.subslice(canary_bytes, total_c_span).unwrap();
+            let ws_dev = arena.alloc_aligned(ws_bytes).unwrap();
+            let bias_dev = if ep.has_bias() {
+                let s = arena.alloc_aligned(bias_vals.len() * 4).unwrap();
+                unsafe {
+                    arena
+                        .copy_htod_async(s, f32_as_bytes(&bias_vals), ctx.compute_stream())
+                        .unwrap();
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let guard_init = vec![canary_byte; canary_bytes * 2 + total_c_span];
+            // Fill workspace with garbage NaN-like bytes to verify empty splits still write 0.0!
+            arena.memset_u8_async(ws_dev, 0xFF, ctx.compute_stream()).unwrap();
+            unsafe {
+                arena
+                    .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(b_dev, f32_as_bytes(&b_vals), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                    .unwrap();
+            }
+
+            let args = GemmF32LaunchArgs {
+                a: a_dev,
+                b: b_dev,
+                c: c_dev,
+                bias: bias_dev,
+                m,
+                n,
+                k,
+                batch,
+                batch_stride_a_bytes: u64::from(m) * u64::from(k) * 4,
+                batch_stride_b_bytes: u64::from(k) * u64::from(n) * 4,
+                batch_stride_c_bytes: bs_c as u64,
+            };
+            // Launch 2-pass workspace Split-K
+            kernel
+                .launch_with_split_k(&arena, ctx.compute_stream(), &args, sk, Some(ws_dev))
+                .unwrap();
+
+            let mut guard_out = vec![0u8; canary_bytes * 2 + total_c_span];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+
+            assert!(guard_out[..canary_bytes].iter().all(|&b| b == canary_byte));
+            assert!(
+                guard_out[canary_bytes + total_c_span..]
+                    .iter()
+                    .all(|&b| b == canary_byte)
+            );
+            let mat_elems = (m * n) as usize;
+            for b in 0..(batch as usize) {
+                let off = canary_bytes + b * bs_c;
+                if b + 1 < batch as usize {
+                    assert!(
+                        guard_out[off + mat_c_bytes..off + bs_c]
+                            .iter()
+                            .all(|&byte| byte == canary_byte),
+                        "f32 splitk ws gap canary corrupted ep={ep:?} {mode_name} b={b}"
+                    );
+                }
+                let actual = decode_output_to_f32(
+                    &guard_out[off..off + mat_c_bytes],
+                    vec![m as usize, n as usize],
+                    ep.output_dtype(),
+                );
+                let exp_b = &expected[b * mat_elems..(b + 1) * mat_elems];
+                let stats = compare_f32(&actual, exp_b);
+                assert_epilogue_values(
+                    &format!("f32_splitk_ws({mode_name},ep={ep:?},b={b},{m}x{n}x{k},sk={sk})"),
+                    ep,
+                    &actual,
+                    exp_b,
+                    stats,
+                    true,
+                );
+                agg_ws.record(stats);
+            }
+
+            // Verify ep != None && ws == None cleanly falls back to split_k == 1
+            if ep != EpilogueKind::None {
+                assert_eq!(kernel.select_split_k(128, 4096, 11008, 1, false), 1);
+                assert!(kernel.select_split_k(128, 4096, 11008, 1, true) > 1);
+                kernel
+                    .launch_with_split_k(&arena, ctx.compute_stream(), &args, sk, None)
+                    .unwrap();
+                ctx.compute_stream().synchronize().unwrap();
+            }
+        }
+    }
+
+    println!(
+        "[METRIC] gemm_f32_splitk: atomic_cases={} atomic_max_abs={:.3e} ws_cases={} ws_max_abs={:.3e}",
+        agg_atomic.cases, agg_atomic.max_abs, agg_ws.cases, agg_ws.max_abs
+    );
+}
+
+#[test]
+fn verify_gemm_q4_splitk_atomic_workspace_and_canaries() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("arena");
+    let canary_bytes = 256usize;
+    let canary_byte = 0x6Du8;
+    let mut agg_atomic = AggStats::default();
+    let mut agg_ws = AggStats::default();
+
+    // 1. Atomic tiled Split-K across NT & NN, group sizes {2, 6, 32, 64, 128}, Skinny (M<=64)
+    //    & Large (M>64), aligned / tail-K / odd prime / empty-split / K == 0, with OOB canaries.
+    let cases: &[(bool, u32, u32, u32, u32, u32)] = &[
+        (true, 32, 32, 256, 256, 5),   // Skinny NT g32 v4-scale fast path
+        (true, 32, 32, 131, 128, 5),   // Skinny NT g32 empty splits (K=128, chunk=128)
+        (true, 32, 29, 133, 96, 4),    // Skinny NT g32 fallback (K % 128 != 0)
+        (true, 128, 32, 256, 512, 5),  // Skinny NT g128 fast path
+        (true, 32, 128, 256, 256, 5),  // Large NT g32 fast path
+        (true, 128, 65, 131, 256, 5),  // Large NT g128 odd M/N + empty splits
+        (true, 6, 37, 53, 55, 4),      // Skinny NT non-pow2 g6 odd
+        (true, 2, 67, 71, 35, 5),      // Large NT tiny g2 odd
+        (false, 32, 32, 256, 256, 5),  // Skinny NN g32 fast path
+        (false, 32, 31, 256, 133, 5),  // Skinny NN g32 fast + K-tail
+        (false, 128, 32, 256, 512, 5), // Skinny NN g128 fast path
+        (false, 32, 128, 256, 256, 5), // Large NN g32 fast path
+        (false, 128, 67, 256, 261, 4), // Large NN g128 fast + K-tail
+        (false, 6, 37, 53, 55, 4),     // Skinny NN non-pow2 g6 odd
+        (true, 32, 32, 128, 0, 4),     // K == 0
+    ];
+
+    for (idx, &(t_rhs, gs, m, n, k, sk)) in cases.iter().enumerate() {
+        let cfg = GemmQ4Config::baseline(gs, t_rhs, EpilogueKind::None, TargetArch::Sm61);
+        let kernel = GemmQ4Kernel::compile(&ctx, cfg).expect("compile q4 splitk");
+
+        let a_vals = det_f32((m * k) as usize, 7000 + idx * 7, 0.75);
+        let b_vals = det_f32((k * n) as usize, 7100 + idx * 11, 0.75);
+        let b_shape = if t_rhs {
+            vec![n as usize, k as usize]
+        } else {
+            vec![k as usize, n as usize]
+        };
+        let (b_bytes, expected) = if k == 0 {
+            (vec![0u8; 64], vec![0.0f32; (m * n) as usize])
+        } else {
+            let b_td = TensorData::quantize_q4(b_shape.clone(), &b_vals, gs as usize).unwrap();
+            let mut gb = GraphBuilder::new();
+            let a_id = gb
+                .input("a", vec![m as usize, k as usize], DType::F32)
+                .unwrap();
+            let b_id = gb
+                .input("b", b_shape, DType::q4(gs as usize).unwrap())
+                .unwrap();
+            let c_id = gb.gemm(a_id, b_id, false, t_rhs, GemmEpilogue::None).unwrap();
+            let graph = gb.build(vec![c_id]).unwrap();
+            let mut feeds = HashMap::new();
+            feeds.insert(
+                a_id,
+                TensorData::from_f32(vec![m as usize, k as usize], &a_vals).unwrap(),
+            );
+            feeds.insert(b_id, b_td.clone());
+            let exp = CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec();
+            (b_td.as_bytes().to_vec(), exp)
+        };
+
+        arena.reset();
+        let a_dev = arena.alloc_aligned((a_vals.len() * 4).max(4)).unwrap();
+        let b_dev = arena.alloc_aligned(b_bytes.len().max(64)).unwrap();
+        let mat_c_bytes = (m * n) as usize * 4;
+        let c_guard = arena.alloc_aligned(canary_bytes * 2 + mat_c_bytes).unwrap();
+        let c_dev = c_guard.subslice(canary_bytes, mat_c_bytes).unwrap();
+        let guard_init = vec![canary_byte; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            if !a_vals.is_empty() {
+                arena
+                    .copy_htod_async(a_dev, f32_as_bytes(&a_vals), ctx.compute_stream())
+                    .unwrap();
+            }
+            arena
+                .copy_htod_async(b_dev, &b_bytes, ctx.compute_stream())
+                .unwrap();
+            arena
+                .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                .unwrap();
+        }
+
+        let args = GemmQ4LaunchArgs::gemm_2d(a_dev, b_dev, c_dev, None, m, n, k);
+        kernel
+            .launch_with_split_k(&arena, ctx.compute_stream(), &args, sk, None)
+            .unwrap();
+
+        let mut guard_out = vec![0u8; canary_bytes * 2 + mat_c_bytes];
+        unsafe {
+            arena
+                .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                .unwrap();
+        }
+        ctx.compute_stream().synchronize().unwrap();
+
+        assert!(
+            guard_out[..canary_bytes].iter().all(|&b| b == canary_byte),
+            "q4 splitk atomic leading canary corrupted tr={t_rhs} g={gs} {m}x{n}x{k} sk={sk}"
+        );
+        assert!(
+            guard_out[canary_bytes + mat_c_bytes..]
+                .iter()
+                .all(|&b| b == canary_byte),
+            "q4 splitk atomic trailing canary corrupted tr={t_rhs} g={gs} {m}x{n}x{k} sk={sk}"
+        );
+        let actual = decode_output_to_f32(
+            &guard_out[canary_bytes..canary_bytes + mat_c_bytes],
+            vec![m as usize, n as usize],
+            DType::F32,
+        );
+        let stats = compare_f32(&actual, &expected);
+        assert_epilogue_values(
+            &format!("q4_splitk_atomic(tr={t_rhs},g={gs},{m}x{n}x{k},sk={sk})"),
+            EpilogueKind::None,
+            &actual,
+            &expected,
+            stats,
+            true,
+        );
+        agg_atomic.record(stats);
+    }
+
+    // 2. Workspace 2-pass Split-K across ALL 8 epilogues, NT & NN, Skinny & Large, batch = 3
+    //    strided C with gap canaries + garbage-initialized workspace (verifies empty splits write 0.0).
+    let ws_configs: &[(bool, u32, u32, u32, u32, u32)] = &[
+        (true, 32, 32, 131, 256, 5),  // Skinny NT g32
+        (false, 32, 31, 256, 133, 5), // Skinny NN g32 + tail
+        (true, 128, 67, 131, 256, 5), // Large NT g128 + empty splits
+        (false, 6, 65, 73, 55, 4),    // Large NN g6 fallback
+    ];
+
+    for (ep_idx, &ep) in ALL_EPILOGUES.iter().enumerate() {
+        for &(t_rhs, gs, m, n, k, sk) in ws_configs {
+            let batch = 3u32;
+            let cfg = GemmQ4Config::baseline(gs, t_rhs, ep, TargetArch::Sm61);
+            let kernel = GemmQ4Kernel::compile(&ctx, cfg).expect("compile q4 splitk ws");
+
+            let mat_a_elems = (m * k) as usize;
+            let mat_c_elems = (m * n) as usize;
+            let mat_c_bytes = mat_c_elems * ep.output_elem_bytes();
+            let gap_bytes = 128usize;
+            let bs_c = mat_c_bytes + gap_bytes;
+            let bias_vals = det_f32(n as usize, 7500 + ep_idx * 5, 2.0);
+
+            let mut a_all = Vec::with_capacity(batch as usize * mat_a_elems);
+            let mut b_all_bytes = Vec::new();
+            let mut expected_all = Vec::with_capacity(batch as usize * mat_c_elems);
+            let mut b_stride = 0usize;
+
+            for b in 0..batch {
+                let a_vals = det_f32(mat_a_elems, 7600 + ep_idx * 13 + b as usize, 1.0);
+                let b_vals = det_f32((k * n) as usize, 7700 + ep_idx * 17 + b as usize, 1.0);
+                let b_shape = if t_rhs {
+                    vec![n as usize, k as usize]
+                } else {
+                    vec![k as usize, n as usize]
+                };
+                let b_td = TensorData::quantize_q4(b_shape.clone(), &b_vals, gs as usize).unwrap();
+                b_stride = b_td.as_bytes().len();
+
+                let mut gb = GraphBuilder::new();
+                let a_id = gb
+                    .input("a", vec![m as usize, k as usize], DType::F32)
+                    .unwrap();
+                let b_id = gb
+                    .input("b", b_shape, DType::q4(gs as usize).unwrap())
+                    .unwrap();
+                let bias_id = ep
+                    .has_bias()
+                    .then(|| gb.input("bias", vec![n as usize], DType::F32).unwrap());
+                let c_id = gb
+                    .gemm(a_id, b_id, false, t_rhs, ir_epilogue(ep, bias_id))
+                    .unwrap();
+                let graph = gb.build(vec![c_id]).unwrap();
+                let mut feeds = HashMap::new();
+                feeds.insert(
+                    a_id,
+                    TensorData::from_f32(vec![m as usize, k as usize], &a_vals).unwrap(),
+                );
+                feeds.insert(b_id, b_td.clone());
+                if let Some(bid) = bias_id {
+                    feeds.insert(
+                        bid,
+                        TensorData::from_f32(vec![n as usize], &bias_vals).unwrap(),
+                    );
+                }
+                expected_all.extend(CpuEvaluator::eval(&graph, &feeds).unwrap()[0].to_f32_vec());
+                a_all.extend(a_vals);
+                b_all_bytes.extend_from_slice(b_td.as_bytes());
+            }
+
+            let total_c_span = (batch as usize - 1) * bs_c + mat_c_bytes;
+            let ws_bytes = splitk_workspace_bytes(batch, m, n, sk);
+
+            arena.reset();
+            let a_dev = arena.alloc_aligned(a_all.len() * 4).unwrap();
+            let b_dev = arena.alloc_aligned(b_all_bytes.len()).unwrap();
+            let c_guard = arena.alloc_aligned(canary_bytes * 2 + total_c_span).unwrap();
+            let c_dev = c_guard.subslice(canary_bytes, total_c_span).unwrap();
+            let ws_dev = arena.alloc_aligned(ws_bytes).unwrap();
+            let bias_dev = if ep.has_bias() {
+                let s = arena.alloc_aligned(bias_vals.len() * 4).unwrap();
+                unsafe {
+                    arena
+                        .copy_htod_async(s, f32_as_bytes(&bias_vals), ctx.compute_stream())
+                        .unwrap();
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let guard_init = vec![canary_byte; canary_bytes * 2 + total_c_span];
+            arena
+                .memset_u8_async(ws_dev, 0xFF, ctx.compute_stream())
+                .unwrap();
+            unsafe {
+                arena
+                    .copy_htod_async(a_dev, f32_as_bytes(&a_all), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(b_dev, &b_all_bytes, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(c_guard, &guard_init, ctx.compute_stream())
+                    .unwrap();
+            }
+
+            let args = GemmQ4LaunchArgs {
+                a: a_dev,
+                b_q4: b_dev,
+                c: c_dev,
+                bias: bias_dev,
+                m,
+                n,
+                k,
+                batch,
+                batch_stride_a_bytes: (mat_a_elems * 4) as u64,
+                batch_stride_b_bytes: b_stride as u64,
+                batch_stride_c_bytes: bs_c as u64,
+            };
+            kernel
+                .launch_with_split_k(&arena, ctx.compute_stream(), &args, sk, Some(ws_dev))
+                .unwrap();
+
+            let mut guard_out = vec![0u8; canary_bytes * 2 + total_c_span];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut guard_out, c_guard, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+
+            assert!(guard_out[..canary_bytes].iter().all(|&b| b == canary_byte));
+            assert!(
+                guard_out[canary_bytes + total_c_span..]
+                    .iter()
+                    .all(|&b| b == canary_byte)
+            );
+            for b in 0..(batch as usize) {
+                let off = canary_bytes + b * bs_c;
+                if b + 1 < batch as usize {
+                    assert!(
+                        guard_out[off + mat_c_bytes..off + bs_c]
+                            .iter()
+                            .all(|&byte| byte == canary_byte),
+                        "q4 splitk ws gap canary corrupted tr={t_rhs} g={gs} ep={ep:?} b={b}"
+                    );
+                }
+                let actual = decode_output_to_f32(
+                    &guard_out[off..off + mat_c_bytes],
+                    vec![m as usize, n as usize],
+                    ep.output_dtype(),
+                );
+                let exp_b = &expected_all[b * mat_c_elems..(b + 1) * mat_c_elems];
+                let stats = compare_f32(&actual, exp_b);
+                assert_epilogue_values(
+                    &format!("q4_splitk_ws(tr={t_rhs},g={gs},ep={ep:?},b={b},{m}x{n}x{k},sk={sk})"),
+                    ep,
+                    &actual,
+                    exp_b,
+                    stats,
+                    true,
+                );
+                agg_ws.record(stats);
+            }
+
+            // Verify ep != None && ws == None cleanly falls back to split_k == 1
+            if ep != EpilogueKind::None {
+                assert_eq!(kernel.select_split_k(128, 4096, 4096, 1, false), 1);
+                assert!(kernel.select_split_k(128, 4096, 4096, 1, true) > 1);
+                kernel
+                    .launch_with_split_k(&arena, ctx.compute_stream(), &args, sk, None)
+                    .unwrap();
+                ctx.compute_stream().synchronize().unwrap();
+            }
+        }
+    }
+
+    println!(
+        "[METRIC] gemm_q4_splitk: atomic_cases={} atomic_max_abs={:.3e} ws_cases={} ws_max_abs={:.3e}",
+        agg_atomic.cases, agg_atomic.max_abs, agg_ws.cases, agg_ws.max_abs
     );
 }
