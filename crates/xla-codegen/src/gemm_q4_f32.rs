@@ -5128,22 +5128,38 @@ fn emit_epilogue(
 
     writeln!(out, "\nEPILOGUE:").unwrap();
     if config.uses_skinny_nt_4k_cta() {
-        // 4-way Split-K-in-CTA 2-step SMEM tree reduction inside smem[0..32768) (strictly below
-        // 43,008 B Stream-K tail): Step 1 (wk=2,3 -> wk=0,1), Step 2 (wk=1 -> wk=0), wk=0 stores.
+        // 4-way Split-K-in-CTA reduce-scatter across ALL 256 threads inside smem[0..32768)
+        // (strictly below 43,008 B Stream-K tail, 0 bank conflicts, 3 barriers):
+        //   Step 1: wk in {0,1} stores hi half (%fc32..63) -> slot(wk), wk in {2,3} stores lo half
+        //           (%fc0..31) -> slot(wk); each wk reads exclusive slot(wk^2) into %fc0..31.
+        //   Step 2: even wk stores %fc16..31 -> exclusive slot(wk^2)[0..15] (0 extra barrier!);
+        //           odd wk stores %fc0..15 -> slot(wk^2)[0..15] & shifts %fc16..31 -> %fc0..15;
+        //           each wk reads slot(wk^3)[0..15] -> 16 final reduced outputs in %fc0..15!
         writeln!(out, "    bar.sync 0;").unwrap();
         writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
         writeln!(out, "    shr.u32 %r_t1, %r_t0, 6;").unwrap(); // wk in 0..3
         writeln!(out, "    and.b32 %r_t2, %r_t0, 63;").unwrap(); // local_t in 0..63
         writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
-        writeln!(out, "    and.b32 %r_t3, %r_t1, 1;").unwrap(); // half_k = wk & 1
-        writeln!(out, "    shl.b32 %r_t3, %r_t3, 14;").unwrap(); // half_k * 16384
         writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
-        writeln!(out, "    cvt.u32.u64 %r_sw_addr, %rd_tmp;").unwrap();
-        writeln!(out, "    add.u32 %r_sw_addr, %r_sw_addr, %r_t2;").unwrap();
-        writeln!(out, "    add.u32 %r_sw_addr, %r_sw_addr, %r_t3;").unwrap();
+        writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_smem_base, %r_t2;").unwrap();
+
+        writeln!(out, "    shl.b32 %r_t3, %r_t1, 13;").unwrap(); // wk * 8192
+        writeln!(out, "    add.u32 %r_sw_addr, %r_t2, %r_t3;").unwrap();
         writeln!(out, "    setp.ge.u32 %p0, %r_t1, 2;").unwrap();
-        writeln!(out, "    @!%p0 bra SK_WG4_S1_SYNC;").unwrap();
-        for c in 0..(tm * tn) {
+        writeln!(out, "    @%p0 bra SK_WG4_S1W_HI;").unwrap();
+        for c in 0..32u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_sw_addr + {}], %fc{};",
+                c * 256,
+                32 + c
+            )
+            .unwrap();
+        }
+        writeln!(out, "    bra SK_WG4_S1_SYNC;").unwrap();
+        writeln!(out, "SK_WG4_S1W_HI:").unwrap();
+        for c in 0..32u32 {
             writeln!(
                 out,
                 "    st.shared.f32 [%r_sw_addr + {}], %fc{c};",
@@ -5153,9 +5169,12 @@ fn emit_epilogue(
         }
         writeln!(out, "SK_WG4_S1_SYNC:").unwrap();
         writeln!(out, "    bar.sync 0;").unwrap();
-        writeln!(out, "    @%p0 bra SK_WG4_S2_SYNC;").unwrap();
-        writeln!(out, "    setp.eq.u32 %p1, %r_t1, 1;").unwrap();
-        for c in 0..(tm * tn) {
+
+        writeln!(out, "    xor.b32 %r_t3, %r_t1, 2;").unwrap();
+        writeln!(out, "    shl.b32 %r_t3, %r_t3, 13;").unwrap(); // (wk ^ 2) * 8192
+        writeln!(out, "    add.u32 %r_sw_addr, %r_t2, %r_t3;").unwrap();
+        writeln!(out, "    @%p0 bra SK_WG4_S1R_HI;").unwrap();
+        for c in 0..32u32 {
             writeln!(
                 out,
                 "    ld.shared.f32 %f_ep0, [%r_sw_addr + {}];",
@@ -5163,19 +5182,49 @@ fn emit_epilogue(
             )
             .unwrap();
             writeln!(out, "    add.rn.f32 %fc{c}, %fc{c}, %f_ep0;").unwrap();
+        }
+        writeln!(out, "    bra SK_WG4_S2W;").unwrap();
+        writeln!(out, "SK_WG4_S1R_HI:").unwrap();
+        for c in 0..32u32 {
             writeln!(
                 out,
-                "    @%p1 st.shared.f32 [%r_sw_addr + {}], %fc{c};",
+                "    ld.shared.f32 %f_ep0, [%r_sw_addr + {}];",
                 c * 256
             )
             .unwrap();
+            writeln!(out, "    add.rn.f32 %fc{c}, %fc{}, %f_ep0;", 32 + c).unwrap();
+        }
+        writeln!(out, "SK_WG4_S2W:").unwrap();
+        writeln!(out, "    and.b32 %r_t3, %r_t1, 1;").unwrap();
+        writeln!(out, "    setp.ne.u32 %p1, %r_t3, 0;").unwrap();
+        writeln!(out, "    @%p1 bra SK_WG4_S2W_ODD;").unwrap();
+        for c in 0..16u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_sw_addr + {}], %fc{};",
+                c * 256,
+                16 + c
+            )
+            .unwrap();
+        }
+        writeln!(out, "    bra SK_WG4_S2_SYNC;").unwrap();
+        writeln!(out, "SK_WG4_S2W_ODD:").unwrap();
+        for c in 0..16u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_sw_addr + {}], %fc{c};",
+                c * 256
+            )
+            .unwrap();
+            writeln!(out, "    mov.f32 %fc{c}, %fc{};", 16 + c).unwrap();
         }
         writeln!(out, "SK_WG4_S2_SYNC:").unwrap();
         writeln!(out, "    bar.sync 0;").unwrap();
-        writeln!(out, "    setp.ne.u32 %p0, %r_t1, 0;").unwrap();
-        writeln!(out, "    @%p0 bra SK_WG_RED_DONE;").unwrap();
-        writeln!(out, "    add.u32 %r_sw_addr, %r_sw_addr, 16384;").unwrap();
-        for c in 0..(tm * tn) {
+
+        writeln!(out, "    xor.b32 %r_t3, %r_t1, 3;").unwrap();
+        writeln!(out, "    shl.b32 %r_t3, %r_t3, 13;").unwrap(); // (wk ^ 3) * 8192
+        writeln!(out, "    add.u32 %r_sw_addr, %r_t2, %r_t3;").unwrap();
+        for c in 0..16u32 {
             writeln!(
                 out,
                 "    ld.shared.f32 %f_ep0, [%r_sw_addr + {}];",
@@ -5185,20 +5234,35 @@ fn emit_epilogue(
             writeln!(out, "    add.rn.f32 %fc{c}, %fc{c}, %f_ep0;").unwrap();
         }
     } else if config.uses_skinny_nn_2k_cta() {
-        // 2-way Split-K-in-CTA epilogue reduction: warp-group 1 (tid >= 64) writes its 64 accumulators
-        // into smem[0..16384) (bank-conflict-free, strictly below Stream-K tail at 21504), then
-        // warp-group 0 (tid < 64) adds them and executes the epilogue store.
+        // 2-way Split-K-in-CTA reduce-scatter across ALL 128 threads inside smem[0..16384)
+        // (strictly below 21,504 B Stream-K tail, 0 bank conflicts, 2 barriers):
+        //   wk=0 stores %fc32..63 -> slot(0), wk=1 stores %fc0..31 -> slot(1);
+        //   each wk reads slot(wk^1) -> 32 final reduced outputs in %fc0..31!
         writeln!(out, "    bar.sync 0;").unwrap();
         writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
-        writeln!(out, "    shr.u32 %r_t1, %r_t0, 6;").unwrap();
-        writeln!(out, "    setp.ne.u32 %p0, %r_t1, 0;").unwrap();
-        writeln!(out, "    and.b32 %r_t2, %r_t0, 63;").unwrap();
+        writeln!(out, "    shr.u32 %r_t1, %r_t0, 6;").unwrap(); // wk in 0..1
+        writeln!(out, "    and.b32 %r_t2, %r_t0, 63;").unwrap(); // local_t in 0..63
         writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
         writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
-        writeln!(out, "    cvt.u32.u64 %r_sw_addr, %rd_tmp;").unwrap();
-        writeln!(out, "    add.u32 %r_sw_addr, %r_sw_addr, %r_t2;").unwrap();
-        writeln!(out, "    @!%p0 bra SK_WG_RED_SYNC;").unwrap();
-        for c in 0..(tm * tn) {
+        writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_smem_base, %r_t2;").unwrap();
+
+        writeln!(out, "    shl.b32 %r_t3, %r_t1, 13;").unwrap(); // wk * 8192
+        writeln!(out, "    add.u32 %r_sw_addr, %r_t2, %r_t3;").unwrap();
+        writeln!(out, "    setp.ne.u32 %p0, %r_t1, 0;").unwrap();
+        writeln!(out, "    @%p0 bra SK_WG2_W_HI;").unwrap();
+        for c in 0..32u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_sw_addr + {}], %fc{};",
+                c * 256,
+                32 + c
+            )
+            .unwrap();
+        }
+        writeln!(out, "    bra SK_WG2_SYNC;").unwrap();
+        writeln!(out, "SK_WG2_W_HI:").unwrap();
+        for c in 0..32u32 {
             writeln!(
                 out,
                 "    st.shared.f32 [%r_sw_addr + {}], %fc{c};",
@@ -5206,10 +5270,14 @@ fn emit_epilogue(
             )
             .unwrap();
         }
-        writeln!(out, "SK_WG_RED_SYNC:").unwrap();
+        writeln!(out, "SK_WG2_SYNC:").unwrap();
         writeln!(out, "    bar.sync 0;").unwrap();
-        writeln!(out, "    @%p0 bra SK_WG_RED_DONE;").unwrap();
-        for c in 0..(tm * tn) {
+
+        writeln!(out, "    xor.b32 %r_t3, %r_t1, 1;").unwrap();
+        writeln!(out, "    shl.b32 %r_t3, %r_t3, 13;").unwrap(); // (wk ^ 1) * 8192
+        writeln!(out, "    add.u32 %r_sw_addr, %r_t2, %r_t3;").unwrap();
+        writeln!(out, "    @%p0 bra SK_WG2_R_HI;").unwrap();
+        for c in 0..32u32 {
             writeln!(
                 out,
                 "    ld.shared.f32 %f_ep0, [%r_sw_addr + {}];",
@@ -5218,6 +5286,18 @@ fn emit_epilogue(
             .unwrap();
             writeln!(out, "    add.rn.f32 %fc{c}, %fc{c}, %f_ep0;").unwrap();
         }
+        writeln!(out, "    bra SK_WG2_DONE;").unwrap();
+        writeln!(out, "SK_WG2_R_HI:").unwrap();
+        for c in 0..32u32 {
+            writeln!(
+                out,
+                "    ld.shared.f32 %f_ep0, [%r_sw_addr + {}];",
+                c * 256
+            )
+            .unwrap();
+            writeln!(out, "    add.rn.f32 %fc{c}, %fc{}, %f_ep0;", 32 + c).unwrap();
+        }
+        writeln!(out, "SK_WG2_DONE:").unwrap();
     }
     writeln!(out, "    ld.param.u64 %rd_c, [param_c];").unwrap();
     if has_bias {
@@ -5266,7 +5346,35 @@ fn emit_epilogue(
     }
     emit_thread_tile_coords(out, config);
 
-    if use_warp_tile {
+    if config.uses_skinny_nt_4k_cta() {
+        // 4-way reduce-scatter: base_m = bm + lm * 4 + (wk >> 1) * 16 + (wk & 1) * 2 (2 rows/thread)
+        writeln!(out, "    shr.u32 %r_t2, %r_tid, 6;").unwrap();
+        writeln!(out, "    shr.u32 %r_t0, %r_t2, 1;").unwrap();
+        writeln!(out, "    shl.b32 %r_t0, %r_t0, 4;").unwrap();
+        writeln!(out, "    and.b32 %r_t3, %r_t2, 1;").unwrap();
+        writeln!(out, "    shl.b32 %r_t3, %r_t3, 1;").unwrap();
+        writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t3;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_lm, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_t4, %r_bm, %r_t0;").unwrap();
+        writeln!(out, "    add.u32 %r_t4, %r_t4, %r_t1;").unwrap();
+        // base_n = bn + warp_n * 64 + lane_n * 4
+        writeln!(out, "    shl.b32 %r_t0, %r_wn, 6;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_ln, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_t5, %r_bn, %r_t0;").unwrap();
+        writeln!(out, "    add.u32 %r_t5, %r_t5, %r_t1;").unwrap();
+    } else if config.uses_skinny_nn_2k_cta() {
+        // 2-way reduce-scatter: base_m = bm + lm * 4 + wk * 16 (4 rows/thread)
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 6;").unwrap();
+        writeln!(out, "    shl.b32 %r_t0, %r_t0, 4;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_lm, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_t4, %r_bm, %r_t0;").unwrap();
+        writeln!(out, "    add.u32 %r_t4, %r_t4, %r_t1;").unwrap();
+        // base_n = bn + warp_n * 64 + lane_n * 4
+        writeln!(out, "    shl.b32 %r_t0, %r_wn, 6;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_ln, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_t5, %r_bn, %r_t0;").unwrap();
+        writeln!(out, "    add.u32 %r_t5, %r_t5, %r_t1;").unwrap();
+    } else if use_warp_tile {
         // base_m = bm + warp_m * 32 + lane_m * 4
         writeln!(out, "    shl.b32 %r_t0, %r_wm, 5;").unwrap();
         writeln!(out, "    shl.b32 %r_t1, %r_lm, 2;").unwrap();
@@ -5299,8 +5407,17 @@ fn emit_epilogue(
         }
     }
 
-    for i in 0..tm {
-        let row_off = if use_warp_tile {
+    let ep_rows = if config.uses_skinny_nt_4k_cta() {
+        2u32
+    } else if config.uses_skinny_nn_2k_cta() {
+        4u32
+    } else {
+        tm
+    };
+    for i in 0..ep_rows {
+        let row_off = if config.uses_skinny_splitk_cta() {
+            i
+        } else if use_warp_tile {
             (i / 4) * 16 + (i % 4)
         } else {
             i
@@ -5341,9 +5458,6 @@ fn emit_epilogue(
             writeln!(out, "EP_SKIP_{i}_{j}:").unwrap();
         }
         writeln!(out, "EP_ROW_DONE_{i}:").unwrap();
-    }
-    if config.uses_skinny_splitk_cta() {
-        writeln!(out, "SK_WG_RED_DONE:").unwrap();
     }
     if stream_k {
         writeln!(out, "    bar.sync 0;").unwrap();
