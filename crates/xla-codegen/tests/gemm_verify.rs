@@ -2139,9 +2139,10 @@ fn verify_sm52_ptx_jit_all_variants() {
                         );
                     }
                     // Verify Q4 Split-K Pass-1 (Large & Skinny) + Pass-2 reduce
+                    let expected_skinny_ctas = if t_rhs { 2u32 } else { 4u32 };
                     for (sk_var, reg_cap, min_ctas) in [
                         (GemmQ4Variant::Large, 128u32, 2u32),
-                        (GemmQ4Variant::Skinny, 128u32, 4u32),
+                        (GemmQ4Variant::Skinny, 128u32, expected_skinny_ctas),
                     ] {
                         let (sk_st, sk_t, sk_sm) = kernel.variant_splitk_jit_stats(sk_var);
                         let sk_regs = sk_st.registers.unwrap_or(0);
@@ -3489,11 +3490,15 @@ fn verify_gemm_q4_streamk_full_split_odd_batched_and_canaries() {
         (true, 128, 896, 896, 512),  // NT g128: 49 tiles (40 DP + 9 SK)
         (true, 128, 128, 256, 512),  // NT g128: pure SK (2 tiles < 40 CTAs)
         (true, 32, 128, 256, 19),    // NT g32: K < chunk_k (k_chunks=1, total_work=2 < 40)
+        (true, 16, 128, 256, 48),    // NT g16: BK=16 fast path (K = 3 * 16)
         (true, 128, 128, 256, 65),   // NT g128: K < chunk_k
         (true, 6, 131, 137, 97),     // NT non-pow2 g6 odd
         (true, 2, 129, 131, 35),     // NT tiny g2 odd
         (false, 32, 896, 896, 256),  // NN g32: 49 tiles (40 DP + 9 SK)
         (false, 32, 899, 896, 133),  // NN g32: fast + K-tail with 64 tiles
+        (false, 32, 128, 256, 48),   // NN g32: BK=16 fast path (K = 3 * 16)
+        (false, 16, 131, 256, 80),   // NN g16: BK=16 fast path + odd M
+        (false, 8, 128, 256, 48),    // NN g8: BK=16 fast path (K = 3 * 16)
         (false, 128, 896, 896, 512), // NN g128: 49 tiles (40 DP + 9 SK)
         (false, 128, 128, 256, 512), // NN g128: pure SK
         (false, 32, 128, 256, 19),   // NN g32: K < chunk_k
@@ -3747,7 +3752,7 @@ fn verify_gemm_q4_skinny_streamk_odd_batched_canaries_and_sm52() {
     let mut agg_2d = AggStats::default();
     let mut agg_batched = AggStats::default();
 
-    // 1. Verify sm_52 & sm_61 JIT limits for Skinny Stream-K (NN 4-warp 25% occ & NT 2-warp 4 CTAs/SM)
+    // 1. Verify sm_52 & sm_61 JIT limits for Skinny Stream-K (NN 4-warp 4 CTAs/SM & NT 8-warp 2 CTAs/SM, both 25% occ)
     for &t_rhs in &[true, false] {
         for &gs in &[32u32, 128u32] {
             for &target in &[TargetArch::Sm52, TargetArch::Sm61] {
@@ -3770,16 +3775,16 @@ fn verify_gemm_q4_skinny_streamk_odd_batched_canaries_and_sm52() {
                 );
                 assert_eq!(spills, 0);
                 assert_eq!(stack, 0);
+                let expected_ctas = if t_rhs { 2u32 } else { 4u32 };
+                let expected_threads = if t_rhs { 256u32 } else { 128u32 };
+                let expected_smem = if t_rhs { 43_072u32 } else { 21_568u32 };
                 assert_eq!(
-                    occ.active_blocks_per_sm, 4,
-                    "q4 skinny_streamk {target} tr={t_rhs} g={gs} lost 4 CTAs/SM ({occ:?})"
+                    occ.active_blocks_per_sm, expected_ctas,
+                    "q4 skinny_streamk {target} tr={t_rhs} g={gs} lost {expected_ctas} CTAs/SM ({occ:?})"
                 );
-                if !t_rhs {
-                    assert_eq!(threads, 128);
-                    assert!((occ.percent() - 25.0).abs() < 1e-3);
-                } else {
-                    assert_eq!(threads, 64);
-                }
+                assert_eq!(threads, expected_threads);
+                assert_eq!(smem, expected_smem);
+                assert!((occ.percent() - 25.0).abs() < 1e-3);
                 let zst = k_jit
                     .skinny_streamk_zero_jit_stats()
                     .expect("skinny_streamk_zero compiled");
@@ -3789,9 +3794,14 @@ fn verify_gemm_q4_skinny_streamk_odd_batched_canaries_and_sm52() {
                 );
                 assert_eq!(zst.stack_frame_bytes.unwrap_or(0), 0);
                 if target == TargetArch::Sm61 {
-                    assert_eq!(k_jit.uses_stream_k(32, 4096, 4096, 1, false), !t_rhs);
-                    assert_eq!(k_jit.uses_stream_k(64, 4096, 4096, 1, false), !t_rhs);
+                    assert!(k_jit.uses_stream_k(32, 4096, 4096, 1, false));
+                    assert!(k_jit.uses_stream_k(64, 4096, 4096, 1, false));
                     assert!(!k_jit.uses_stream_k(32, 4096, 4096, 1, true));
+                    if t_rhs {
+                        // Batched and non-multiple-of-gs fall back cleanly to DP/Split-K
+                        assert!(!k_jit.uses_stream_k(32, 4096, 4096, 2, false));
+                        assert!(!k_jit.uses_stream_k(32, 4096, 1025, 1, false));
+                    }
                 }
             }
         }
@@ -3812,13 +3822,15 @@ fn verify_gemm_q4_skinny_streamk_odd_batched_canaries_and_sm52() {
         (false, 6, 37, 53, 55),     // NN non-pow2 g6 odd fallback
         (false, 2, 29, 67, 35),     // NN tiny g2 odd fallback
         (false, 32, 32, 128, 0),    // NN K == 0
-        (true, 32, 32, 512, 256),   // NT g32 v4-scale fast
+        (true, 32, 32, 512, 256),   // NT g32 8-warp 4-way Split-K-in-CTA fast
         (true, 32, 64, 512, 256),   // NT g32 2 M-tiles
-        (true, 32, 13, 37, 64),     // NT g32 N<128, K < 128 fallback
+        (true, 32, 32, 512, 16),    // NT g32 K < 32 tail
+        (true, 32, 13, 37, 64),     // NT g32 N<128, K=64 fast
         (true, 32, 31, 131, 133),   // NT g32 odd M/N/K fallback
         (true, 128, 32, 512, 512),  // NT g128 aligned fast
+        (true, 128, 32, 512, 1024), // NT g128 chunk_k=32 splits mid-group (kstart % 128 != 0)
         (true, 128, 33, 259, 65),   // NT g128 K < chunk_k
-        (true, 16, 32, 256, 128),   // NT g16 fast
+        (true, 16, 32, 256, 128),   // NT g16 fallback
         (true, 6, 37, 53, 55),      // NT non-pow2 g6 odd fallback
         (true, 2, 29, 67, 35),      // NT tiny g2 odd fallback
         (true, 32, 32, 128, 0),     // NT K == 0
