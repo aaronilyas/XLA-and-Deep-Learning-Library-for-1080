@@ -389,10 +389,11 @@ pub(crate) struct StreamKPlan {
 }
 
 impl StreamKPlan {
-    /// Computes the Hybrid DP + Stream-K launch plan for `(m, n, k)` with tile `(bm, bn)` and
-    /// K-chunk granularity `chunk_k` on a GPU with `sm_count` SMs. Returns `None` if `k == 0`
-    /// or `sk_total_work` overflows `u32`.
+    /// Computes the Hybrid DP + Stream-K launch plan for `(m, n, k)` with tile `(bm, bn)`,
+    /// K-chunk granularity `chunk_k`, `sm_count` SMs, and `ctas_per_sm` resident persistent CTAs/SM.
+    /// Returns `None` if `k == 0` or `sk_total_work` overflows `u32`.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn compute(
         m: u32,
         n: u32,
@@ -401,6 +402,7 @@ impl StreamKPlan {
         bn: u32,
         chunk_k: u32,
         sm_count: u32,
+        ctas_per_sm: u32,
     ) -> Option<Self> {
         if m == 0 || n == 0 || k == 0 || bm == 0 || bn == 0 || chunk_k == 0 {
             return None;
@@ -409,7 +411,7 @@ impl StreamKPlan {
         let grid_n = n.div_ceil(bn);
         let total_tiles = u32::try_from(u64::from(grid_m) * u64::from(grid_n)).ok()?;
         let k_chunks = k.div_ceil(chunk_k);
-        let max_ctas = sm_count.max(1).saturating_mul(2);
+        let max_ctas = sm_count.max(1).saturating_mul(ctas_per_sm.max(1));
 
         let (dp_tiles, sk_tiles, num_ctas) = if total_tiles >= max_ctas {
             let dp = (total_tiles / max_ctas) * max_ctas;

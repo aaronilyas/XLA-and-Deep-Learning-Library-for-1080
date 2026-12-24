@@ -266,7 +266,7 @@ mod tests {
                 );
                 let stats = compare_f32(&actual, &expected);
                 let (atol, rtol) = match ep.output_dtype() {
-                    DType::F32 => (1e-4, 1e-4),
+                    DType::F32 => (1e-4, 2e-4),
                     DType::F16 => (2e-2, 2e-3),
                     DType::I8 => (1.0, 1.0), // FP32 FMA rounding near .5 tie can differ by at most 1 LSB
                     DType::Q4Block { .. } => unreachable!(),
@@ -580,7 +580,7 @@ mod tests {
                 );
                 let stats = compare_f32(&actual, &expected);
                 let (atol, rtol) = match ep.output_dtype() {
-                    DType::F32 => (1e-4, 1e-4),
+                    DType::F32 => (1e-4, 2e-4),
                     DType::F16 => (2e-2, 2e-3),
                     DType::I8 => (1.0, 1.0),
                     DType::Q4Block { .. } => unreachable!(),

@@ -36,7 +36,7 @@ const SWIZZLE_GROUP_M: u32 = 8;
 
 /// Maximum `M` dispatched to the dedicated NT/NN small-batch kernel (`2 <= M <= 8`).
 const GEMV_BATCH_MAX_M: u32 = 8;
-/// Maximum `M` dispatched to the skinny-M `32x128x16` tiled Q4 GEMM kernel.
+/// Maximum `M` dispatched to the skinny-M `32x256x16` tiled Q4 GEMM kernel.
 const SKINNY_MAX_M: u32 = 64;
 
 /// Dedicated `M == 1` NT Q4 GEMV (`8` warps = `256` threads, `1` col/warp = `8` cols/CTA,
@@ -244,6 +244,47 @@ const fn should_use_q4_stream_k(
     total_tiles * k_chunks >= wave_ctas * 16
 }
 
+/// Decides whether Persistent Stream-K (`grid = (min(sm_count*ctas_per_sm, total_work), 1, batch)`)
+/// should run for `gemm_q4_f32` `Skinny` (`32x128x8`, 2-warp double-buf `TM=8,TN=8`, 8 CTAs/SM = 25% occ).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+const fn should_use_q4_skinny_stream_k(
+    epilogue: EpilogueKind,
+    has_workspace: bool,
+    sm_count: u32,
+    ctas_per_sm: u32,
+    bm: u32,
+    bn: u32,
+    chunk_k: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+) -> bool {
+    if has_workspace
+        || !matches!(epilogue, EpilogueKind::None)
+        || m <= GEMV_BATCH_MAX_M
+        || m > SKINNY_MAX_M
+        || n < bn
+        || k < 1024
+        || batch == 0
+    {
+        return false;
+    }
+    let grid_m = m.div_ceil(bm);
+    let grid_n = n.div_ceil(bn);
+    let total_tiles = (grid_m as u64) * (grid_n as u64);
+    let wave_ctas = (sm_count as u64) * (ctas_per_sm as u64);
+    if total_tiles == 0 || wave_ctas == 0 || total_tiles > 256 {
+        return false;
+    }
+    if total_tiles >= wave_ctas && total_tiles.is_multiple_of(wave_ctas) {
+        return false;
+    }
+    let k_chunks = k.div_ceil(chunk_k) as u64;
+    total_tiles * k_chunks >= wave_ctas * 4
+}
+
 /// Active internal kernel variant dispatched by [`GemmQ4Kernel::launch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmQ4Variant {
@@ -251,8 +292,8 @@ pub enum GemmQ4Variant {
     Gemv,
     /// Dedicated `2 <= M <= 8` batched Q4 GEMV kernel (small-batch decode / speculative decode).
     GemvBatch,
-    /// Skinny-M tiled `32x128x16` (`8x8` 2-warp double-buffered cooperative `lop3` dequant,
-    /// `64` threads, `21,504 B` / `23,552 B` SMEM) kernel for small `M <= 64`.
+    /// Skinny-M tiled `32x256x16` (`8x8` 4-warp single-buffered cooperative `lop3` dequant,
+    /// `128` threads, `18,944 B` / `19,968 B` SMEM -> `4 CTAs/SM = 25%` occ) kernel for `M = 9..=64`.
     Skinny,
     /// Full compute-bound `128x128x16` (`8x8` warp-tiled, `256` threads) kernel for large `M`.
     Large,
@@ -348,7 +389,11 @@ impl GemmQ4Config {
 
     #[inline]
     pub const fn num_threads(&self) -> u32 {
-        self.threads_m() * self.threads_n()
+        if self.uses_skinny_splitk_cta() {
+            2 * self.threads_m() * self.threads_n()
+        } else {
+            self.threads_m() * self.threads_n()
+        }
     }
 
     #[inline]
@@ -448,12 +493,14 @@ impl GemmQ4Config {
             + self.brem_stage_bytes()
     }
 
-    /// Total shared memory bytes required by this kernel (double-buffered fast path when
-    /// enabled, plus `2,048 B` NT `g=32` scale cache for 2-warp `32x128x16` Skinny -> `4 CTAs/SM`,
-    /// or single-buffered fallback stage otherwise).
+    /// Total shared memory bytes required by this kernel (double-buffered `21,504 B` for 4-warp
+    /// Split-K-in-CTA `32x128x16` NN Skinny -> `4 CTAs/SM = 25%` occ, `21,504 B` / `23,552 B`
+    /// (`+2,048 B` `v4.f32` scale cache for `g32`) for 2-warp `32x128x16` NT Skinny -> `4 CTAs/SM`,
+    /// double-buffered `33,792 B` for `128x128x16` Large, or single-buffered fallback stage, at
+    /// least `16,384 B` for NN Skinny epilogue reduction).
     #[inline]
     pub const fn smem_bytes(&self) -> u32 {
-        if self.supports_fast_path() {
+        let base = if self.supports_fast_path() {
             let sc_cache = if self.uses_skinny_nt_g32_v4_scales() {
                 2048u32
             } else {
@@ -468,6 +515,11 @@ impl GemmQ4Config {
             }
         } else {
             self.fallback_stage_bytes()
+        };
+        if self.uses_skinny_splitk_cta() && base < 16_384 {
+            16_384
+        } else {
+            base
         }
     }
 
@@ -477,7 +529,9 @@ impl GemmQ4Config {
         self.bm == 128 && self.bn == 128 && self.tm == 8 && self.tn == 8
     }
 
-    /// Whether this config is the 2-warp skinny-M `32x128x16` (`TM=8, TN=8`, `64` threads) tile.
+    /// Whether this config is the skinny-M `32x128x16` (`TM=8, TN=8`, `4 CTAs/SM`) tile:
+    /// - NN: 4-warp Split-K-in-CTA (`1M x 2N x 2K = 128t`, `21,504 B`, `25.0%` occ)
+    /// - NT: 2-warp (`1M x 2N = 64t`, full `BK=16` = 1024 FMAs/barrier, `21,504–23,552 B`, `4 CTAs/SM`)
     #[inline]
     const fn uses_skinny_tile(&self) -> bool {
         self.bm == 32
@@ -488,7 +542,19 @@ impl GemmQ4Config {
             && !self.transpose_lhs
     }
 
-    /// Whether this config uses the `8x8` warp-tiled thread layout (`128x128` 8-warp or `32x128` 2-warp).
+    /// True for 4-warp Split-K-in-CTA `32x128x16` NN Skinny (`128` threads, `25.0%` occ).
+    #[inline]
+    const fn uses_skinny_splitk_cta(&self) -> bool {
+        self.uses_skinny_tile() && !self.transpose_rhs
+    }
+
+    /// True for 2-warp `32x128x16` NT Skinny (`64` threads, full `BK=16` per warp, `4 CTAs/SM`).
+    #[inline]
+    const fn uses_skinny_nt_2warp(&self) -> bool {
+        self.uses_skinny_tile() && self.transpose_rhs
+    }
+
+    /// Whether this config uses the `8x8` warp-tiled thread layout (`128x128` or `32x128`).
     #[inline]
     const fn uses_8x8_warp_layout(&self) -> bool {
         self.uses_warp_tile() || self.uses_skinny_tile()
@@ -505,34 +571,34 @@ impl GemmQ4Config {
             && !self.transpose_lhs
     }
 
-    /// True if NT can use the cooperative `lop3.b32` dequant-to-SMEM fast path
-    /// (`128x128x16`, 2-warp skinny `32x128x16`, or tiny-M `8x64x16`).
+    /// True if NT can use the cooperative `lop3.b32` dequant-to-SMEM fast path (`gs % 16 == 0`).
     #[inline]
     const fn supports_nt_fast_path(&self) -> bool {
-        (self.uses_warp_tile() || self.uses_skinny_tile() || self.uses_tiny_m_tile())
-            && self.transpose_rhs
+        self.transpose_rhs
             && self.bk == 16
             && self.group_size >= 16
             && self.group_size.is_multiple_of(16)
+            && (self.uses_warp_tile() || self.uses_skinny_tile() || self.uses_tiny_m_tile())
     }
 
     /// True if NN can use the cooperative `lop3.b32` dequant-to-SMEM fast path
-    /// (`128x128x16`, 2-warp skinny `32x128x16`, or tiny-M `8x64x16`, power-of-two `group_size >= 8`).
+    /// (`128x128x16`, 4-warp `32x128x16` Skinny, or tiny-M `8x64x16` with pow2 `gs >= 8`).
     #[inline]
     const fn supports_nn_fast_path(&self) -> bool {
-        (self.uses_warp_tile() || self.uses_skinny_tile() || self.uses_tiny_m_tile())
-            && !self.transpose_rhs
+        !self.transpose_rhs
             && self.bk == 16
             && self.group_size >= 8
             && self.group_size.is_power_of_two()
+            && (self.uses_warp_tile() || self.uses_skinny_tile() || self.uses_tiny_m_tile())
     }
 
-    /// True if 2-warp skinny `32x128x16` NT `g32` uses `v4.f32` scale caching (loads 4 scales per
-    /// column once every 8 `BK=16` tiles = 128 K-elements to eliminate strided scale L2 thrashing).
+    /// True if 2-warp `32x128x16` NT `g32` uses `v4.f32` scale caching (`2,048 B` SMEM: 64 threads
+    /// x 2 columns x 4 scales = 128 K-elements loaded once every 8 `BK=16` tiles).
     #[inline]
     const fn uses_skinny_nt_g32_v4_scales(&self) -> bool {
-        self.uses_skinny_tile() && self.transpose_rhs && self.group_size == 32 && self.bk == 16
+        self.uses_skinny_nt_2warp() && self.group_size == 32 && self.bk == 16
     }
+
     /// True if either NT or NN cooperative dequant-to-SMEM fast path is enabled.
     #[inline]
     const fn supports_fast_path(&self) -> bool {
@@ -546,6 +612,17 @@ impl GemmQ4Config {
             128
         } else {
             lcm_u32(self.bk, self.group_size)
+        }
+    }
+
+    /// Persistent Stream-K K-chunk granularity (fine `BK=16` for Skinny NN, `splitk_chunk_k` for
+    /// Skinny NT so `kend` always aligns to scale/v4 boundaries).
+    #[inline]
+    const fn streamk_chunk_k(&self) -> u32 {
+        if self.uses_skinny_splitk_cta() {
+            self.bk
+        } else {
+            self.splitk_chunk_k()
         }
     }
 
@@ -580,8 +657,8 @@ impl GemmQ4Config {
         }
     }
 
-    /// Returns the 2-warp skinny-M `32x128x16` (`8x8`, `64` threads, double-buffered `21,504 B`
-    /// SMEM -> `4 CTAs/SM`) companion config.
+    /// Returns the 4-warp Split-K-in-CTA skinny-M `32x128x16` (`1M x 2N x 2K` warps, `TM=8, TN=8`,
+    /// `128` threads, double-buffered `21,504 B` SMEM -> `4 CTAs/SM = 25%` occ) companion config.
     #[inline]
     pub const fn skinny_config(&self) -> Self {
         Self {
@@ -597,6 +674,12 @@ impl GemmQ4Config {
             target: self.target,
             max_registers: self.max_registers,
         }
+    }
+
+    /// Persistent Stream-K CTAs/SM for `Skinny` (`32x128x16` 4-warp): `4 CTAs/SM = 80` CTAs (`25.0%` occ).
+    #[inline]
+    const fn skinny_streamk_ctas_per_sm(&self) -> u32 {
+        4
     }
 
     /// Deterministic PTX entry-point symbol name.
@@ -755,6 +838,8 @@ pub struct GemmQ4Kernel {
     large_streamk: Option<CompiledSubKernel>,
     streamk_zero: Option<StreamKZeroSplitsKernel>,
     skinny_sk: Option<CompiledSubKernel>,
+    skinny_streamk: Option<CompiledSubKernel>,
+    skinny_streamk_zero: Option<StreamKZeroSplitsKernel>,
     splitk_reduce: SplitKReduceKernel,
 }
 
@@ -806,37 +891,61 @@ impl GemmQ4Kernel {
                 (None, None)
             };
 
-        let (skinny, skinny_sk) = if !config.transpose_lhs && config.uses_warp_tile() {
-            let s_cfg = config.skinny_config();
-            if s_cfg.validate().is_ok() {
-                let s_ptx = emit_gemm_q4_f32_ptx(&s_cfg)?;
-                let s_mod = PtxModule::load(ctx, &s_ptx, s_cfg.max_registers)?;
-                let s_kern = s_mod.kernel(&s_cfg.kernel_name())?;
-                let s_sub = CompiledSubKernel {
-                    kernel: s_kern,
-                    num_threads: s_cfg.num_threads(),
-                    smem_bytes: s_cfg.smem_bytes(),
-                    bm: s_cfg.bm,
-                    bn: s_cfg.bn,
-                };
-                let s_sk_cfg = sk_base_cfg.skinny_config();
-                let s_sk_ptx = emit_gemm_q4_f32_ptx_impl(&s_sk_cfg, true, false)?;
-                let s_sk_mod = PtxModule::load(ctx, &s_sk_ptx, s_sk_cfg.max_registers)?;
-                let s_sk_kern = s_sk_mod.kernel(&s_sk_cfg.kernel_name_with_mode(true, false))?;
-                let s_sk_sub = CompiledSubKernel {
-                    kernel: s_sk_kern,
-                    num_threads: s_sk_cfg.num_threads(),
-                    smem_bytes: s_sk_cfg.smem_bytes(),
-                    bm: s_sk_cfg.bm,
-                    bn: s_sk_cfg.bn,
-                };
-                (Some(s_sub), Some(s_sk_sub))
+        let (skinny, skinny_sk, skinny_streamk, skinny_streamk_zero) =
+            if !config.transpose_lhs && config.uses_warp_tile() {
+                let s_cfg = config.skinny_config();
+                if s_cfg.validate().is_ok() {
+                    let s_ptx = emit_gemm_q4_f32_ptx(&s_cfg)?;
+                    let s_mod = PtxModule::load(ctx, &s_ptx, s_cfg.max_registers)?;
+                    let s_kern = s_mod.kernel(&s_cfg.kernel_name())?;
+                    let s_sub = CompiledSubKernel {
+                        kernel: s_kern,
+                        num_threads: s_cfg.num_threads(),
+                        smem_bytes: s_cfg.smem_bytes(),
+                        bm: s_cfg.bm,
+                        bn: s_cfg.bn,
+                    };
+                    let s_sk_cfg = sk_base_cfg.skinny_config();
+                    let s_sk_ptx = emit_gemm_q4_f32_ptx_impl(&s_sk_cfg, true, false)?;
+                    let s_sk_mod = PtxModule::load(ctx, &s_sk_ptx, s_sk_cfg.max_registers)?;
+                    let s_sk_kern = s_sk_mod.kernel(&s_sk_cfg.kernel_name_with_mode(true, false))?;
+                    let s_sk_sub = CompiledSubKernel {
+                        kernel: s_sk_kern,
+                        num_threads: s_sk_cfg.num_threads(),
+                        smem_bytes: s_sk_cfg.smem_bytes(),
+                        bm: s_sk_cfg.bm,
+                        bn: s_sk_cfg.bn,
+                    };
+                    let (s_st, s_zero) = if config.epilogue == EpilogueKind::None {
+                        let s_st_ptx = emit_gemm_q4_f32_ptx_impl(&s_sk_cfg, false, true)?;
+                        let s_st_mod = PtxModule::load(ctx, &s_st_ptx, s_sk_cfg.max_registers)?;
+                        let s_st_kern =
+                            s_st_mod.kernel(&s_sk_cfg.kernel_name_with_mode(false, true))?;
+                        let s_st_sub = CompiledSubKernel {
+                            kernel: s_st_kern,
+                            num_threads: s_sk_cfg.num_threads(),
+                            smem_bytes: align_up(s_sk_cfg.smem_bytes() as usize, 16) as u32
+                                + STREAMK_SMEM_TAIL_BYTES,
+                            bm: s_sk_cfg.bm,
+                            bn: s_sk_cfg.bn,
+                        };
+                        let z = StreamKZeroSplitsKernel::compile(
+                            ctx,
+                            s_sk_cfg.bm,
+                            s_sk_cfg.bn,
+                            config.target,
+                        )?;
+                        (Some(s_st_sub), Some(z))
+                    } else {
+                        (None, None)
+                    };
+                    (Some(s_sub), Some(s_sk_sub), s_st, s_zero)
+                } else {
+                    (None, None, None, None)
+                }
             } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+                (None, None, None, None)
+            };
 
         let tiny_m = if !config.transpose_lhs && config.uses_warp_tile() {
             let t_cfg = config.tiny_m_config();
@@ -937,6 +1046,8 @@ impl GemmQ4Kernel {
             large_streamk,
             streamk_zero,
             skinny_sk,
+            skinny_streamk,
+            skinny_streamk_zero,
             splitk_reduce,
         })
     }
@@ -1083,16 +1194,55 @@ impl GemmQ4Kernel {
             .map(|sub| (sub.kernel.jit_stats(), sub.num_threads, sub.smem_bytes))
     }
 
+    /// Returns `(&JitStats, threads_per_block, smem_bytes)` for the compiled Persistent Stream-K
+    /// `Skinny` (`32x256x16`) kernel (present when `epilogue == EpilogueKind::None` and `!transpose_lhs`).
+    #[inline]
+    pub fn skinny_streamk_jit_stats(&self) -> Option<(&JitStats, u32, u32)> {
+        self.skinny_streamk
+            .as_ref()
+            .map(|sub| (sub.kernel.jit_stats(), sub.num_threads, sub.smem_bytes))
+    }
+
     /// Returns JIT statistics for the companion Stream-K split-tile zeroing kernel.
     #[inline]
     pub fn streamk_zero_jit_stats(&self) -> Option<&JitStats> {
         self.streamk_zero.as_ref().map(|z| z.jit_stats())
     }
 
+    /// Returns JIT statistics for the companion `Skinny` (`32x256`) Stream-K split-tile zeroing kernel.
+    #[inline]
+    pub fn skinny_streamk_zero_jit_stats(&self) -> Option<&JitStats> {
+        self.skinny_streamk_zero.as_ref().map(|z| z.jit_stats())
+    }
+
     /// Returns `true` if [`Self::launch`] / [`Self::launch_with_workspace`] will dispatch
-    /// Persistent Stream-K (`Large` `128x128x16`) for `(m, n, k, batch)`.
+    /// Persistent Stream-K (`Skinny` `32x256x16` or `Large` `128x128x16`) for `(m, n, k, batch)`.
     #[inline]
     pub fn uses_stream_k(&self, m: u32, n: u32, k: u32, batch: u32, has_workspace: bool) -> bool {
+        if m <= SKINNY_MAX_M {
+            // Auto-dispatch Persistent Stream-K (4 CTAs/SM = 80 CTAs) for 4-warp Split-K-in-CTA
+            // NN Skinny (+0.83..+1.20 TF vs Split-K); keep 2-warp NT Skinny on Split-K(sk=5)
+            // (beats Stream-K on NT by avoiding tile-boundary splitting & preserving L2 B-reuse).
+            if !self.config.transpose_rhs {
+                if let Some(ref sub) = self.skinny_streamk {
+                    let s_cfg = self.config.skinny_config();
+                    return should_use_q4_skinny_stream_k(
+                        self.config.epilogue,
+                        has_workspace,
+                        self.sm_count,
+                        s_cfg.skinny_streamk_ctas_per_sm(),
+                        sub.bm,
+                        sub.bn,
+                        s_cfg.streamk_chunk_k(),
+                        m,
+                        n,
+                        k,
+                        batch,
+                    );
+                }
+            }
+            return false;
+        }
         self.large_streamk.is_some()
             && should_use_q4_stream_k(
                 self.config.epilogue,
@@ -1191,6 +1341,11 @@ impl GemmQ4Kernel {
     #[inline]
     pub fn jit_stats_for(&self, m: u32, n: u32, k: u32) -> (&JitStats, u32, u32, GemmQ4Variant) {
         if self.uses_stream_k(m, n, k, 1, false) {
+            if m <= SKINNY_MAX_M {
+                if let Some((stats, threads, smem)) = self.skinny_streamk_jit_stats() {
+                    return (stats, threads, smem, GemmQ4Variant::Skinny);
+                }
+            }
             if let Some((stats, threads, smem)) = self.streamk_jit_stats() {
                 return (stats, threads, smem, GemmQ4Variant::Large);
             }
@@ -1268,8 +1423,9 @@ impl GemmQ4Kernel {
         self.launch_internal(arena, stream, args, Some(sk), splitk_workspace, false)
     }
 
-    /// Launches the `Large` (`128x128x16`) Persistent Stream-K Q4 GEMM kernel explicitly
-    /// (for `EpilogueKind::None`).
+    /// Launches the Persistent Stream-K Q4 GEMM kernel explicitly (`Skinny` `32x256x16` with
+    /// `4 CTAs/SM` when `m <= 64`, or `Large` `128x128x16` with `2 CTAs/SM` when `m > 64`;
+    /// for `EpilogueKind::None`).
     pub fn launch_with_stream_k(
         &self,
         arena: &VramArena,
@@ -1281,12 +1437,27 @@ impl GemmQ4Kernel {
                 "Stream-K only supports EpilogueKind::None".into(),
             ));
         }
-        let (sub, zero_kern) = match (self.large_streamk.as_ref(), self.streamk_zero.as_ref()) {
-            (Some(s), Some(z)) => (s, z),
-            _ => {
-                return Err(CodegenError::InvalidLaunch(
-                    "Stream-K kernel not compiled for this GemmQ4Config".into(),
-                ));
+        let use_skinny = args.m <= SKINNY_MAX_M
+            && self.skinny_streamk.is_some()
+            && self.skinny_streamk_zero.is_some();
+        let (sub, zero_kern, chunk_k, ctas_per_sm) = if use_skinny {
+            let s_cfg = self.config.skinny_config();
+            (
+                self.skinny_streamk.as_ref().expect("skinny_streamk"),
+                self.skinny_streamk_zero
+                    .as_ref()
+                    .expect("skinny_streamk_zero"),
+                s_cfg.streamk_chunk_k(),
+                s_cfg.skinny_streamk_ctas_per_sm(),
+            )
+        } else {
+            match (self.large_streamk.as_ref(), self.streamk_zero.as_ref()) {
+                (Some(s), Some(z)) => (s, z, self.config.splitk_chunk_k(), 2u32),
+                _ => {
+                    return Err(CodegenError::InvalidLaunch(
+                        "Stream-K kernel not compiled for this GemmQ4Config".into(),
+                    ));
+                }
             }
         };
         if args.batch == 0 || args.m == 0 || args.n == 0 {
@@ -1331,7 +1502,6 @@ impl GemmQ4Kernel {
             );
         }
 
-        let chunk_k = self.config.splitk_chunk_k();
         let plan = StreamKPlan::compute(
             args.m,
             args.n,
@@ -1340,6 +1510,7 @@ impl GemmQ4Kernel {
             sub.bn,
             chunk_k,
             self.sm_count,
+            ctas_per_sm,
         )
         .ok_or_else(|| {
             CodegenError::InvalidLaunch("Stream-K total_work overflowed u32".into())
@@ -1751,7 +1922,11 @@ fn emit_gemm_q4_f32_ptx_impl(
     let has_fast = config.supports_fast_path();
     let has_bias = !split_k && !stream_k && config.epilogue.has_bias();
     let kernel_name = config.kernel_name_with_mode(split_k, stream_k);
-    let chunk_k = config.splitk_chunk_k();
+    let chunk_k = if stream_k {
+        config.streamk_chunk_k()
+    } else {
+        config.splitk_chunk_k()
+    };
 
     let mut out = String::with_capacity(64 * 1024);
 
@@ -1787,6 +1962,9 @@ fn emit_gemm_q4_f32_ptx_impl(
     }
     writeln!(out, ")").unwrap();
     writeln!(out, ".maxntid {num_threads}, 1, 1").unwrap();
+    if config.uses_skinny_tile() {
+        writeln!(out, ".minnctapersm 4").unwrap();
+    }
     writeln!(out, "{{").unwrap();
 
     writeln!(out, "    .shared .align 16 .b8 smem[{total_smem_bytes}];").unwrap();
@@ -1797,7 +1975,7 @@ fn emit_gemm_q4_f32_ptx_impl(
         "    .reg .pred %p_has_next, %p0, %p1, %p_ep0, %p_a0, %p_a1, %p_b0;"
     )
     .unwrap();
-    if has_fast && config.uses_skinny_tile() {
+    if has_fast && config.uses_skinny_nt_2warp() {
         writeln!(out, "    .reg .pred %p_b1;").unwrap();
     }
     if split_k || stream_k {
@@ -1856,10 +2034,9 @@ fn emit_gemm_q4_f32_ptx_impl(
     .unwrap();
 
     // Staging registers:
-    // - 8 floats for A prefetch (%fpa0..3 step 0, %fpa4..7 step 1) in 128x128 and 2-warp 32x128x16;
-    //   4 floats in tiny_m and fallback.
-    // - 4 u32 (%r_pb0..3 = 32 nibbles) + 2 or 4 scales in 2-warp skinny; 1 u32 + 1 scale else.
-    if has_fast && (use_warp_tile || config.uses_skinny_tile()) {
+    // - 8 floats for A prefetch (%fpa0..7) in 128x128 & 2-warp NT skinny;
+    //   4 floats (%fpa0..3 only, -4r!) in 4-warp NN skinny, tiny_m, and fallback.
+    if has_fast && (use_warp_tile || config.uses_skinny_nt_2warp()) {
         writeln!(
             out,
             "    .reg .f32 %fpa0, %fpa1, %fpa2, %fpa3, %fpa4, %fpa5, %fpa6, %fpa7;"
@@ -1868,21 +2045,19 @@ fn emit_gemm_q4_f32_ptx_impl(
     } else {
         writeln!(out, "    .reg .f32 %fpa0, %fpa1, %fpa2, %fpa3;").unwrap();
     }
-    if has_fast && config.uses_skinny_tile() {
+    if has_fast && config.uses_skinny_nt_2warp() {
         writeln!(out, "    .reg .b32 %r_pb0, %r_pb1, %r_pb2, %r_pb3;").unwrap();
-        if config.transpose_rhs {
-            writeln!(out, "    .reg .f32 %f_pbs, %f_pbs1;").unwrap();
-        } else {
-            writeln!(out, "    .reg .f32 %f_pbs, %f_pbs1, %f_pbs2, %f_pbs3;").unwrap();
-        }
+        writeln!(out, "    .reg .f32 %f_pbs, %f_pbs1;").unwrap();
+    } else if has_fast && config.uses_skinny_splitk_cta() {
+        writeln!(out, "    .reg .b32 %r_pb0, %r_pb1;").unwrap();
+        writeln!(out, "    .reg .f32 %f_pbs, %f_pbs1;").unwrap();
     } else {
         writeln!(out, "    .reg .b32 %r_pb0;").unwrap();
         writeln!(out, "    .reg .f32 %f_pbs;").unwrap();
     }
 
     // Inner-loop fragment registers:
-    // - Double-buffered A & B fragments: fragA[2][8] (16 regs) and fragB[2][8] (16 regs) in fast
-    //   path; tm / (4 or tn) in fallback.
+    // - Double-buffered fragA[2][tm] + fragB[2][tn] in all fast paths; tm / (4 or tn) in fallback.
     let frag_a_count = if has_fast { 2 * tm } else { tm };
     let frag_b_count = if has_fast {
         2 * tn
@@ -2028,10 +2203,18 @@ fn emit_cta_swizzle(out: &mut String, bm: u32, bn: u32) {
     writeln!(out, "    mul.lo.u32 %r_bn, %r_bx, {bn};").unwrap();
 }
 
-/// Emits thread-level read coordinates inside the block tile (`4x2` / `1x1` warp tile or generic `tx/ty`).
+/// Emits thread-level read coordinates inside the block tile (`4x2` / `1x2x2` warp tile or generic `tx/ty`).
 fn emit_thread_tile_coords(out: &mut String, config: &GemmQ4Config) {
     writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
-    if config.uses_8x8_warp_layout() {
+    if config.uses_skinny_tile() {
+        // 4 warps arranged 1M x 2N x 2K (warps 0..1 = K[0..7], warps 2..3 = K[8..15]); lanes 4x8
+        writeln!(out, "    mov.u32 %r_wm, 0;").unwrap();
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 5;").unwrap();
+        writeln!(out, "    and.b32 %r_wn, %r_t0, 1;").unwrap();
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 31;").unwrap();
+        writeln!(out, "    shr.u32 %r_lm, %r_t1, 3;").unwrap();
+        writeln!(out, "    and.b32 %r_ln, %r_t1, 7;").unwrap();
+    } else if config.uses_8x8_warp_layout() {
         writeln!(out, "    shr.u32 %r_t0, %r_tid, 5;").unwrap();
         writeln!(out, "    and.b32 %r_t1, %r_tid, 31;").unwrap();
         writeln!(out, "    shr.u32 %r_wm, %r_t0, 1;").unwrap();
@@ -2308,11 +2491,8 @@ fn emit_k_step_final_with_commit(out: &mut String, config: &GemmQ4Config) {
 /// - `j=3 (bits 12..15)`: `(w & 0xF000) | 0x45000000` (`2^11 + q3`) + `   -2056.0` (`0fC5008000`)
 ///
 /// Zero `bfe`, zero `shr`, zero 1/4-rate XU `cvt.rn.f32.u32`, 100% bit-exact on `sm_52` & `sm_61`.
-fn emit_lop3_dequant_4(out: &mut String, src_reg: &str, scale_reg: &str, dst_base: u32) {
-    let d0 = dst_base;
-    let d1 = dst_base + 1;
-    let d2 = dst_base + 2;
-    let d3 = dst_base + 3;
+fn emit_lop3_dequant_4_to(out: &mut String, src_reg: &str, scale_reg: &str, dst: [&str; 4]) {
+    let [d0, d1, d2, d3] = dst;
     writeln!(
         out,
         "    lop3.b32 %r_t1, {src_reg}, 0x0000000F, 0x4B000000, 0xEA;"
@@ -2333,18 +2513,26 @@ fn emit_lop3_dequant_4(out: &mut String, src_reg: &str, scale_reg: &str, dst_bas
         "    lop3.b32 %r_t4, {src_reg}, 0x0000F000, 0x45000000, 0xEA;"
     )
     .unwrap();
-    writeln!(out, "    mov.b32 %fb{d0}, %r_t1;").unwrap();
-    writeln!(out, "    mov.b32 %fb{d1}, %r_t2;").unwrap();
-    writeln!(out, "    mov.b32 %fb{d2}, %r_t3;").unwrap();
-    writeln!(out, "    mov.b32 %fb{d3}, %r_t4;").unwrap();
-    writeln!(out, "    add.rn.f32 %fb{d0}, %fb{d0}, 0fCB000008;").unwrap();
-    writeln!(out, "    add.rn.f32 %fb{d1}, %fb{d1}, 0fC9000080;").unwrap();
-    writeln!(out, "    add.rn.f32 %fb{d2}, %fb{d2}, 0fC7000800;").unwrap();
-    writeln!(out, "    add.rn.f32 %fb{d3}, %fb{d3}, 0fC5008000;").unwrap();
-    writeln!(out, "    mul.rn.f32 %fb{d0}, %fb{d0}, {scale_reg};").unwrap();
-    writeln!(out, "    mul.rn.f32 %fb{d1}, %fb{d1}, {scale_reg};").unwrap();
-    writeln!(out, "    mul.rn.f32 %fb{d2}, %fb{d2}, {scale_reg};").unwrap();
-    writeln!(out, "    mul.rn.f32 %fb{d3}, %fb{d3}, {scale_reg};").unwrap();
+    writeln!(out, "    mov.b32 {d0}, %r_t1;").unwrap();
+    writeln!(out, "    mov.b32 {d1}, %r_t2;").unwrap();
+    writeln!(out, "    mov.b32 {d2}, %r_t3;").unwrap();
+    writeln!(out, "    mov.b32 {d3}, %r_t4;").unwrap();
+    writeln!(out, "    add.rn.f32 {d0}, {d0}, 0fCB000008;").unwrap();
+    writeln!(out, "    add.rn.f32 {d1}, {d1}, 0fC9000080;").unwrap();
+    writeln!(out, "    add.rn.f32 {d2}, {d2}, 0fC7000800;").unwrap();
+    writeln!(out, "    add.rn.f32 {d3}, {d3}, 0fC5008000;").unwrap();
+    writeln!(out, "    mul.rn.f32 {d0}, {d0}, {scale_reg};").unwrap();
+    writeln!(out, "    mul.rn.f32 {d1}, {d1}, {scale_reg};").unwrap();
+    writeln!(out, "    mul.rn.f32 {d2}, {d2}, {scale_reg};").unwrap();
+    writeln!(out, "    mul.rn.f32 {d3}, {d3}, {scale_reg};").unwrap();
+}
+
+fn emit_lop3_dequant_4(out: &mut String, src_reg: &str, scale_reg: &str, dst_base: u32) {
+    let s0 = format!("%fb{dst_base}");
+    let s1 = format!("%fb{}", dst_base + 1);
+    let s2 = format!("%fb{}", dst_base + 2);
+    let s3 = format!("%fb{}", dst_base + 3);
+    emit_lop3_dequant_4_to(out, src_reg, scale_reg, [&s0, &s1, &s2, &s3]);
 }
 
 /// Emits one `ld.shared.v4.f32` for tiny-M dequantized B fragment (`TN=4`) into `buf`.
@@ -2363,8 +2551,8 @@ fn emit_tiny_lds_b(out: &mut String, base_reg: &str, buf: u32, k_off: u32, bs_st
 }
 
 /// Emits SMEM stores of 4 dequantized floats (`%fb0..3`) for half `half in 0..2` of word
-/// `word_idx in 0..4` of 2-warp skinny `32x128x16`.
-fn emit_skinny_2w_store_b_half4(
+/// `word_idx in 0..4` of 2-warp NT skinny `32x128x16`.
+fn emit_skinny_2w_nt_store_b_half4(
     out: &mut String,
     config: &GemmQ4Config,
     word_idx: u32,
@@ -2373,63 +2561,46 @@ fn emit_skinny_2w_store_b_half4(
 ) {
     let bs_stride = config.bs_f32_stride();
     let pred = if guarded { "@%p_has_next " } else { "" };
-    if config.transpose_rhs {
-        let col_off = (word_idx / 2) * 64;
-        let k_base = (word_idx % 2) * 8 + half * 4;
-        for j in 0..4u32 {
-            writeln!(
-                out,
-                "    {pred}st.shared.f32 [%r_wr_b + {}], %fb{j};",
-                ((k_base + j) * bs_stride + col_off) * 4
-            )
-            .unwrap();
-        }
-    } else {
-        let row_off = word_idx * 4 * bs_stride * 4 + half * 16;
+    let col_off = (word_idx / 2) * 64;
+    let k_base = (word_idx % 2) * 8 + half * 4;
+    for j in 0..4u32 {
         writeln!(
             out,
-            "    {pred}st.shared.v4.f32 [%r_wr_b + {row_off}], {{%fb0, %fb1, %fb2, %fb3}};"
+            "    {pred}st.shared.f32 [%r_wr_b + {}], %fb{j};",
+            ((k_base + j) * bs_stride + col_off) * 4
         )
         .unwrap();
     }
 }
 
 /// Emits 8-nibble `lop3.b32` dequantization + SMEM stores for word `word_idx in 0..4` of 2-warp
-/// skinny `32x128x16` (prologue helper, using only `%fb0..3`).
-fn emit_skinny_2w_dequant_store_b_word(
+/// NT skinny `32x128x16` (prologue helper, using only `%fb0..3`).
+fn emit_skinny_2w_nt_dequant_store_b_word(
     out: &mut String,
     config: &GemmQ4Config,
     src_reg: &str,
     scale_reg: &str,
     word_idx: u32,
-    guarded: bool,
 ) {
     emit_lop3_dequant_4(out, src_reg, scale_reg, 0);
-    emit_skinny_2w_store_b_half4(out, config, word_idx, 0, guarded);
+    emit_skinny_2w_nt_store_b_half4(out, config, word_idx, 0, false);
     writeln!(out, "    shr.b32 %r_t0, {src_reg}, 16;").unwrap();
     emit_lop3_dequant_4(out, "%r_t0", scale_reg, 0);
-    emit_skinny_2w_store_b_half4(out, config, word_idx, 1, guarded);
+    emit_skinny_2w_nt_store_b_half4(out, config, word_idx, 1, false);
 }
 
-/// Emits the final `k = 15` step (`cur = 1`, `8x8` = 64 FMAs) for double-buffered 2-warp
-/// `32x128x16` (`64` threads), overlapping next-tile A SMEM stores (`%fpa0..7`) and 8 half-word
-/// `lop3.b32` dequantizations + SMEM stores (32 weights from `%r_pb0..3`, using only `%fb0..3`)
-/// across the 8 `i`-rows (8 FMAs hide each `mul -> st.shared` latency with zero extra registers).
-fn emit_skinny_2w_k_step_final_with_commit(out: &mut String, config: &GemmQ4Config) {
+/// Emits `k = 15` (`cur = 1`, 64 FMAs) for double-buffered 2-warp NT skinny `32x128x16` (`64t`),
+/// overlapping next-tile A SMEM stores (`%fpa0..7`) and 8 half-word `lop3.b32` dequantizations
+/// + SMEM stores (32 weights from `%r_pb0..3`, using only dead `%fb0..3`) across the 8 `i`-rows.
+fn emit_skinny_2w_nt_k_step_final_with_commit(out: &mut String, config: &GemmQ4Config) {
     let as_stride = config.as_stride();
-    let fa_off = 8u32;
-    let fb_off = 8u32;
-    let scales = if config.transpose_rhs {
-        ["%f_pbs", "%f_pbs", "%f_pbs1", "%f_pbs1"]
-    } else {
-        ["%f_pbs", "%f_pbs1", "%f_pbs2", "%f_pbs3"]
-    };
+    let scales = ["%f_pbs", "%f_pbs", "%f_pbs1", "%f_pbs1"];
 
     for i in 0..8u32 {
         if i > 0 {
             let prev_w = (i - 1) / 2;
             let prev_h = (i - 1) % 2;
-            emit_skinny_2w_store_b_half4(out, config, prev_w, prev_h, true);
+            emit_skinny_2w_nt_store_b_half4(out, config, prev_w, prev_h, true);
         }
         if i == 0 {
             for c in 0..4u32 {
@@ -2466,14 +2637,189 @@ fn emit_skinny_2w_k_step_final_with_commit(out: &mut String, config: &GemmQ4Conf
             writeln!(
                 out,
                 "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                fa_off + i,
-                fb_off + j
+                8 + i,
+                8 + j
             )
             .unwrap();
         }
     }
 
-    emit_skinny_2w_store_b_half4(out, config, 3, 1, true);
+    emit_skinny_2w_nt_store_b_half4(out, config, 3, 1, true);
+}
+
+/// Emits SMEM stores of 4 dequantized floats (`regs[0..4]`) for half `half in 0..2` of word
+/// `word_idx in 0..2` of 4-warp Split-K-in-CTA NN skinny `32x128x16`, optionally predicated.
+fn emit_skinny_bk8_store_b_half4_regs(
+    out: &mut String,
+    config: &GemmQ4Config,
+    word_idx: u32,
+    half: u32,
+    regs: [&str; 4],
+    pred: &str,
+) {
+    let bs_stride = config.bs_f32_stride();
+    // 2-step b32 NN (16 threads/row = 2 rows/warp): word 0 = rows 0..7, word 1 = rows 8..15
+    let byte_off = word_idx * 8 * bs_stride * 4 + half * 16;
+    writeln!(
+        out,
+        "    {pred}st.shared.v4.f32 [%r_wr_b + {byte_off}], {{{}, {}, {}, {}}};",
+        regs[0], regs[1], regs[2], regs[3]
+    )
+    .unwrap();
+}
+
+/// Emits 8-nibble `lop3.b32` dequantization + SMEM stores for word `word_idx in 0..2` of 4-warp
+/// Split-K-in-CTA NN skinny `32x128x16` using `%fb{dst_base..dst_base+4}`.
+fn emit_skinny_bk8_dequant_store_b_word(
+    out: &mut String,
+    config: &GemmQ4Config,
+    src_reg: &str,
+    scale_reg: &str,
+    word_idx: u32,
+    dst_base: u32,
+) {
+    let r0 = format!("%fb{dst_base}");
+    let r1 = format!("%fb{}", dst_base + 1);
+    let r2 = format!("%fb{}", dst_base + 2);
+    let r3 = format!("%fb{}", dst_base + 3);
+    let regs = [r0.as_str(), r1.as_str(), r2.as_str(), r3.as_str()];
+    emit_lop3_dequant_4(out, src_reg, scale_reg, dst_base);
+    emit_skinny_bk8_store_b_half4_regs(out, config, word_idx, 0, regs, "");
+    writeln!(out, "    shr.b32 %r_t0, {src_reg}, 16;").unwrap();
+    emit_lop3_dequant_4(out, "%r_t0", scale_reg, dst_base);
+    emit_skinny_bk8_store_b_half4_regs(out, config, word_idx, 1, regs, "");
+}
+
+/// Emits `k = 6` (`cur = 0`, preloading `k = 7` into `nxt = 1`, 64 FMAs) + `k = 7` (`cur = 1`,
+/// 64 FMAs) for double-buffered 4-warp Split-K-in-CTA NN `32x128x16`, spreading A SMEM stores +
+/// Word 0 dequant/store into `k = 6` (reusing dead `%fpa0..3`) and Word 1 dequant/store into
+/// `k = 7` (reusing dead `%fb0..3`): 128 FMAs of overlap with ZERO extra registers!
+fn emit_skinny_bk8_k6_k7_with_both_words(out: &mut String, config: &GemmQ4Config) {
+    let as_stride = config.as_stride();
+    let bs_stride = config.bs_f32_stride();
+    let fpa = ["%fpa0", "%fpa1", "%fpa2", "%fpa3"];
+    let fb03 = ["%fb0", "%fb1", "%fb2", "%fb3"];
+    let b_pred = "@%p_has_next ";
+
+    // === k = 6 (cur = 0, fa_off = 0, fb_off = 0; preload k = 7 into nxt = 1) ===
+    emit_warp_lds_a(out, "%r_cur_a", 1, 0, 7, as_stride);
+    for c in 0..4u32 {
+        writeln!(
+            out,
+            "    @%p_has_next st.shared.f32 [%r_wr_a + {}], %fpa{c};",
+            c * as_stride * 4
+        )
+        .unwrap();
+    }
+    emit_lop3_dequant_4_to(out, "%r_pb0", "%f_pbs", fpa);
+    for i in 0..2u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};"
+            )
+            .unwrap();
+        }
+    }
+
+    emit_warp_lds_b(out, "%r_cur_bq", 1, 0, 7, bs_stride);
+    emit_skinny_bk8_store_b_half4_regs(out, config, 0, 0, fpa, b_pred);
+    for i in 2..4u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};"
+            )
+            .unwrap();
+        }
+    }
+
+    emit_warp_lds_a(out, "%r_cur_a", 1, 1, 7, as_stride);
+    writeln!(out, "    shr.b32 %r_t0, %r_pb0, 16;").unwrap();
+    emit_lop3_dequant_4_to(out, "%r_t0", "%f_pbs", fpa);
+    for i in 4..6u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};"
+            )
+            .unwrap();
+        }
+    }
+
+    emit_warp_lds_b(out, "%r_cur_bq", 1, 1, 7, bs_stride);
+    emit_skinny_bk8_store_b_half4_regs(out, config, 0, 1, fpa, b_pred);
+    for i in 6..8u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{j}, %fc{c_idx};"
+            )
+            .unwrap();
+        }
+    }
+
+    // === k = 7 (cur = 1, fa_off = 8, fb_off = 8; zero LDS, %fb0..3 dead) ===
+    emit_lop3_dequant_4_to(out, "%r_pb1", "%f_pbs1", fb03);
+    for i in 0..2u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
+                8 + i,
+                8 + j
+            )
+            .unwrap();
+        }
+    }
+
+    emit_skinny_bk8_store_b_half4_regs(out, config, 1, 0, fb03, b_pred);
+    for i in 2..4u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
+                8 + i,
+                8 + j
+            )
+            .unwrap();
+        }
+    }
+
+    writeln!(out, "    shr.b32 %r_t0, %r_pb1, 16;").unwrap();
+    emit_lop3_dequant_4_to(out, "%r_t0", "%f_pbs1", fb03);
+    for i in 4..6u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
+                8 + i,
+                8 + j
+            )
+            .unwrap();
+        }
+    }
+
+    emit_skinny_bk8_store_b_half4_regs(out, config, 1, 1, fb03, b_pred);
+    for i in 6..8u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
+                8 + i,
+                8 + j
+            )
+            .unwrap();
+        }
+    }
 }
 
 /// Emits one `ld.shared.f32` for tiny-M A fragment (`TM=1`) into double-buffer `buf`.
@@ -2567,10 +2913,10 @@ fn emit_tiny_k_step_final_with_commit(out: &mut String, config: &GemmQ4Config) {
     }
 }
 
-/// Emits global loads for A (`2 x v4.f32` for 128x128 and 2-warp skinny 32x128x16,
-/// `1 x v4.f32` for tiny 8x64x16) and advances `%rd_ga` by one `BK=16` tile.
+/// Emits global loads for A (`2 x v4.f32` for 128x128, `1 x v4.f32` for 4-warp skinny 32x128x16
+/// and tiny 8x64x16) and advances `%rd_ga` by one `BK=16` tile.
 fn emit_fast_load_a(out: &mut String, config: &GemmQ4Config) {
-    if config.uses_skinny_tile() {
+    if config.uses_skinny_nt_2warp() {
         writeln!(
             out,
             "    @%p_a0 ld.global.nc.v4.f32 {{%fpa0, %fpa1, %fpa2, %fpa3}}, [%rd_ga];"
@@ -2583,7 +2929,7 @@ fn emit_fast_load_a(out: &mut String, config: &GemmQ4Config) {
         )
         .unwrap();
         writeln!(out, "    add.u64 %rd_ga, %rd_ga, 64;").unwrap();
-    } else if config.uses_tiny_m_tile() {
+    } else if config.uses_skinny_splitk_cta() || config.uses_tiny_m_tile() {
         writeln!(
             out,
             "    @%p_a0 ld.global.nc.v4.f32 {{%fpa0, %fpa1, %fpa2, %fpa3}}, [%rd_ga];"
@@ -2620,11 +2966,12 @@ fn emit_fast_load_a(out: &mut String, config: &GemmQ4Config) {
 }
 
 /// Emits global loads for B (`1 x u32` = 8 nibbles + `1 x f32` scale per thread for 128x128/tiny_m,
-/// or `4 x u32` = 32 nibbles + 2/4 scales for 2-warp skinny `32x128x16`) and advances pointers.
+/// or `4 x u32` = 32 nibbles + 2/4 scales for 4-warp skinny `32x256x16`) and advances pointers.
 fn emit_fast_load_b(out: &mut String, config: &GemmQ4Config, advance: bool) {
     let gs = config.group_size;
-    let skinny = config.uses_skinny_tile();
-    if config.transpose_rhs && skinny {
+    if config.uses_skinny_nt_2warp() {
+        // 2-warp skinny 32x128x16 NT (64 threads): each thread owns 2 cols (bn+tid, bn+tid+64)
+        // with v2.u32 (8B = 16 nibbles) + v4.f32 SMEM scale cache for g32 (or f32 for gs != 32).
         let gs_ratio = gs / config.bk;
         if advance {
             writeln!(out, "    add.u64 %rd_gb, %rd_gb, 8;").unwrap();
@@ -2690,7 +3037,6 @@ fn emit_fast_load_b(out: &mut String, config: &GemmQ4Config, advance: bool) {
                 writeln!(out, "    and.b32 %r_t3, %r_t0, 1;").unwrap();
                 writeln!(out, "    setp.ne.u32 %p0, %r_t3, 0;").unwrap();
                 writeln!(out, "    @%p0 bra SK_NT_SC_DONE;").unwrap();
-                // t0 in {6, 4, 2} -> idx = (8 - t0) >> 1 in {1, 2, 3} -> byte_off = (8 - t0) << 1
                 writeln!(out, "    sub.u32 %r_t3, 8, %r_t0;").unwrap();
                 writeln!(out, "    shl.b32 %r_t3, %r_t3, 1;").unwrap();
                 writeln!(out, "    add.u32 %r_t2, %r_t2, %r_t3;").unwrap();
@@ -2775,25 +3121,19 @@ fn emit_fast_load_b(out: &mut String, config: &GemmQ4Config, advance: bool) {
             writeln!(out, "{load_b}").unwrap();
             writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
         }
-    } else if skinny {
+    } else if config.uses_skinny_splitk_cta() {
+        // 4-warp Split-K-in-CTA skinny 32x128x16 NN: 2-step b32 (16 threads/row x 8 rows/step = 2 rows/warp -> 6.6+ TF!)
         let gs_shift = gs.trailing_zeros();
-        writeln!(out, "    shr.u32 %r_t0, %r_n, {gs_shift};").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_n];").unwrap();
+        writeln!(out, "    shr.u32 %r_t0, %r_t1, {gs_shift};").unwrap();
         writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb0, [%rd_gb];").unwrap();
         writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gb, %r_n, 2, %rd_gb;").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, 16, %rd_gbs;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_gb, %r_t1, 4, %rd_gb;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, 32, %rd_gbs;").unwrap();
         writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb1, [%rd_gb];").unwrap();
         writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs1, [%rd_gbs];").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gb, %r_n, 2, %rd_gb;").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, 16, %rd_gbs;").unwrap();
-        writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb2, [%rd_gb];").unwrap();
-        writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs2, [%rd_gbs];").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gb, %r_n, 2, %rd_gb;").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, 16, %rd_gbs;").unwrap();
-        writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb3, [%rd_gb];").unwrap();
-        writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs3, [%rd_gbs];").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gb, %r_n, 2, %rd_gb;").unwrap();
-        writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, 16, %rd_gbs;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_gb, %r_t1, 4, %rd_gb;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, 32, %rd_gbs;").unwrap();
     } else {
         let gs_shift = gs.trailing_zeros();
         writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb0, [%rd_gb];").unwrap();
@@ -2811,8 +3151,8 @@ fn emit_fast_commit_ab(out: &mut String, config: &GemmQ4Config) {
     let as_stride = config.as_stride();
     let bs_stride = config.bs_f32_stride();
 
-    if config.uses_skinny_tile() {
-        // 2-warp skinny 32x128x16 prologue commit: store A (%fpa0..7) + dequant/store 4 B words
+    if config.uses_skinny_nt_2warp() {
+        // 2-warp NT skinny 32x128x16 prologue commit: store A (%fpa0..7) + 4 B words
         for c in 0..4u32 {
             writeln!(
                 out,
@@ -2830,21 +3170,24 @@ fn emit_fast_commit_ab(out: &mut String, config: &GemmQ4Config) {
             )
             .unwrap();
         }
-        let scales = if config.transpose_rhs {
-            ["%f_pbs", "%f_pbs", "%f_pbs1", "%f_pbs1"]
-        } else {
-            ["%f_pbs", "%f_pbs1", "%f_pbs2", "%f_pbs3"]
-        };
-        for (w, sc) in scales.iter().enumerate() {
-            emit_skinny_2w_dequant_store_b_word(
-                out,
-                config,
-                &format!("%r_pb{w}"),
-                sc,
-                w as u32,
-                false,
-            );
+        for (w, sc) in ["%f_pbs", "%f_pbs", "%f_pbs1", "%f_pbs1"].iter().enumerate() {
+            emit_skinny_2w_nt_dequant_store_b_word(out, config, &format!("%r_pb{w}"), sc, w as u32);
         }
+        return;
+    }
+
+    if config.uses_skinny_splitk_cta() {
+        // 4-warp Split-K-in-CTA NN skinny 32x128x16 prologue commit: store A (%fpa0..3) + 2 B words
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_wr_a + {}], %fpa{c};",
+                c * as_stride * 4
+            )
+            .unwrap();
+        }
+        emit_skinny_bk8_dequant_store_b_word(out, config, "%r_pb0", "%f_pbs", 0, 0);
+        emit_skinny_bk8_dequant_store_b_word(out, config, "%r_pb1", "%f_pbs1", 1, 0);
         return;
     }
 
@@ -2955,7 +3298,11 @@ fn emit_fast_path(
     let bs_stride = config.bs_f32_stride();
     let as_stage_bytes = config.as_stage_bytes();
     let stage_bytes = config.fast_stage_bytes();
-    let inner_pairs = (bk / 2) - 1; // 7 pairs for BK=16
+    let inner_pairs = if config.uses_skinny_splitk_cta() {
+        (bk / 4) - 1 // 2 K-warp-groups each handle 8 K-steps: 3 pairs (0..5) + final pair (6..7)
+    } else {
+        (bk / 2) - 1 // 7 pairs (k = 0..13) + final pair (k = 14..15)
+    };
     let use_k_slice = split_k || stream_k;
 
     writeln!(
@@ -2989,7 +3336,7 @@ fn emit_fast_path(
     writeln!(out, "    setp.eq.u64 %p0, %rd_tmp, 0;").unwrap();
     writeln!(out, "    and.b32 %r_t0, {ld_a_reg}, 3;").unwrap();
     writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
-    let bq_align_mask = if config.uses_skinny_tile() && config.transpose_rhs {
+    let bq_align_mask = if config.uses_skinny_nt_2warp() {
         7u32
     } else {
         3u32
@@ -3039,7 +3386,8 @@ fn emit_fast_path(
     }
     emit_thread_tile_coords(out, config);
 
-    let skinny = config.uses_skinny_tile();
+    let skinny_splitk = config.uses_skinny_splitk_cta();
+    let skinny_nt2w = config.uses_skinny_nt_2warp();
     let tiny = config.uses_tiny_m_tile();
 
     // 32-bit SMEM base and per-thread read pointers (%r_cur_a, %r_cur_bq = Bs_f32)
@@ -3055,12 +3403,31 @@ fn emit_fast_path(
         writeln!(out, "    shl.b32 %r_t0, %r_wm, 7;").unwrap();
         writeln!(out, "    shl.b32 %r_t1, %r_lm, 4;").unwrap();
         writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
+        if skinny_splitk {
+            // Split-K-in-CTA (NN): warp-group wk = tid >> 6 offsets into k = 8..15
+            writeln!(out, "    shr.u32 %r_t2, %r_tid, 6;").unwrap();
+            writeln!(
+                out,
+                "    mad.lo.u32 %r_t0, %r_t2, {}, %r_t0;",
+                8 * as_stride * 4
+            )
+            .unwrap();
+        }
         writeln!(out, "    add.u32 %r_cur_a, %r_smem_base, %r_t0;").unwrap();
 
         writeln!(out, "    shl.b32 %r_t0, %r_wn, 8;").unwrap();
         writeln!(out, "    shl.b32 %r_t1, %r_ln, 4;").unwrap();
         writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
         writeln!(out, "    add.u32 %r_t0, %r_t0, {as_stage_bytes};").unwrap();
+        if skinny_splitk {
+            writeln!(out, "    shr.u32 %r_t2, %r_tid, 6;").unwrap();
+            writeln!(
+                out,
+                "    mad.lo.u32 %r_t0, %r_t2, {}, %r_t0;",
+                8 * bs_stride * 4
+            )
+            .unwrap();
+        }
         writeln!(out, "    add.u32 %r_cur_bq, %r_smem_base, %r_t0;").unwrap();
     }
 
@@ -3084,8 +3451,8 @@ fn emit_fast_path(
         writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_k, %rd_tmp;").unwrap();
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
         writeln!(out, "    add.u64 %rd_ga, %rd_a, %rd_elem;").unwrap();
-    } else if skinny {
-        // A[M, K] (32x16, 64 threads): 4 threads/row (k_local = 0,4,8,12), 16 rows/step x 2 steps
+    } else if skinny_nt2w {
+        // A[M, K] (32x16, 64 threads): 4 threads/row, 16 rows/step x 2 steps
         writeln!(out, "    shr.u32 %r_t0, %r_tid, 2;").unwrap(); // row0_local (0..15)
         writeln!(out, "    and.b32 %r_t1, %r_tid, 3;").unwrap();
         writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_local (0,4,8,12)
@@ -3096,6 +3463,23 @@ fn emit_fast_path(
         writeln!(out, "    setp.lt.u32 %p_a0, %r_t0, %r_m;").unwrap();
         writeln!(out, "    add.u32 %r_t2, %r_t0, 16;").unwrap();
         writeln!(out, "    setp.lt.u32 %p_a1, %r_t2, %r_m;").unwrap();
+        if use_k_slice {
+            writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
+        }
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_k, %rd_tmp;").unwrap();
+        writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
+        writeln!(out, "    add.u64 %rd_ga, %rd_a, %rd_elem;").unwrap();
+    } else if skinny_splitk {
+        // A[M, K] (32x16, 128 threads): 4 threads/row (k_local = 0,4,8,12 -> 64B/row), 32 rows in 1 step!
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 2;").unwrap(); // row_local (0..31)
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 3;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_local (0,4,8,12)
+        writeln!(out, "    mad.lo.u32 %r_t2, %r_t1, {as_stride}, %r_t0;").unwrap();
+        writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_wr_a, %r_smem_base, %r_t2;").unwrap();
+        writeln!(out, "    add.u32 %r_t0, %r_bm, %r_t0;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_a0, %r_t0, %r_m;").unwrap();
         if use_k_slice {
             writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
         }
@@ -3142,8 +3526,8 @@ fn emit_fast_path(
     }
 
     // Setup B hoisted global & SMEM write pointers
-    if config.transpose_rhs && skinny {
-        // 2-warp skinny 32x128x16 NT: each thread owns 2 cols (bn + tid and bn + tid + 64), v2.u32 each
+    if skinny_nt2w {
+        // 2-warp NT skinny 32x128x16: each thread owns 2 cols (bn + tid and bn + tid + 64), v2.u32 each
         writeln!(out, "    shl.b32 %r_t3, %r_tid, 2;").unwrap();
         writeln!(out, "    add.u32 %r_t3, %r_t3, {as_stage_bytes};").unwrap();
         writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_t3;").unwrap();
@@ -3241,21 +3625,20 @@ fn emit_fast_path(
     // === PROLOGUE: Load tile 0 -> dequantize -> SMEM stage 0 ===
     writeln!(out, "\n    // Fast prologue: tile 0 -> cooperative lop3 dequant -> SMEM stage 0")
         .unwrap();
-    let fpa_count = if tiny { 4u32 } else { 8u32 };
+    let fpa_count = if tiny || skinny_splitk { 4u32 } else { 8u32 };
     for c in 0..fpa_count {
         writeln!(out, "    mov.f32 %fpa{c}, 0f00000000;").unwrap();
     }
     writeln!(out, "    mov.b32 %r_pb0, 0x88888888;").unwrap();
     writeln!(out, "    mov.f32 %f_pbs, 0f00000000;").unwrap();
-    if skinny {
+    if skinny_nt2w {
         writeln!(out, "    mov.b32 %r_pb1, 0x88888888;").unwrap();
         writeln!(out, "    mov.b32 %r_pb2, 0x88888888;").unwrap();
         writeln!(out, "    mov.b32 %r_pb3, 0x88888888;").unwrap();
         writeln!(out, "    mov.f32 %f_pbs1, 0f00000000;").unwrap();
-        if !config.transpose_rhs {
-            writeln!(out, "    mov.f32 %f_pbs2, 0f00000000;").unwrap();
-            writeln!(out, "    mov.f32 %f_pbs3, 0f00000000;").unwrap();
-        }
+    } else if skinny_splitk {
+        writeln!(out, "    mov.b32 %r_pb1, 0x88888888;").unwrap();
+        writeln!(out, "    mov.f32 %f_pbs1, 0f00000000;").unwrap();
     }
 
     emit_fast_load_a(out, config);
@@ -3298,111 +3681,124 @@ fn emit_fast_path(
     emit_fast_load_b(out, config, true);
     writeln!(out, "FAST_SKIP_PREFETCH:").unwrap();
 
-    writeln!(out, "    add.u32 %r_kc, %r_cur_a, {rewind_a};").unwrap();
-    writeln!(out, "FAST_INNER_PAIR:").unwrap();
-    if tiny {
-        emit_tiny_k_step_interleaved(
-            out,
-            "%r_cur_a",
-            "%r_cur_bq",
-            0,
-            1,
-            Some(1),
-            as_stride,
-            bs_stride,
-        );
-        emit_tiny_k_step_interleaved(
-            out,
-            "%r_cur_a",
-            "%r_cur_bq",
-            1,
-            0,
-            Some(2),
-            as_stride,
-            bs_stride,
-        );
+    if skinny_splitk {
+        // Fully unrolled 8 K-steps (k_rel = 0..7) for 4-warp Split-K-in-CTA NN 32x128x16:
+        // k = 0..5 pure FMA+LDS; k = 6 overlaps A + Word 0 commit (%fpa0..3); k = 7 overlaps Word 1 (%fb0..3)!
+        for k_step in 0..6u32 {
+            let cur = k_step & 1;
+            let nxt = cur ^ 1;
+            emit_k_step_interleaved(
+                out,
+                "%r_cur_a",
+                "%r_cur_bq",
+                cur,
+                nxt,
+                Some(k_step + 1),
+                as_stride,
+                bs_stride,
+            );
+        }
+        emit_skinny_bk8_k6_k7_with_both_words(out, config);
     } else {
-        emit_k_step_interleaved(
+        writeln!(out, "    add.u32 %r_kc, %r_cur_a, {rewind_a};").unwrap();
+        writeln!(out, "FAST_INNER_PAIR:").unwrap();
+        if tiny {
+            emit_tiny_k_step_interleaved(
+                out,
+                "%r_cur_a",
+                "%r_cur_bq",
+                0,
+                1,
+                Some(1),
+                as_stride,
+                bs_stride,
+            );
+            emit_tiny_k_step_interleaved(
+                out,
+                "%r_cur_a",
+                "%r_cur_bq",
+                1,
+                0,
+                Some(2),
+                as_stride,
+                bs_stride,
+            );
+        } else {
+            emit_k_step_interleaved(
+                out,
+                "%r_cur_a",
+                "%r_cur_bq",
+                0,
+                1,
+                Some(1),
+                as_stride,
+                bs_stride,
+            );
+            emit_k_step_interleaved(
+                out,
+                "%r_cur_a",
+                "%r_cur_bq",
+                1,
+                0,
+                Some(2),
+                as_stride,
+                bs_stride,
+            );
+        }
+        writeln!(
             out,
-            "%r_cur_a",
-            "%r_cur_bq",
-            0,
-            1,
-            Some(1),
-            as_stride,
-            bs_stride,
-        );
-        emit_k_step_interleaved(
+            "    add.u32 %r_cur_a, %r_cur_a, {};",
+            2 * as_stride * 4
+        )
+        .unwrap();
+        writeln!(
             out,
-            "%r_cur_a",
-            "%r_cur_bq",
-            1,
-            0,
-            Some(2),
-            as_stride,
-            bs_stride,
-        );
-    }
-    writeln!(
-        out,
-        "    add.u32 %r_cur_a, %r_cur_a, {};",
-        2 * as_stride * 4
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    add.u32 %r_cur_bq, %r_cur_bq, {};",
-        2 * bs_stride * 4
-    )
-    .unwrap();
-    writeln!(out, "    setp.ne.u32 %p0, %r_cur_a, %r_kc;").unwrap();
-    writeln!(out, "    @%p0 bra FAST_INNER_PAIR;").unwrap();
+            "    add.u32 %r_cur_bq, %r_cur_bq, {};",
+            2 * bs_stride * 4
+        )
+        .unwrap();
+        writeln!(out, "    setp.ne.u32 %p0, %r_cur_a, %r_kc;").unwrap();
+        writeln!(out, "    @%p0 bra FAST_INNER_PAIR;").unwrap();
 
-    // Final pair: k = BK-2 (preload k = BK-1) and k = BK-1 (overlaps next-tile A/B commit & lop3 dequant)
-    if tiny {
-        emit_tiny_k_step_interleaved(
-            out,
-            "%r_cur_a",
-            "%r_cur_bq",
-            0,
-            1,
-            Some(1),
-            as_stride,
-            bs_stride,
-        );
-        emit_tiny_k_step_final_with_commit(out, config);
-    } else if skinny {
-        emit_k_step_interleaved(
-            out,
-            "%r_cur_a",
-            "%r_cur_bq",
-            0,
-            1,
-            Some(1),
-            as_stride,
-            bs_stride,
-        );
-        emit_skinny_2w_k_step_final_with_commit(out, config);
-    } else {
-        emit_k_step_interleaved(
-            out,
-            "%r_cur_a",
-            "%r_cur_bq",
-            0,
-            1,
-            Some(1),
-            as_stride,
-            bs_stride,
-        );
-        emit_k_step_final_with_commit(out, config);
+        // Final pair: k = BK-2 (preload k = BK-1) and k = BK-1
+        if tiny {
+            emit_tiny_k_step_interleaved(
+                out,
+                "%r_cur_a",
+                "%r_cur_bq",
+                0,
+                1,
+                Some(1),
+                as_stride,
+                bs_stride,
+            );
+            emit_tiny_k_step_final_with_commit(out, config);
+        } else {
+            emit_k_step_interleaved(
+                out,
+                "%r_cur_a",
+                "%r_cur_bq",
+                0,
+                1,
+                Some(1),
+                as_stride,
+                bs_stride,
+            );
+            if skinny_nt2w {
+                emit_skinny_2w_nt_k_step_final_with_commit(out, config);
+            } else {
+                emit_k_step_final_with_commit(out, config);
+            }
+        }
     }
 
-    // End of K-tile: sync, rewind & flip double-buffer stages, preload kk=0
+    // End of K-tile: sync (1 barrier!), rewind (if rolled), flip double-buffer stages, preload kk=0
     writeln!(out, "    @!%p_has_next bra FAST_LOOP_DONE;").unwrap();
     writeln!(out, "    bar.sync 0;").unwrap();
-
-    writeln!(out, "    sub.u32 %r_cur_a, %r_cur_a, {rewind_a};").unwrap();
-    writeln!(out, "    sub.u32 %r_cur_bq, %r_cur_bq, {rewind_b};").unwrap();
+    if !skinny_splitk {
+        writeln!(out, "    sub.u32 %r_cur_a, %r_cur_a, {rewind_a};").unwrap();
+        writeln!(out, "    sub.u32 %r_cur_bq, %r_cur_bq, {rewind_b};").unwrap();
+    }
     writeln!(out, "    add.s32 %r_cur_a, %r_cur_a, %r_stage_delta;").unwrap();
     writeln!(out, "    add.s32 %r_cur_bq, %r_cur_bq, %r_stage_delta;").unwrap();
     writeln!(out, "    sub.s32 %r_wr_a, %r_wr_a, %r_stage_delta;").unwrap();
@@ -3857,9 +4253,20 @@ fn emit_fallback_path(
 
     writeln!(out, "    bar.sync 0;").unwrap();
 
-    // 4. Compact rolled inner compute loop over kk = 0..BK
-    writeln!(out, "    mov.u32 %r_kc, 0;").unwrap(); // kk = 0..BK
-    writeln!(out, "    mov.u32 %r_cur_a, %r_wr_a;").unwrap();
+    // 4. Compact rolled inner compute loop over kk (split across 2 K-warp-groups for NN skinny)
+    if config.uses_skinny_splitk_cta() {
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 6;").unwrap(); // wk in {0, 1}
+        writeln!(out, "    shl.b32 %r_kc, %r_t0, 3;").unwrap(); // 0 or 8
+        writeln!(
+            out,
+            "    mad.lo.u32 %r_cur_a, %r_kc, {}, %r_wr_a;",
+            as_stride * 4
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "    mov.u32 %r_kc, 0;").unwrap(); // kk = 0..BK
+        writeln!(out, "    mov.u32 %r_cur_a, %r_wr_a;").unwrap();
+    }
     writeln!(out, "FB_COMP_LOOP:").unwrap();
 
     // Load A fragment into %fa0..tm-1
@@ -3869,11 +4276,13 @@ fn emit_fallback_path(
             "    ld.shared.v4.f32 {{%fa0, %fa1, %fa2, %fa3}}, [%r_cur_a];"
         )
         .unwrap();
-        writeln!(
-            out,
-            "    ld.shared.v4.f32 {{%fa4, %fa5, %fa6, %fa7}}, [%r_cur_a + 64];"
-        )
-        .unwrap();
+        if tm == 8 {
+            writeln!(
+                out,
+                "    ld.shared.v4.f32 {{%fa4, %fa5, %fa6, %fa7}}, [%r_cur_a + 64];"
+            )
+            .unwrap();
+        }
     } else if tm.is_multiple_of(4) {
         for g in 0..(tm / 4) {
             let i0 = g * 4;
@@ -3949,7 +4358,7 @@ fn emit_fallback_path(
                     writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fCB000008;").unwrap();
                     writeln!(out, "    mul.rn.f32 %fb{c}, %f_q, %fs0;").unwrap();
                 }
-                for i in 0..8u32 {
+                for i in 0..tm {
                     for c in 0..4u32 {
                         let c_idx = i * 8 + half * 4 + c;
                         writeln!(
@@ -4062,7 +4471,7 @@ fn emit_fallback_path(
                     writeln!(out, "    add.rn.f32 %f_q, %f_q, {};", BIASES[ci]).unwrap();
                     writeln!(out, "    mul.rn.f32 %fb{c}, %f_q, %fs0;").unwrap();
                 }
-                for i in 0..8u32 {
+                for i in 0..tm {
                     for c in 0..4u32 {
                         let c_idx = i * 8 + half * 4 + c;
                         writeln!(
@@ -4132,7 +4541,12 @@ fn emit_fallback_path(
 
     writeln!(out, "    add.u32 %r_cur_a, %r_cur_a, {};", as_stride * 4).unwrap();
     writeln!(out, "    add.u32 %r_kc, %r_kc, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_kc, {bk};").unwrap();
+    if config.uses_skinny_splitk_cta() {
+        writeln!(out, "    and.b32 %r_t0, %r_kc, 7;").unwrap();
+        writeln!(out, "    setp.ne.u32 %p0, %r_t0, 0;").unwrap();
+    } else {
+        writeln!(out, "    setp.lt.u32 %p0, %r_kc, {bk};").unwrap();
+    }
     writeln!(out, "    @%p0 bra FB_COMP_LOOP;").unwrap();
 
     writeln!(out, "    bar.sync 0;").unwrap();
@@ -4164,6 +4578,41 @@ fn emit_epilogue(
     };
 
     writeln!(out, "\nEPILOGUE:").unwrap();
+    if config.uses_skinny_splitk_cta() {
+        // Split-K-in-CTA epilogue reduction: warp-group 1 (tid >= 64) writes its 64 accumulators
+        // into smem[0..16384) (bank-conflict-free, strictly below Stream-K tail at 21504), then
+        // warp-group 0 (tid < 64) adds them and executes the epilogue store.
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    mov.u32 %r_t0, %tid.x;").unwrap();
+        writeln!(out, "    shr.u32 %r_t1, %r_t0, 6;").unwrap();
+        writeln!(out, "    setp.ne.u32 %p0, %r_t1, 0;").unwrap();
+        writeln!(out, "    and.b32 %r_t2, %r_t0, 63;").unwrap();
+        writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
+        writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
+        writeln!(out, "    cvt.u32.u64 %r_sw_addr, %rd_tmp;").unwrap();
+        writeln!(out, "    add.u32 %r_sw_addr, %r_sw_addr, %r_t2;").unwrap();
+        writeln!(out, "    @!%p0 bra SK_WG_RED_SYNC;").unwrap();
+        for c in 0..(tm * tn) {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_sw_addr + {}], %fc{c};",
+                c * 256
+            )
+            .unwrap();
+        }
+        writeln!(out, "SK_WG_RED_SYNC:").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    @%p0 bra SK_WG_RED_DONE;").unwrap();
+        for c in 0..(tm * tn) {
+            writeln!(
+                out,
+                "    ld.shared.f32 %f_ep0, [%r_sw_addr + {}];",
+                c * 256
+            )
+            .unwrap();
+            writeln!(out, "    add.rn.f32 %fc{c}, %fc{c}, %f_ep0;").unwrap();
+        }
+    }
     writeln!(out, "    ld.param.u64 %rd_c, [param_c];").unwrap();
     if has_bias {
         writeln!(out, "    ld.param.u64 %rd_bias, [param_bias];").unwrap();
@@ -4286,6 +4735,9 @@ fn emit_epilogue(
             writeln!(out, "EP_SKIP_{i}_{j}:").unwrap();
         }
         writeln!(out, "EP_ROW_DONE_{i}:").unwrap();
+    }
+    if config.uses_skinny_splitk_cta() {
+        writeln!(out, "SK_WG_RED_DONE:").unwrap();
     }
     if stream_k {
         writeln!(out, "    bar.sync 0;").unwrap();
@@ -6194,8 +6646,8 @@ mod tests {
                             "large {mode} g{gs} {ep:?} {target} lost 2 CTAs/SM occupancy"
                         );
 
-                        // 2. Skinny 2-warp 32x128x16 (8x8, 64t, double-buffered 21.5-23.5 KB SMEM -> 4 CTAs/SM):
-                        //    <= 160 regs (SMEM-limited to 4 CTAs/SM up to 255 regs), 0 spills, 0 stack
+                        // 2. Skinny 4-warp 32x256x16 (1x4 warps, 8x8, 128t, single-buffered <= 20 KB SMEM -> 4 CTAs/SM = 25% occ):
+                        //    <= 128 regs, 0 spills, 0 stack across ALL 8 epilogues, sm_61 & sm_52
                         let (s_stats, _, s_smem) = kernel.variant_jit_stats(GemmQ4Variant::Skinny);
                         let s_regs = s_stats.registers.expect("skinny regs");
                         let s_spills = s_stats.spill_stores_bytes.unwrap_or(0)
@@ -6211,8 +6663,8 @@ mod tests {
                             );
                         }
                         assert!(
-                            s_regs <= 160,
-                            "skinny {mode} g{gs} {ep:?} {target} exceeded 160 regs: {s_regs}"
+                            s_regs <= 128,
+                            "skinny {mode} g{gs} {ep:?} {target} exceeded 128 regs: {s_regs}"
                         );
                         assert_eq!(
                             s_spills, 0,
@@ -6223,15 +6675,20 @@ mod tests {
                             "skinny {mode} g{gs} {ep:?} {target} stack: {s_stack}"
                         );
                         assert!(
-                            s_occ.active_blocks_per_sm >= 4,
-                            "skinny {mode} g{gs} {ep:?} {target} lost 4 CTAs/SM occupancy: {}",
+                            s_smem <= 24_576,
+                            "skinny {mode} g{gs} {ep:?} {target} smem={s_smem} > 24576"
+                        );
+                        assert_eq!(
+                            s_occ.active_blocks_per_sm, 4,
+                            "skinny {mode} g{gs} {ep:?} {target} lost 4 CTAs/SM (25%) occupancy: {}",
                             s_occ.active_blocks_per_sm
                         );
 
-                        // 2b. Split-K Pass-1 (Large & Skinny) + Pass-2 reduce: 0 spills, 0 stack
-                        for (sk_var, reg_cap) in
-                            [(GemmQ4Variant::Large, 128u32), (GemmQ4Variant::Skinny, 160u32)]
-                        {
+                        // 2b. Split-K Pass-1 (Large & Skinny) + Pass-2 reduce: <= 128 regs, 0 spills, 0 stack
+                        for (sk_var, reg_cap, min_ctas) in [
+                            (GemmQ4Variant::Large, 128u32, 2u32),
+                            (GemmQ4Variant::Skinny, 128u32, 4u32),
+                        ] {
                             let (sk_st, sk_t, sk_sm) = kernel.variant_splitk_jit_stats(sk_var);
                             let sk_regs = sk_st.registers.expect("sk regs");
                             let sk_spills = sk_st.spill_stores_bytes.unwrap_or(0)
@@ -6244,7 +6701,7 @@ mod tests {
                             );
                             assert_eq!(sk_spills, 0);
                             assert_eq!(sk_stack, 0);
-                            assert!(sk_occ.active_blocks_per_sm >= 2);
+                            assert!(sk_occ.active_blocks_per_sm >= min_ctas);
                         }
                         let red_st = kernel.splitk_reduce_jit_stats();
                         assert_eq!(
@@ -6254,7 +6711,7 @@ mod tests {
                         );
                         assert_eq!(red_st.stack_frame_bytes.unwrap_or(0), 0);
 
-                        // 2c. Persistent Stream-K Large + ZeroSplits (when ep == None): <= 120 regs, 0 spills, 0 stack, 2 CTAs/SM
+                        // 2c. Persistent Stream-K Large & Skinny + ZeroSplits (when ep == None)
                         if ep == EpilogueKind::None {
                             let (st_st, st_t, st_sm) =
                                 kernel.streamk_jit_stats().expect("q4 streamk compiled");
@@ -6279,6 +6736,36 @@ mod tests {
                             assert_eq!(st_sm, 33_856);
                             assert_eq!(st_occ.active_blocks_per_sm, 2);
 
+                            let (sst_st, sst_t, sst_sm) = kernel
+                                .skinny_streamk_jit_stats()
+                                .expect("q4 skinny streamk compiled");
+                            let sst_regs = sst_st.registers.expect("q4 skinny streamk regs");
+                            let sst_spills = sst_st.spill_stores_bytes.unwrap_or(0)
+                                + sst_st.spill_loads_bytes.unwrap_or(0);
+                            let sst_stack = sst_st.stack_frame_bytes.unwrap_or(0);
+                            let sst_occ =
+                                crate::arch::compute_occupancy(target, sst_t, sst_regs, sst_sm);
+                            if gs == 32 || gs == 128 {
+                                eprintln!(
+                                    "[JIT] skinny_sk {mode} g{gs} {target}: regs={sst_regs} spills={sst_spills} stack={sst_stack} smem={sst_sm} occ={:.1}%",
+                                    sst_occ.percent()
+                                );
+                            }
+                            assert!(
+                                sst_regs <= 128,
+                                "q4 skinny streamk {mode} g{gs} {target} exceeded 128 regs: {sst_regs}"
+                            );
+                            assert_eq!(sst_spills, 0);
+                            assert_eq!(sst_stack, 0);
+                            assert!(
+                                sst_sm <= 24_576,
+                                "q4 skinny streamk {mode} g{gs} {target} smem={sst_sm} > 24576"
+                            );
+                            assert_eq!(
+                                sst_occ.active_blocks_per_sm, 4,
+                                "q4 skinny streamk {mode} g{gs} {target} lost 4 CTAs/SM (25%) occ"
+                            );
+
                             let z_st = kernel.streamk_zero_jit_stats().expect("q4 streamk zero");
                             assert_eq!(
                                 z_st.spill_stores_bytes.unwrap_or(0)
@@ -6286,6 +6773,16 @@ mod tests {
                                 0
                             );
                             assert_eq!(z_st.stack_frame_bytes.unwrap_or(0), 0);
+
+                            let sz_st = kernel
+                                .skinny_streamk_zero_jit_stats()
+                                .expect("q4 skinny streamk zero");
+                            assert_eq!(
+                                sz_st.spill_stores_bytes.unwrap_or(0)
+                                    + sz_st.spill_loads_bytes.unwrap_or(0),
+                                0
+                            );
+                            assert_eq!(sz_st.stack_frame_bytes.unwrap_or(0), 0);
                         }
 
                         // 3. M==1 GEMV kernel: <= 64 regs, 0 spills, >= 50% occ

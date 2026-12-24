@@ -51,7 +51,7 @@ pub enum GemmF32Variant {
     Skinny16,
     /// Skinny-M (`17 <= M <= 32`) bandwidth-oriented `32x64x32` (`TM=4, TN=4`, 128 threads, single-buffered SMEM).
     Skinny32,
-    /// Low-CTA large-B NT/TT `128x128x32` (`TM=8, TN=8`, 256 threads, single-buffered SMEM + parallel-streamed A).
+    /// Large-B NT/TT `SplitStageBk32` (`128x128`, 128B/row `BK=32` B-loads over double-buffered `BK=16` SMEM, `TM=8, TN=8`, 256 threads).
     LargeBk32,
     /// Main high-throughput `128x128x16` (`TM=8, TN=8`, 256 threads, double-buffered SMEM).
     Large,
@@ -266,22 +266,22 @@ impl GemmF32Config {
         self.kernel_name_with_mode(false, false, false, false)
     }
 
-    /// Deterministic PTX entry-point symbol name including internal SMEM/streaming/Split-K/Stream-K
+    /// Deterministic PTX entry-point symbol name including internal SMEM/SplitStageBk32/Split-K/Stream-K
     /// suffix so distinct variants never collide in the CUDA driver JIT cache.
     fn kernel_name_with_mode(
         &self,
         single_buf_smem: bool,
-        stream_a: bool,
+        split_stage_bk32: bool,
         split_k: bool,
         stream_k: bool,
     ) -> String {
         let trans_a = if self.transpose_lhs { "t" } else { "n" };
         let trans_b = if self.transpose_rhs { "t" } else { "n" };
-        let mode_suffix = match (single_buf_smem, stream_a) {
+        let mode_suffix = match (single_buf_smem, split_stage_bk32) {
             (false, false) => "",
             (true, false) => "_sb",
-            (true, true) => "_sb_stra",
-            (false, true) => "_stra",
+            (false, true) => "_ssbk32",
+            (true, true) => "_sb_ssbk32",
         };
         let sk_suffix = if stream_k {
             "_streamk"
@@ -530,14 +530,12 @@ const fn compute_f32_split_k(
 }
 
 /// Decides whether Hybrid DP + Persistent Stream-K (`grid = (num_ctas, 1, batch)`)
-/// should run for `gemm_f32` `Large` (`128x128x16`) / `LargeBk32` (`128x128x32`).
+/// should run for `gemm_f32` `Large` (`128x128x16`) / `LargeBk32` (`SplitStageBk32`).
 ///
 /// Only activates when `epilogue == None && !has_workspace` on wave-tail-limited `Large` shapes
 /// where Stream-K eliminates partial-wave SM idle time and cuts Split-K atomic traffic:
-/// - NN/TN (`!transpose_rhs`): `total_tiles <= 128` (e.g. `128x4096x11008`, `512x4096^2`), or
-///   `total_tiles <= 256 && k >= 4096` (e.g. `2048x2048x5504`), keeping `2048^3` and `4096^3` on `sk=1`.
-/// - NT/TT (`transpose_rhs`): `total_tiles <= 128` (e.g. `128x4096x11008` via `LargeBk32` Stream-K
-///   and `512x4096^2` via `Large` Hybrid Stream-K), keeping `2048^2` and `4096^3` on `sk=1`.
+/// `total_tiles <= 128` (e.g. `128x4096x11008`, `512x4096^2`), or
+/// `total_tiles <= 256 && k >= 4096` (e.g. `2048x2048x5504`), keeping `2048^3` and `4096^3` on `sk=1`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 const fn should_use_f32_stream_k(
@@ -630,8 +628,8 @@ impl GemmF32Kernel {
                 let bk32_st = if config.bk == 16 && config.transpose_rhs {
                     Some(compile_sub_kernel(
                         ctx,
-                        sk_base_cfg.large_bk32_config(),
-                        true,
+                        sk_base_cfg,
+                        false,
                         true,
                         false,
                         true,
@@ -672,16 +670,16 @@ impl GemmF32Kernel {
                     (
                         Some(compile_sub_kernel(
                             ctx,
-                            config.large_bk32_config(),
-                            true,
+                            config,
+                            false,
                             true,
                             false,
                             false,
                         )?),
                         Some(compile_sub_kernel(
                             ctx,
-                            sk_base_cfg.large_bk32_config(),
-                            true,
+                            sk_base_cfg,
+                            false,
                             true,
                             true,
                             false,
@@ -763,7 +761,7 @@ impl GemmF32Kernel {
             let ctas =
                 u64::from(m.div_ceil(128)) * u64::from(n.div_ceil(128)) * u64::from(batch);
             let b_bytes = u64::from(n) * u64::from(k) * 4;
-            if ctas < LARGE_BK32_MAX_CTAS && b_bytes > LARGE_BK32_MIN_B_BYTES {
+            if ctas < LARGE_BK32_MAX_CTAS && b_bytes >= LARGE_BK32_MIN_B_BYTES {
                 GemmF32Variant::LargeBk32
             } else {
                 GemmF32Variant::Large
@@ -1080,6 +1078,7 @@ impl GemmF32Kernel {
             sub.bn,
             chunk_k,
             self.sm_count,
+            2,
         )
         .ok_or_else(|| {
             CodegenError::InvalidLaunch("Stream-K total_work overflowed u32".into())
@@ -1372,13 +1371,14 @@ fn compile_sub_kernel(
     ctx: &DeviceContext,
     cfg: GemmF32Config,
     single_buf_smem: bool,
-    stream_a: bool,
+    split_stage_bk32: bool,
     split_k: bool,
     stream_k: bool,
 ) -> Result<CompiledSubKernel> {
-    let ptx = emit_gemm_f32_ptx_impl(&cfg, single_buf_smem, stream_a, split_k, stream_k)?;
+    let ptx =
+        emit_gemm_f32_ptx_impl(&cfg, single_buf_smem, split_stage_bk32, split_k, stream_k)?;
     let module = PtxModule::load(ctx, &ptx, cfg.max_registers)?;
-    let name = cfg.kernel_name_with_mode(single_buf_smem, stream_a, split_k, stream_k);
+    let name = cfg.kernel_name_with_mode(single_buf_smem, split_stage_bk32, split_k, stream_k);
     let kernel = module.kernel(&name)?;
     let base_smem = if single_buf_smem {
         cfg.as_stage_bytes() + cfg.bs_stage_bytes()
@@ -1407,11 +1407,12 @@ pub fn emit_gemm_f32_ptx(config: &GemmF32Config) -> Result<String> {
 fn emit_gemm_f32_ptx_impl(
     config: &GemmF32Config,
     single_buf_smem: bool,
-    stream_a: bool,
+    split_stage_bk32: bool,
     split_k: bool,
     stream_k: bool,
 ) -> Result<String> {
     debug_assert!(!(split_k && stream_k));
+    debug_assert!(!split_stage_bk32 || (config.uses_warp_tile() && config.bk == 16 && config.transpose_rhs && !single_buf_smem));
     if !single_buf_smem {
         config.validate()?;
     }
@@ -1419,6 +1420,7 @@ fn emit_gemm_f32_ptx_impl(
     let bm = config.bm;
     let bn = config.bn;
     let bk = config.bk;
+    let chunk_k = if split_stage_bk32 { 32 } else { bk };
     let tm = config.tm;
     let tn = config.tn;
     let num_threads = config.num_threads();
@@ -1444,7 +1446,8 @@ fn emit_gemm_f32_ptx_impl(
     let use_warp_tile = config.uses_warp_tile();
     let can_fast_path = config.supports_fast_path();
     let has_bias = !split_k && !stream_k && config.epilogue.has_bias();
-    let kernel_name = config.kernel_name_with_mode(single_buf_smem, stream_a, split_k, stream_k);
+    let kernel_name =
+        config.kernel_name_with_mode(single_buf_smem, split_stage_bk32, split_k, stream_k);
 
     let mut out = String::with_capacity(96 * 1024);
 
@@ -1479,6 +1482,9 @@ fn emit_gemm_f32_ptx_impl(
     }
     writeln!(out, ")").unwrap();
     writeln!(out, ".maxntid {num_threads}, 1, 1").unwrap();
+    if split_stage_bk32 {
+        writeln!(out, ".minnctapersm 2").unwrap();
+    }
     writeln!(out, "{{").unwrap();
 
     // Shared memory declaration (double-buffered As + Bs, plus +64B tail for Stream-K)
@@ -1490,12 +1496,21 @@ fn emit_gemm_f32_ptx_impl(
         "    .reg .pred %p_a_vec, %p_b_vec, %p_has_next, %p0, %p1, %p_ep0;"
     )
     .unwrap();
+    if split_stage_bk32 {
+        writeln!(out, "    .reg .pred %p_hi_k, %p_sub;").unwrap();
+    }
     if split_k || stream_k {
         writeln!(out, "    .reg .pred %p_atomic;").unwrap();
     }
     if can_fast_path {
         let a_pred_count = if config.transpose_lhs { 1 } else { a_steps };
-        let b_pred_count = if config.transpose_rhs { b_steps } else { 1 };
+        let b_pred_count = if split_stage_bk32 {
+            4
+        } else if config.transpose_rhs {
+            b_steps
+        } else {
+            1
+        };
         for s in 0..a_pred_count {
             writeln!(out, "    .reg .pred %p_a_{s};").unwrap();
         }
@@ -1548,16 +1563,16 @@ fn emit_gemm_f32_ptx_impl(
     )
     .unwrap();
 
-    // Prefetch staging registers for A and B (keep at least 1 slot for FALLBACK_ENTRY)
-    let a_reg_slots = if stream_a { 1 } else { a_steps };
-    for s in 0..a_reg_slots {
+    // Prefetch staging registers for A and B
+    for s in 0..a_steps {
         writeln!(
             out,
             "    .reg .f32 %fpa_{s}_0, %fpa_{s}_1, %fpa_{s}_2, %fpa_{s}_3;"
         )
         .unwrap();
     }
-    for s in 0..b_steps {
+    let b_reg_slots = if split_stage_bk32 { 4 } else { b_steps };
+    for s in 0..b_reg_slots {
         writeln!(
             out,
             "    .reg .f32 %fpb_{s}_0, %fpb_{s}_1, %fpb_{s}_2, %fpb_{s}_3;"
@@ -1565,8 +1580,13 @@ fn emit_gemm_f32_ptx_impl(
         .unwrap();
     }
 
-    // Fragment registers: double-buffered in fast path, single-buffered in generic fallback
-    let frag_a_count = if can_fast_path { 2 * tm } else { tm };
+    // Fragment registers: half-pingpong fragA[8] for SplitStageBk32 (-8r), double-buffered in
+    // standard fast path, single-buffered in generic fallback.
+    let frag_a_count = if can_fast_path && !split_stage_bk32 {
+        2 * tm
+    } else {
+        tm
+    };
     let frag_b_count = if can_fast_path { 2 * tn } else { tn };
     writeln!(out, "    .reg .f32 %fa<{frag_a_count}>;").unwrap();
     writeln!(out, "    .reg .f32 %fb<{frag_b_count}>;").unwrap();
@@ -1594,7 +1614,7 @@ fn emit_gemm_f32_ptx_impl(
     }
 
     if stream_k {
-        emit_streamk_loop_header(&mut out, bm, bn, bk, acc_count, smem_tail_off);
+        emit_streamk_loop_header(&mut out, bm, bn, chunk_k, acc_count, smem_tail_off);
     } else {
         // === ZERO ACCUMULATORS & CHECK K == 0 ===
         writeln!(out, "\n    // Zero accumulators").unwrap();
@@ -1613,7 +1633,7 @@ fn emit_gemm_f32_ptx_impl(
                 "%r_k",
                 "%r_t1",
                 "%r_t5",
-                bk,
+                chunk_k,
                 "%r_kstart",
                 "%r_kend",
                 "%r_t0",
@@ -1637,7 +1657,16 @@ fn emit_gemm_f32_ptx_impl(
     }
 
     // === FAST PIPELINED PATH (aligned full K-tiles) ===
-    if can_fast_path {
+    if split_stage_bk32 {
+        emit_split_stage_bk32_fast_path(
+            &mut out,
+            config,
+            stage_bytes,
+            split_k,
+            stream_k,
+            smem_tail_off,
+        );
+    } else if can_fast_path {
         emit_fast_path(
             &mut out,
             config,
@@ -1645,7 +1674,6 @@ fn emit_gemm_f32_ptx_impl(
             b_steps,
             stage_bytes,
             single_buf_smem,
-            stream_a,
             split_k,
             stream_k,
             smem_tail_off,
@@ -1664,6 +1692,7 @@ fn emit_gemm_f32_ptx_impl(
         config,
         a_steps,
         b_steps,
+        chunk_k,
         split_k,
         stream_k,
         smem_tail_off,
@@ -1765,6 +1794,633 @@ fn emit_smem_read_ptrs(out: &mut String, config: &GemmF32Config) {
     }
 }
 
+/// Emits the Split-Stage `BK=32` double-buffered `BK=16` SMEM fast K-loop for NT/TT `128x128`:
+/// - `B` is loaded coalesced at full `128 B/row` (`BK=32`, `vpr=8`, `4x v4.f32`) every 2nd sub-tile
+///   (`ld.global.cs.v4.f32` when `M <= 128`, `ld.global.nc.v4.f32` when `M > 128`).
+/// - `A` is loaded every `BK=16` sub-tile (`2x ld.global.nc.v4.f32`) behind 1024 FMAs.
+/// - Sub-tile 0 (`!%p_sub`) commits `A` + `@%p_hi_k` `B[16..31]` -> free Stage 1;
+///   Sub-tile 1 (`%p_sub`) prefetches `A` + `B[32..63]` and commits `A` + `@!%p_hi_k` `B[32..47]` -> Stage 0.
+/// - Half-pingpong `fragA[8]` (`-8r`) + in-place `%r_cur_a/%r_cur_b` rewind (`-2r`) + `selp` stage
+///   delta (`-1r`) keep `<= 128` regs, `0` spills, `2 CTAs/SM = 25%` occ (`33,792` / `33,856 B` SMEM).
+#[allow(clippy::too_many_arguments)]
+fn emit_split_stage_bk32_fast_path(
+    out: &mut String,
+    config: &GemmF32Config,
+    stage_bytes: u32,
+    split_k: bool,
+    stream_k: bool,
+    smem_tail_off: u32,
+) {
+    let bm = config.bm;
+    let bn = config.bn;
+    let as_stride = config.as_stride();
+    let bs_stride = config.bs_stride();
+    let as_stage_bytes = config.as_stage_bytes();
+    let use_k_slice = split_k || stream_k;
+
+    writeln!(
+        out,
+        "\n    // === SplitStageBk32 fast path setup & alignment check ==="
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [param_a];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_b, [param_b];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
+    if split_k {
+        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+        writeln!(out, "    div.u32 %r_bz, %r_t0, %r_t1;").unwrap();
+    } else {
+        writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    }
+    writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_bs, [param_bs_a];").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_a, %rd_bz, %rd_bs, %rd_a;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_bs, [param_bs_b];").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_b, %rd_bz, %rd_bs, %rd_b;").unwrap();
+
+    // Check 16B pointer alignment, ld % 4 == 0, and klen >= 32
+    let ld_a_reg = if config.transpose_lhs { "%r_m" } else { "%r_k" };
+    writeln!(out, "    and.b64 %rd_tmp, %rd_a, 15;").unwrap();
+    writeln!(out, "    setp.eq.u64 %p_a_vec, %rd_tmp, 0;").unwrap();
+    writeln!(out, "    and.b32 %r_t0, {ld_a_reg}, 3;").unwrap();
+    writeln!(out, "    setp.eq.and.u32 %p_a_vec, %r_t0, 0, %p_a_vec;").unwrap();
+
+    writeln!(out, "    and.b64 %rd_tmp, %rd_b, 15;").unwrap();
+    writeln!(out, "    setp.eq.u64 %p_b_vec, %rd_tmp, 0;").unwrap();
+    writeln!(out, "    and.b32 %r_t0, %r_k, 3;").unwrap();
+    writeln!(out, "    setp.eq.and.u32 %p_b_vec, %r_t0, 0, %p_b_vec;").unwrap();
+
+    if use_k_slice {
+        writeln!(out, "    sub.u32 %r_t1, %r_kend, %r_kstart;").unwrap();
+        writeln!(out, "    setp.ge.and.u32 %p0, %r_t1, 32, %p_a_vec;").unwrap();
+    } else {
+        writeln!(out, "    setp.ge.and.u32 %p0, %r_k, 32, %p_a_vec;").unwrap();
+    }
+    writeln!(out, "    and.pred %p0, %p0, %p_b_vec;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_ENTER;").unwrap();
+    if use_k_slice {
+        writeln!(out, "    mov.u32 %r_kbase, %r_kstart;").unwrap();
+    } else {
+        writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
+    }
+    writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
+
+    writeln!(out, "\nFAST_ENTER:").unwrap();
+    if stream_k {
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bm, [smem + {}];",
+            smem_tail_off + 12
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_bn, [smem + {}];",
+            smem_tail_off + 16
+        )
+        .unwrap();
+    } else {
+        emit_cta_swizzle(out, bm, bn);
+    }
+    emit_thread_tile_coords(out, config);
+
+    // Stage-0 SMEM base and per-thread read addresses directly in %r_cur_a, %r_cur_b (saves 2 regs)
+    writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
+    writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_wm, 7;").unwrap();
+    writeln!(out, "    shl.b32 %r_t1, %r_lm, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
+    writeln!(out, "    add.u32 %r_cur_a, %r_smem_base, %r_t0;").unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_wn, 8;").unwrap();
+    writeln!(out, "    shl.b32 %r_t1, %r_ln, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, {as_stage_bytes};").unwrap();
+    writeln!(out, "    add.u32 %r_cur_b, %r_smem_base, %r_t0;").unwrap();
+
+    // Setup A (BK=16, 2x v4.f32/thread): %r_wr_a, %p_a_*, %rd_ga
+    if !config.transpose_lhs {
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 2;").unwrap(); // row0_local (0..63)
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 3;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_local (0,4,8,12)
+        writeln!(out, "    mad.lo.u32 %r_t2, %r_t1, {as_stride}, %r_t0;").unwrap();
+        writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_wr_a, %r_smem_base, %r_t2;").unwrap();
+        writeln!(out, "    add.u32 %r_t0, %r_bm, %r_t0;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_a_0, %r_t0, %r_m;").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_t0, 64;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_a_1, %r_t2, %r_m;").unwrap();
+        if use_k_slice {
+            writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
+        }
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_k, %rd_tmp;").unwrap();
+        writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
+        writeln!(out, "    add.u64 %rd_ga, %rd_a, %rd_elem;").unwrap();
+    } else {
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 5;").unwrap(); // k0_local (0..7)
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 31;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // m_local (0..124)
+        writeln!(out, "    mad.lo.u32 %r_t2, %r_t0, {as_stride}, %r_t1;").unwrap();
+        writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_wr_a, %r_smem_base, %r_t2;").unwrap();
+        writeln!(out, "    add.u32 %r_t1, %r_bm, %r_t1;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_a_0, %r_t1, %r_m;").unwrap();
+        if use_k_slice {
+            writeln!(out, "    add.u32 %r_t0, %r_t0, %r_kstart;").unwrap();
+        }
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_m, %rd_tmp;").unwrap();
+        writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
+        writeln!(out, "    add.u64 %rd_ga, %rd_a, %rd_elem;").unwrap();
+    }
+
+    // Setup B (BK=32, vpr=8 -> 128B/row coalesced, 4x v4.f32/thread, warp-contiguous 16 rows/warp):
+    //   row0_local = (tid >> 3) * 4 (0,4,...,124), s in 0..4 => row0_local + s (stride 1*K*4!)
+    //   k_vec = tid & 7 (0..7), %p_hi_k = (k_vec >= 4), k_in_stage = (k_vec & 3) * 4 (0,4,8,12)
+    writeln!(out, "    shr.u32 %r_t0, %r_tid, 3;").unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap(); // row0_local = (tid >> 3) * 4
+    writeln!(out, "    and.b32 %r_t1, %r_tid, 7;").unwrap(); // k_vec (0..7)
+    writeln!(out, "    setp.ge.u32 %p_hi_k, %r_t1, 4;").unwrap();
+    writeln!(out, "    and.b32 %r_t2, %r_t1, 3;").unwrap();
+    writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap(); // k_in_stage (0,4,8,12)
+    writeln!(out, "    mad.lo.u32 %r_t3, %r_t2, {bs_stride}, %r_t0;").unwrap();
+    writeln!(out, "    shl.b32 %r_t3, %r_t3, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_t3, %r_t3, {as_stage_bytes};").unwrap();
+    writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_t3;").unwrap();
+
+    writeln!(out, "    add.u32 %r_t0, %r_bn, %r_t0;").unwrap(); // global row0
+    for s in 0..4u32 {
+        if s == 0 {
+            writeln!(out, "    setp.lt.u32 %p_b_0, %r_t0, %r_n;").unwrap();
+        } else {
+            writeln!(out, "    add.u32 %r_t2, %r_t0, {s};").unwrap();
+            writeln!(out, "    setp.lt.u32 %p_b_{s}, %r_t2, %r_n;").unwrap();
+        }
+    }
+    writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_local (0,4,8,12,16,20,24,28)
+    if use_k_slice {
+        writeln!(out, "    add.u32 %r_t1, %r_t1, %r_kstart;").unwrap();
+    }
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+    writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_k, %rd_tmp;").unwrap();
+    writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_gb, %rd_b, %rd_elem;").unwrap();
+
+    // === FAST PROLOGUE: A[0..15] + B[0..31] -> Stage 0 (hi-half B[16..31] stays in %fpb_0..3) ===
+    writeln!(out, "\n    // SplitStageBk32 prologue: tile 0 -> Stage 0").unwrap();
+    for s in 0..2u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %fpa_{s}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    for s in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %fpb_{s}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    emit_split_stage_bk32_load_a(out, config);
+    emit_split_stage_bk32_load_b(out, true);
+    emit_fast_smem_store_a(out, config, 2);
+    emit_split_stage_bk32_store_b(out, bs_stride, "!%p_hi_k");
+    writeln!(out, "    add.u32 %r_wr_a, %r_wr_a, {stage_bytes};").unwrap();
+    writeln!(out, "    add.u32 %r_wr_b, %r_wr_b, {stage_bytes};").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Preload kk = 0 fragments from Stage 0 into %fa0..3, %fb0..7
+    // (%fa4..7 for kk=0 is loaded inside Chunk 0 of k=0, hidden behind 32 FMAs of Chunks 0..1!)
+    emit_warp_lds_a(out, "%r_cur_a", 0, 0, 0, as_stride, None);
+    emit_warp_lds_b(out, "%r_cur_b", 0, 0, 0, bs_stride, None);
+    emit_warp_lds_b(out, "%r_cur_b", 0, 1, 0, bs_stride, None);
+
+    // Remaining BK=16 sub-tiles after sub-tile 0: kt_rem = ((klen / 32) * 2) - 1
+    if use_k_slice {
+        writeln!(out, "    sub.u32 %r_t0, %r_kend, %r_kstart;").unwrap();
+        writeln!(out, "    shr.u32 %r_kt_rem, %r_t0, 5;").unwrap();
+    } else {
+        writeln!(out, "    shr.u32 %r_kt_rem, %r_k, 5;").unwrap();
+    }
+    writeln!(out, "    shl.b32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
+    writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
+    // %p_sub = false (sub-tile 0: reading Stage 0, writing Stage 1)
+    writeln!(out, "    setp.ne.u32 %p_sub, %r_tid, %r_tid;").unwrap();
+
+    // === UNIFIED DOUBLE-BUFFERED SPLIT-STAGE K-LOOP ===
+    let inner_pairs = 7u32; // (16 / 2) - 1
+    let rewind_a = inner_pairs * 2 * as_stride * 4;
+    let rewind_b = inner_pairs * 2 * bs_stride * 4;
+
+    writeln!(out, "\nFAST_K_LOOP:").unwrap();
+    writeln!(out, "    setp.gt.u32 %p_has_next, %r_kt_rem, 0;").unwrap();
+    writeln!(out, "    @!%p_has_next bra FAST_SKIP_PREFETCH;").unwrap();
+    emit_split_stage_bk32_load_a(out, config);
+    writeln!(out, "    @%p_sub bra FAST_SKIP_PREFETCH;").unwrap();
+    emit_split_stage_bk32_store_b(out, bs_stride, "%p_hi_k");
+    writeln!(out, "    setp.ge.u32 %p0, %r_kt_rem, 2;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_SKIP_PREFETCH;").unwrap();
+    emit_split_stage_bk32_load_b(out, true);
+    writeln!(out, "FAST_SKIP_PREFETCH:").unwrap();
+
+    // Shared rolled-by-2 inner loop (1-LDS-per-chunk half-pingpong fragA[8] + full fragB[2][8])
+    writeln!(out, "    add.u32 %r_kk, %r_cur_a, {rewind_a};").unwrap();
+    writeln!(out, "FAST_INNER_PAIR:").unwrap();
+    emit_warp_k_step_half_a(
+        out,
+        "%r_cur_a",
+        "%r_cur_b",
+        0,
+        1,
+        0,
+        Some(1),
+        as_stride,
+        bs_stride,
+    );
+    emit_warp_k_step_half_a(
+        out,
+        "%r_cur_a",
+        "%r_cur_b",
+        1,
+        0,
+        1,
+        Some(2),
+        as_stride,
+        bs_stride,
+    );
+    writeln!(
+        out,
+        "    add.u32 %r_cur_a, %r_cur_a, {};",
+        2 * as_stride * 4
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    add.u32 %r_cur_b, %r_cur_b, {};",
+        2 * bs_stride * 4
+    )
+    .unwrap();
+    writeln!(out, "    setp.ne.u32 %p0, %r_cur_a, %r_kk;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_INNER_PAIR;").unwrap();
+
+    // Final pair: k = 14 (preload k = 15) and k = 15 (overlaps next-stage A & lo-B SMEM stores
+    // into Chunks 0..3 with ZERO extra registers: %p0 = %p_has_next && %p_sub && !%p_hi_k!)
+    emit_warp_k_step_half_a(
+        out,
+        "%r_cur_a",
+        "%r_cur_b",
+        0,
+        1,
+        0,
+        Some(1),
+        as_stride,
+        bs_stride,
+    );
+    writeln!(out, "    and.pred %p0, %p_has_next, %p_sub;").unwrap();
+    writeln!(out, "    and.pred %p0, %p0, !%p_hi_k;").unwrap();
+    emit_warp_k_step_half_a_final_commit(out, config, as_stride, bs_stride);
+
+    // End of sub-tile: check exit, sync, rewind & flip stage
+    writeln!(out, "    @!%p_has_next bra FAST_LOOP_DONE;").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    let neg_stage = -(stage_bytes as i32);
+    writeln!(
+        out,
+        "    selp.s32 %r_t0, {neg_stage}, {stage_bytes}, %p_sub;"
+    )
+    .unwrap();
+    writeln!(out, "    sub.u32 %r_cur_a, %r_cur_a, {rewind_a};").unwrap();
+    writeln!(out, "    sub.u32 %r_cur_b, %r_cur_b, {rewind_b};").unwrap();
+    writeln!(out, "    add.s32 %r_cur_a, %r_cur_a, %r_t0;").unwrap();
+    writeln!(out, "    add.s32 %r_cur_b, %r_cur_b, %r_t0;").unwrap();
+    writeln!(out, "    sub.s32 %r_wr_a, %r_wr_a, %r_t0;").unwrap();
+    writeln!(out, "    sub.s32 %r_wr_b, %r_wr_b, %r_t0;").unwrap();
+    writeln!(out, "    not.pred %p_sub, %p_sub;").unwrap();
+
+    emit_warp_lds_a(out, "%r_cur_a", 0, 0, 0, as_stride, None);
+    emit_warp_lds_b(out, "%r_cur_b", 0, 0, 0, bs_stride, None);
+    emit_warp_lds_b(out, "%r_cur_b", 0, 1, 0, bs_stride, None);
+
+    writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
+    writeln!(out, "    bra FAST_K_LOOP;").unwrap();
+
+    // Check if klen % 32 != 0 requires 1..2 tail BK=16 tiles in fallback
+    writeln!(out, "\nFAST_LOOP_DONE:").unwrap();
+    if stream_k {
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_kstart, [smem + {}];",
+            smem_tail_off + 20
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    ld.shared.u32 %r_kend, [smem + {}];",
+            smem_tail_off + 24
+        )
+        .unwrap();
+        writeln!(out, "    sub.u32 %r_t1, %r_kend, %r_kstart;").unwrap();
+        writeln!(out, "    and.b32 %r_t0, %r_t1, 31;").unwrap();
+        writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    sub.u32 %r_kbase, %r_kend, %r_t0;").unwrap();
+    } else if split_k {
+        writeln!(out, "    ld.param.u32 %r_k, [param_k];").unwrap();
+        writeln!(out, "    mov.u32 %r_t0, %ctaid.z;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_t1, [param_split_k];").unwrap();
+        writeln!(out, "    rem.u32 %r_t5, %r_t0, %r_t1;").unwrap();
+        emit_splitk_chunk_bounds(
+            out,
+            "%r_k",
+            "%r_t1",
+            "%r_t5",
+            32,
+            "%r_kstart",
+            "%r_kend",
+            "%r_t0",
+            "%r_t2",
+            "%r_t3",
+            "%r_t4",
+            "%p0",
+        );
+        writeln!(out, "    sub.u32 %r_t1, %r_kend, %r_kstart;").unwrap();
+        writeln!(out, "    and.b32 %r_t0, %r_t1, 31;").unwrap();
+        writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    sub.u32 %r_kbase, %r_kend, %r_t0;").unwrap();
+    } else {
+        writeln!(out, "    ld.param.u32 %r_k, [param_k];").unwrap();
+        writeln!(out, "    and.b32 %r_t0, %r_k, 31;").unwrap();
+        writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    sub.u32 %r_kbase, %r_k, %r_t0;").unwrap();
+    }
+}
+
+/// Loads `A` (`128x16`, `2x ld.global.nc.v4.f32`) reloading `param_k`/`param_m` from constant
+/// cache so `ptxas` does not hoist 64-bit step pointers across `FAST_INNER_PAIR`.
+fn emit_split_stage_bk32_load_a(out: &mut String, config: &GemmF32Config) {
+    if !config.transpose_lhs {
+        writeln!(out, "    ld.param.u32 %r_t0, [param_k];").unwrap();
+        writeln!(
+            out,
+            "    @%p_a_0 ld.global.nc.v4.f32 {{%fpa_0_0, %fpa_0_1, %fpa_0_2, %fpa_0_3}}, [%rd_ga];"
+        )
+        .unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_tmp, %r_t0, 256, %rd_ga;").unwrap();
+        writeln!(
+            out,
+            "    @%p_a_1 ld.global.nc.v4.f32 {{%fpa_1_0, %fpa_1_1, %fpa_1_2, %fpa_1_3}}, [%rd_tmp];"
+        )
+        .unwrap();
+        writeln!(out, "    add.u64 %rd_ga, %rd_ga, 64;").unwrap();
+    } else {
+        writeln!(out, "    ld.param.u32 %r_t0, [param_m];").unwrap();
+        writeln!(
+            out,
+            "    @%p_a_0 ld.global.nc.v4.f32 {{%fpa_0_0, %fpa_0_1, %fpa_0_2, %fpa_0_3}}, [%rd_ga];"
+        )
+        .unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_tmp, %r_t0, 32, %rd_ga;").unwrap();
+        writeln!(
+            out,
+            "    @%p_a_0 ld.global.nc.v4.f32 {{%fpa_1_0, %fpa_1_1, %fpa_1_2, %fpa_1_3}}, [%rd_tmp];"
+        )
+        .unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_ga, %r_t0, 64, %rd_ga;").unwrap();
+    }
+}
+
+/// Loads `B[N, K]` (`128x32`, `vpr=8` -> `128 B/row`, `4x v4.f32/thread`), advancing `%rd_gb += 128`.
+/// Reloads `param_k` and steps `%rd_tmp` sequentially to avoid hoisting 64-bit induction variables.
+fn emit_split_stage_bk32_load_b(out: &mut String, streaming_b: bool) {
+    let ld_op = if streaming_b {
+        "ld.global.cs.v4.f32"
+    } else {
+        "ld.global.nc.v4.f32"
+    };
+    writeln!(out, "    ld.param.u32 %r_t1, [param_k];").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_addr, %r_t1;").unwrap();
+    writeln!(out, "    shl.b64 %rd_addr, %rd_addr, 2;").unwrap(); // 1 * K * 4 bytes (adjacent rows!)
+    writeln!(out, "    mov.u64 %rd_tmp, %rd_gb;").unwrap();
+    for s in 0..4u32 {
+        if s > 0 {
+            writeln!(out, "    add.u64 %rd_tmp, %rd_tmp, %rd_addr;").unwrap();
+        }
+        writeln!(
+            out,
+            "    @%p_b_{s} {ld_op} {{%fpb_{s}_0, %fpb_{s}_1, %fpb_{s}_2, %fpb_{s}_3}}, [%rd_tmp];"
+        )
+        .unwrap();
+    }
+    writeln!(out, "    add.u64 %rd_gb, %rd_gb, 128;").unwrap();
+}
+
+/// Predicated SMEM stores for the active half of `B[128x32]` (`4x4` floats) into `BK=16` SMEM stage.
+fn emit_split_stage_bk32_store_b(out: &mut String, bs_stride: u32, pred: &str) {
+    for s in 0..4u32 {
+        for c in 0..4u32 {
+            let off = (c * bs_stride + s) * 4;
+            writeln!(
+                out,
+                "    @{pred} st.shared.f32 [%r_wr_b + {off}], %fpb_{s}_{c};"
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// Emits `k = 15` (`cur_b = 1`, `next_k = None`) for `SplitStageBk32`, overlapping predicated
+/// next-stage `A` (`@%p_has_next`, 8 STS) and lo-half `B` (`@%p0`, 16 STS) SMEM stores across
+/// the 4 FMA chunks (64 FMAs) with zero extra registers.
+fn emit_warp_k_step_half_a_final_commit(
+    out: &mut String,
+    config: &GemmF32Config,
+    as_stride: u32,
+    bs_stride: u32,
+) {
+    // Chunk 0 (i = 0, 1): LDS %fa4..7 (cur_k = 1) + B step 0 (4 STS) + 16 FMAs
+    emit_warp_lds_a(out, "%r_cur_a", 0, 1, 1, as_stride, None);
+    for c in 0..4u32 {
+        let off = (c * bs_stride) * 4;
+        writeln!(out, "    @%p0 st.shared.f32 [%r_wr_b + {off}], %fpb_0_{c};").unwrap();
+    }
+    for i in 0..2u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                8 + j
+            )
+            .unwrap();
+        }
+    }
+    // Chunk 1 (i = 2, 3): A step 0 + B step 1 + 16 FMAs
+    if !config.transpose_lhs {
+        for c in 0..4u32 {
+            let off = c * as_stride * 4;
+            writeln!(
+                out,
+                "    @%p_has_next st.shared.f32 [%r_wr_a + {off}], %fpa_0_{c};"
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "    @%p_has_next st.shared.v4.f32 [%r_wr_a], {{%fpa_0_0, %fpa_0_1, %fpa_0_2, %fpa_0_3}};"
+        )
+        .unwrap();
+    }
+    for c in 0..4u32 {
+        let off = (c * bs_stride + 1) * 4;
+        writeln!(out, "    @%p0 st.shared.f32 [%r_wr_b + {off}], %fpb_1_{c};").unwrap();
+    }
+    for i in 2..4u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                8 + j
+            )
+            .unwrap();
+        }
+    }
+    // Chunk 2 (i = 4, 5): A step 1 + B step 2 + 16 FMAs
+    if !config.transpose_lhs {
+        for c in 0..4u32 {
+            let off = (c * as_stride + 64) * 4;
+            writeln!(
+                out,
+                "    @%p_has_next st.shared.f32 [%r_wr_a + {off}], %fpa_1_{c};"
+            )
+            .unwrap();
+        }
+    } else {
+        let off = 8 * as_stride * 4;
+        writeln!(
+            out,
+            "    @%p_has_next st.shared.v4.f32 [%r_wr_a + {off}], {{%fpa_1_0, %fpa_1_1, %fpa_1_2, %fpa_1_3}};"
+        )
+        .unwrap();
+    }
+    for c in 0..4u32 {
+        let off = (c * bs_stride + 2) * 4;
+        writeln!(out, "    @%p0 st.shared.f32 [%r_wr_b + {off}], %fpb_2_{c};").unwrap();
+    }
+    for i in 4..6u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                8 + j
+            )
+            .unwrap();
+        }
+    }
+    // Chunk 3 (i = 6, 7): B step 3 + 16 FMAs
+    for c in 0..4u32 {
+        let off = (c * bs_stride + 3) * 4;
+        writeln!(out, "    @%p0 st.shared.f32 [%r_wr_b + {off}], %fpb_3_{c};").unwrap();
+    }
+    for i in 6..8u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                8 + j
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// Emits 64 FMAs with 1-LDS-per-chunk half-pingpong `fragA[8]` (`%fa0..7`) and double-buffered
+/// `fragB[2][8]` (`%fb0..15`), matching `Large`'s exact 4x(1 LDS.128 + 16 FFMA) schedule:
+/// - Chunk 0 (`i=0..1`): `LDS %fa4..7 (cur_k)`  (32 FMAs before Chunk 2!)
+/// - Chunk 1 (`i=2..3`): `LDS %fb[nxt][0..3] (next_k)` (48 FMAs before `next_k` Chunk 0!)
+/// - Chunk 2 (`i=4..5`): `LDS %fa0..3 (next_k)` (32 FMAs before `next_k` Chunk 0!)
+/// - Chunk 3 (`i=6..7`): `LDS %fb[nxt][4..7] (next_k)` (20 FMAs before `next_k` Chunk 0 `j=4..7`!)
+#[allow(clippy::too_many_arguments)]
+fn emit_warp_k_step_half_a(
+    out: &mut String,
+    base_a: &str,
+    base_b: &str,
+    cur_b: u32,
+    nxt_b: u32,
+    cur_k: u32,
+    next_k: Option<u32>,
+    as_stride: u32,
+    bs_stride: u32,
+) {
+    let fb_off = cur_b * 8;
+    // Chunk 0 (i = 0, 1): load %fa4..7 for CURRENT k (hidden behind 32 FMAs of chunks 0 & 1!)
+    emit_warp_lds_a(out, base_a, 0, 1, cur_k, as_stride, None);
+    for i in 0..2u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                fb_off + j
+            )
+            .unwrap();
+        }
+    }
+    // Chunk 1 (i = 2, 3): preload next B[0..3]
+    if let Some(k_off) = next_k {
+        emit_warp_lds_b(out, base_b, nxt_b, 0, k_off, bs_stride, None);
+    }
+    for i in 2..4u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                fb_off + j
+            )
+            .unwrap();
+        }
+    }
+    // Chunk 2 (i = 4, 5): %fa0..3 dead -> preload next A[0..3]
+    if let Some(k_off) = next_k {
+        emit_warp_lds_a(out, base_a, 0, 0, k_off, as_stride, None);
+    }
+    for i in 4..6u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                fb_off + j
+            )
+            .unwrap();
+        }
+    }
+    // Chunk 3 (i = 6, 7): preload next B[4..7]
+    if let Some(k_off) = next_k {
+        emit_warp_lds_b(out, base_b, nxt_b, 1, k_off, bs_stride, None);
+    }
+    for i in 6..8u32 {
+        for j in 0..8u32 {
+            let c_idx = i * 8 + j;
+            writeln!(
+                out,
+                "    fma.rn.f32 %fc{c_idx}, %fa{i}, %fb{}, %fc{c_idx};",
+                fb_off + j
+            )
+            .unwrap();
+        }
+    }
+}
+
 /// Emits the hoisted-pointer, double-buffered, fragment-pipelined fast K-loop for `128x128x{8,16}`.
 #[allow(clippy::too_many_arguments)]
 fn emit_fast_path(
@@ -1774,7 +2430,6 @@ fn emit_fast_path(
     b_steps: u32,
     stage_bytes: u32,
     single_buf_smem: bool,
-    stream_a: bool,
     split_k: bool,
     stream_k: bool,
     smem_tail_off: u32,
@@ -1950,25 +2605,19 @@ fn emit_fast_path(
 
     // === FAST PROLOGUE: load tile 0 into SMEM stage 0 ===
     writeln!(out, "\n    // Fast prologue: tile 0 -> SMEM stage 0").unwrap();
-    if !stream_a {
-        for s in 0..a_steps {
-            for c in 0..4u32 {
-                writeln!(out, "    mov.f32 %fpa_{s}_{c}, 0f00000000;").unwrap();
-            }
+    for s in 0..a_steps {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %fpa_{s}_{c}, 0f00000000;").unwrap();
         }
     }
-    if stream_a {
-        emit_fast_stream_load_store_a(out, config, a_steps, b_steps);
-    } else {
-        emit_fast_global_load_a(out, config, a_steps);
-        emit_fast_smem_store_a(out, config, a_steps);
-    }
+    emit_fast_global_load_a(out, config, a_steps);
+    emit_fast_smem_store_a(out, config, a_steps);
     for s in 0..b_steps {
         for c in 0..4u32 {
             writeln!(out, "    mov.f32 %fpb_{s}_{c}, 0f00000000;").unwrap();
         }
     }
-    emit_fast_global_load_b(out, config, b_steps, stream_a);
+    emit_fast_global_load_b(out, config, b_steps, false);
     emit_fast_smem_store_b(out, config, b_steps);
     if !single_buf_smem {
         writeln!(out, "    add.u32 %r_wr_a, %r_wr_a, {stage_bytes};").unwrap();
@@ -2017,22 +2666,8 @@ fn emit_fast_path(
     writeln!(out, "\nFAST_K_LOOP:").unwrap();
     writeln!(out, "    setp.gt.u32 %p_has_next, %r_kt_rem, 0;").unwrap();
     writeln!(out, "    @!%p_has_next bra FAST_SKIP_PREFETCH;").unwrap();
-    if !stream_a {
-        emit_fast_global_load_a(out, config, a_steps);
-    } else {
-        // Re-zero OOB slots in %fpb_* since stream_a reuses %fpb_* after st.shared(B)
-        for s in 0..b_steps {
-            let bp = if config.transpose_rhs {
-                format!("%p_b_{s}")
-            } else {
-                "%p_b_0".to_string()
-            };
-            for c in 0..4u32 {
-                writeln!(out, "    @!{bp} mov.f32 %fpb_{s}_{c}, 0f00000000;").unwrap();
-            }
-        }
-    }
-    emit_fast_global_load_b(out, config, b_steps, stream_a);
+    emit_fast_global_load_a(out, config, a_steps);
+    emit_fast_global_load_b(out, config, b_steps, false);
     writeln!(out, "FAST_SKIP_PREFETCH:").unwrap();
 
     if config.uses_warp_tile() {
@@ -2150,13 +2785,8 @@ fn emit_fast_path(
     if single_buf_smem {
         writeln!(out, "    bar.sync 0;").unwrap();
     }
-    if stream_a {
-        emit_fast_smem_store_b(out, config, b_steps);
-        emit_fast_stream_load_store_a(out, config, a_steps, b_steps);
-    } else {
-        emit_fast_smem_store_a(out, config, a_steps);
-        emit_fast_smem_store_b(out, config, b_steps);
-    }
+    emit_fast_smem_store_a(out, config, a_steps);
+    emit_fast_smem_store_b(out, config, b_steps);
     writeln!(out, "    bar.sync 0;").unwrap();
     if !single_buf_smem {
         writeln!(out, "    add.s32 %r_rd_a, %r_rd_a, %r_stage_delta;").unwrap();
@@ -2244,96 +2874,6 @@ fn emit_fast_path(
         writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
         writeln!(out, "    bar.sync 0;").unwrap();
         writeln!(out, "    sub.u32 %r_kbase, %r_k, %r_t0;").unwrap();
-    }
-}
-
-/// Loads A in parallel batches reusing `%fpb_0..(b_steps)` after B is committed to SMEM.
-fn emit_fast_stream_load_store_a(
-    out: &mut String,
-    config: &GemmF32Config,
-    a_steps: u32,
-    b_steps: u32,
-) {
-    let bk = config.bk;
-    let as_stride = config.as_stride();
-    let num_threads = config.num_threads();
-    let chunk = b_steps.max(1);
-    if !config.transpose_lhs {
-        let rows_per_step = num_threads / (bk / 4);
-        let mut s0 = 0u32;
-        while s0 < a_steps {
-            let s1 = (s0 + chunk).min(a_steps);
-            for s in s0..s1 {
-                let slot = s - s0;
-                for c in 0..4u32 {
-                    writeln!(out, "    @!%p_a_{s} mov.f32 %fpb_{slot}_{c}, 0f00000000;").unwrap();
-                }
-                let addr_reg = if s == 0 {
-                    "%rd_ga"
-                } else {
-                    writeln!(
-                        out,
-                        "    mad.wide.u32 %rd_tmp, %r_k, {}, %rd_ga;",
-                        s * rows_per_step * 4
-                    )
-                    .unwrap();
-                    "%rd_tmp"
-                };
-                writeln!(
-                    out,
-                    "    @%p_a_{s} ld.global.nc.v4.f32 {{%fpb_{slot}_0, %fpb_{slot}_1, %fpb_{slot}_2, %fpb_{slot}_3}}, [{addr_reg}];"
-                )
-                .unwrap();
-            }
-            for s in s0..s1 {
-                let slot = s - s0;
-                for c in 0..4u32 {
-                    let off = (c * as_stride + s * rows_per_step) * 4;
-                    writeln!(out, "    st.shared.f32 [%r_wr_a + {off}], %fpb_{slot}_{c};").unwrap();
-                }
-            }
-            s0 = s1;
-        }
-        writeln!(out, "    add.u64 %rd_ga, %rd_ga, {};", bk * 4).unwrap();
-    } else {
-        let k_per_step = num_threads / (config.bm / 4);
-        let mut s0 = 0u32;
-        while s0 < a_steps {
-            let s1 = (s0 + chunk).min(a_steps);
-            for s in s0..s1 {
-                let slot = s - s0;
-                for c in 0..4u32 {
-                    writeln!(out, "    @!%p_a_0 mov.f32 %fpb_{slot}_{c}, 0f00000000;").unwrap();
-                }
-                let addr_reg = if s == 0 {
-                    "%rd_ga"
-                } else {
-                    writeln!(
-                        out,
-                        "    mad.wide.u32 %rd_tmp, %r_m, {}, %rd_ga;",
-                        s * k_per_step * 4
-                    )
-                    .unwrap();
-                    "%rd_tmp"
-                };
-                writeln!(
-                    out,
-                    "    @%p_a_0 ld.global.nc.v4.f32 {{%fpb_{slot}_0, %fpb_{slot}_1, %fpb_{slot}_2, %fpb_{slot}_3}}, [{addr_reg}];"
-                )
-                .unwrap();
-            }
-            for s in s0..s1 {
-                let slot = s - s0;
-                let off = s * k_per_step * as_stride * 4;
-                writeln!(
-                    out,
-                    "    st.shared.v4.f32 [%r_wr_a + {off}], {{%fpb_{slot}_0, %fpb_{slot}_1, %fpb_{slot}_2, %fpb_{slot}_3}};"
-                )
-                .unwrap();
-            }
-            s0 = s1;
-        }
-        writeln!(out, "    mad.wide.u32 %rd_ga, %r_m, {}, %rd_ga;", bk * 4).unwrap();
     }
 }
 
@@ -2718,11 +3258,13 @@ fn emit_k_step_interleaved(
 }
 
 /// Emits the compact, exact scalar-guarded fallback loop for odd/unaligned shapes and `K % BK != 0` tails.
+#[allow(clippy::too_many_arguments)]
 fn emit_fallback_path(
     out: &mut String,
     config: &GemmF32Config,
     a_steps: u32,
     b_steps: u32,
+    chunk_k: u32,
     split_k: bool,
     stream_k: bool,
     smem_tail_off: u32,
@@ -2765,7 +3307,7 @@ fn emit_fallback_path(
             "%r_k",
             "%r_t1",
             "%r_t5",
-            bk,
+            chunk_k,
             "%r_kstart",
             "%r_kend",
             "%r_t0",
@@ -3421,13 +3963,14 @@ mod tests {
         assert_eq!(k_nn.select_variant(32, 4096, 4096, 1), GemmF32Variant::Skinny32);
         assert_eq!(k_nt.select_variant(32, 4096, 4096, 1), GemmF32Variant::Skinny32);
 
-        // Low-CTA large-B NT dispatches to LargeBk32; NN stays on Large
+        // Low-CTA large-B NT (>= 64 MB) dispatches to LargeBk32; NN stays on Large
         assert_eq!(k_nt.select_variant(128, 4096, 11008, 1), GemmF32Variant::LargeBk32);
         assert_eq!(k_nt.select_variant(128, 4096, 6144, 1), GemmF32Variant::LargeBk32);
+        assert_eq!(k_nt.select_variant(128, 4096, 4096, 1), GemmF32Variant::LargeBk32);
         assert_eq!(k_nn.select_variant(128, 4096, 11008, 1), GemmF32Variant::Large);
 
-        // Large / well-balanced shapes stay on Large (zero regression)
-        assert_eq!(k_nt.select_variant(128, 4096, 4096, 1), GemmF32Variant::Large);
+        // Smaller-B or well-balanced shapes stay on Large (zero regression)
+        assert_eq!(k_nt.select_variant(128, 2048, 4096, 1), GemmF32Variant::Large);
         assert_eq!(k_nt.select_variant(256, 4096, 11008, 1), GemmF32Variant::Large);
         assert_eq!(k_nt.select_variant(512, 4096, 4096, 1), GemmF32Variant::Large);
         assert_eq!(k_nt.select_variant(2048, 2048, 5504, 1), GemmF32Variant::Large);
@@ -3445,11 +3988,16 @@ mod tests {
         for (t_lhs, t_rhs) in [(false, true), (true, true)] {
             for ep in [EpilogueKind::None, EpilogueKind::BiasSiLU] {
                 let base_cfg = GemmF32Config::baseline(t_lhs, t_rhs, ep, TargetArch::Sm61);
-                let bk32_cfg = base_cfg.large_bk32_config();
-                let sub = compile_sub_kernel(&ctx, bk32_cfg, true, true, false, false)
-                    .expect("compile bk32");
+                let sub = compile_sub_kernel(&ctx, base_cfg, false, true, false, false)
+                    .expect("compile split_stage_bk32");
 
-                for &(m, n, k) in &[(128u32, 128u32, 64u32), (131, 129, 67), (37, 53, 35), (64, 64, 17)] {
+                for &(m, n, k) in &[
+                    (128u32, 128u32, 64u32),
+                    (128, 128, 48),
+                    (131, 129, 67),
+                    (37, 53, 35),
+                    (64, 64, 17),
+                ] {
                     let a_f32: Vec<f32> = (0..(m * k) as usize)
                         .map(|i| ((i * 37 + 11) % 97) as f32 * 0.02 - 1.0)
                         .collect();
