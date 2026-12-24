@@ -2118,7 +2118,8 @@ fn verify_sm52_ptx_jit_all_variants() {
                             s.spill_stores_bytes.unwrap_or(0) + s.spill_loads_bytes.unwrap_or(0);
                         let sstack = s.stack_frame_bytes.unwrap_or(0);
                         let max_regs = match v {
-                            GemmQ4Variant::GemvBatch | GemmQ4Variant::Skinny => 96,
+                            GemmQ4Variant::GemvBatch => 96,
+                            GemmQ4Variant::Skinny => 160,
                             _ => 64,
                         };
                         assert!(
@@ -2135,9 +2136,10 @@ fn verify_sm52_ptx_jit_all_variants() {
                         );
                     }
                     // Verify Q4 Split-K Pass-1 (Large & Skinny) + Pass-2 reduce
-                    for (sk_var, reg_cap) in
-                        [(GemmQ4Variant::Large, 128u32), (GemmQ4Variant::Skinny, 96u32)]
-                    {
+                    for (sk_var, reg_cap) in [
+                        (GemmQ4Variant::Large, 128u32),
+                        (GemmQ4Variant::Skinny, 160u32),
+                    ] {
                         let (sk_st, sk_t, sk_sm) = kernel.variant_splitk_jit_stats(sk_var);
                         let sk_regs = sk_st.registers.unwrap_or(0);
                         let sk_spills = sk_st.spill_stores_bytes.unwrap_or(0)

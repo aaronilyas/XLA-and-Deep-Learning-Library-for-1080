@@ -707,3 +707,16 @@ timestamp,commit,phase,kernel_or_model,metric_name,value,baseline_value,vram_mb,
 2026-12-24T05:08:00Z,49fe388,phase3-iter6,gemm_f32_NT_4096x4096x4096,tflops,8.35,4.7006,192.00,accepted
 2026-12-24T05:08:00Z,49fe388,phase3-iter6,gemm_f32_NN_16x4096x4096,dram_gbps,245.3,106.31,64.50,accepted
 2026-12-24T05:08:00Z,49fe388,phase3-iter6,gemm_f32_NT_16x4096x4096,dram_gbps,238.4,83.99,64.50,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_f32_NN_128x4096x11008,tflops,8.14,6.4817,179.38,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_f32_NT_128x4096x11008,tflops,7.03,2.5415,179.38,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_f32_NN_4096x4096x4096,tflops,8.52,7.8203,192.00,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_f32_NT_4096x4096x4096,tflops,8.40,4.7006,192.00,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_f32_NN_16x4096x4096,dram_gbps,245.5,106.31,64.50,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NT_g32_128x4096x4096,tflops,7.13,3.0764,14.00,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NN_g32_128x4096x4096,tflops,7.06,4.3652,14.00,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NT_g32_32x4096x4096,tflops,5.18,0.7949,11.00,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NN_g32_32x4096x4096,tflops,5.29,1.1194,11.00,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NT_g128_32x4096x4096,tflops,5.48,0.7896,9.50,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NN_g128_32x4096x4096,tflops,5.24,1.1861,9.50,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NT_g32_4096x4096x4096,tflops,8.23,3.7871,138.00,accepted
+2026-12-24T05:41:00Z,3479162,phase3-iter7,gemm_q4_f32_NN_g32_4096x4096x4096,tflops,8.04,5.5048,138.00,accepted
