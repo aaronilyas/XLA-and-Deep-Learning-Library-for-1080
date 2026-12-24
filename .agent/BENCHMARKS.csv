@@ -768,3 +768,10 @@ timestamp,commit,phase,kernel_or_model,metric_name,value,baseline_value,vram_mb,
 2026-12-24T15:18:00Z,b2869f4,phase3-iter15,gemm_q4_f32_NN_g128_8x4096x4096,tflops,4.115,0.2800,9.17,accepted
 2026-12-24T15:18:00Z,b2869f4,phase3-iter15,gemm_f32_NT_2048x2048x5504,tflops,8.315,4.9800,102.00,accepted
 2026-12-24T15:18:00Z,b2869f4,phase3-iter15,gemm_f32_NT_2048x2048x2048,tflops,8.514,4.7000,48.00,accepted
+2026-12-24T16:08:00Z,287eaab,phase3-iter16,gemm_q4_f32_NN_g128_8x4096x4096,tflops,4.338,0.2800,9.17,accepted
+2026-12-24T16:08:00Z,287eaab,phase3-iter16,gemm_q4_f32_NN_g32_8x4096x4096,tflops,3.964,0.2800,10.75,accepted
+2026-12-24T16:29:00Z,7d69ff3,phase3-iter17,gemm_q4_f32_NT_g32_32x4096x4096,tflops,5.937,0.7900,11.00,accepted
+2026-12-24T16:29:00Z,7d69ff3,phase3-iter17,gemm_q4_f32_NT_g128_32x4096x4096,tflops,6.228,0.7850,9.50,accepted
+2026-12-24T17:01:00Z,6ba72b2,phase3-iter18,gemm_q4_f32_NN_g32_1x4096x4096,gb_s,242.6,11.0000,10.50,accepted
+2026-12-24T17:01:00Z,6ba72b2,phase3-iter18,gemm_q4_f32_NN_g128_1x4096x4096,gb_s,237.6,11.0000,8.92,accepted
+2026-12-24T17:01:00Z,6ba72b2,phase3-iter18,gemm_q4_f32_NN_g128_1x4096x11008,gb_s,251.3,11.0000,23.98,accepted
