@@ -3143,7 +3143,7 @@ fn verify_gemm_f32_streamk_full_split_odd_batched_and_canaries() {
                 0
             );
             assert_eq!(b52.stack_frame_bytes.unwrap_or(0), 0);
-            assert_eq!(bsm52, 33_856);
+            assert_eq!(bsm52, 42_304);
             assert_eq!(
                 compute_occupancy(TargetArch::Sm52, bt52, b52.registers.unwrap(), bsm52)
                     .active_blocks_per_sm,
