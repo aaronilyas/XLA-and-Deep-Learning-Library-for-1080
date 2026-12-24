@@ -4,13 +4,14 @@
 //! Computes `C = epilogue(op(A_f32) @ op(B_q4))` where `B_q4` uses canonical [`xla_ir::q4_layout`]
 //! (`[packed_nibbles][16B-aligned f32 scales]`):
 //! - Never materializes full-precision weights in global VRAM
-//! - Default `128x128x32` (`BK=32`, falling back to `BK=16` for tiny `group_size < 16`) with
-//!   double-buffered shared memory (`<= 48 KB/block`, `2 * SMEM <= 96 KB/SM`)
+//! - Default `128x128x16` (`BK=16`) with double-buffered shared memory (`33,792 B <= 48 KB/block`,
+//!   `2 * SMEM <= 96 KB/SM` for `2 CTAs/SM = 25.0%` occupancy)
 //! - 2D L2 CTA snake swizzle (`SWIZZLE_GROUP_M = 8`) + `4x2` warp-level 2D register tiling
-//! - Double-buffered A fragments (`fragA[2][8]`) loaded via `ld.shared.v4.f32` interleaved with FMAs
-//! - Staggered chunk-wise A prefetching + rolled inner K-loop keeping register count `<= 128`
-//!   with `0` spills (`2 CTAs/SM = 25.0%` occupancy) and fitting inside Pascal's 8 KB L1 I-cache
-//! - Standard integer-to-float nibble unpack: `(cvt.rn.f32.u32(q) - 8.0) * scale`
+//! - Cooperative zero-shift `lop3.b32` IEEE-754 magic-float-bias dequantization on SMEM store
+//!   (`8` weights/thread per `16`-step K-tile = `16x` fewer dequant ops, `0` slow `cvt.rn.f32.u32`
+//!   XU instructions, `100%` bit-exact `(q - 8) * scale`)
+//! - Pure FP32 double-buffered `fragA[2][8]` + `fragB[2][8]` rolled-by-2 inner K-loop interleaved
+//!   with `ld.shared.v4.f32`, keeping `<= 128` regs and `0` spills inside Pascal's 8 KB L1 I-cache
 //! - Exact scalar-guarded fallback path for arbitrary non-power-of-two `(M, N, K)`,
 //!   unaligned pointers, tail tiles, tiny/non-power-of-two even `group_size >= 2`,
 //!   all 4 transpose modes (`NN`, `NT`, `TN`, `TT`), batched 3D GEMM, and all 8 fused epilogues.
@@ -35,7 +36,7 @@ pub struct GemmQ4Config {
     pub bm: u32,
     /// Block tile width along `N` (default: `128`).
     pub bn: u32,
-    /// Block tile depth along `K` (default: `32`, must be a multiple of 8).
+    /// Block tile depth along `K` (default: `16`, must be a multiple of 8).
     pub bk: u32,
     /// Register thread tile height along `M` (default: `8`).
     pub tm: u32,
@@ -61,7 +62,7 @@ impl Default for GemmQ4Config {
         Self {
             bm: 128,
             bn: 128,
-            bk: 32,
+            bk: 16,
             tm: 8,
             tn: 8,
             group_size: 32,
@@ -75,17 +76,16 @@ impl Default for GemmQ4Config {
 }
 
 impl GemmQ4Config {
-    /// Returns a tuned Q4 GEMM config with the requested `group_size`, `transpose_rhs`,
-    /// `epilogue`, and target architecture (`BK=32` for `group_size >= 16`, `BK=16` for tiny `< 16`).
+    /// Returns a tuned Q4 GEMM config (`128x128x16`) with the requested `group_size`,
+    /// `transpose_rhs`, `epilogue`, and target architecture.
     pub fn baseline(
         group_size: u32,
         transpose_rhs: bool,
         epilogue: EpilogueKind,
         target: TargetArch,
     ) -> Self {
-        let bk = if group_size >= 16 { 32 } else { 16 };
         Self {
-            bk,
+            bk: 16,
             group_size,
             transpose_rhs,
             epilogue,
@@ -119,21 +119,38 @@ impl GemmQ4Config {
         self.bk * self.as_stride() * 4
     }
 
-    /// Stride in `u32` words for NT `Bs_q[BK/8][bsq_nt_stride]`.
-    /// `BN + 4 = 132` words (`528 B`) is 16-byte aligned for `ld.shared.v4.u32` and bank-conflict-free
-    /// for 128-thread `st.shared.u32` scatter writes and `4x2` warp-tiled `ld.shared.v4.u32` reads.
+    /// Padded float stride for dequantized fast-path `Bs[BK][bs_f32_stride]` (`BN + 4 = 132`,
+    /// 16-byte aligned and bank-conflict-free for both `st.shared` and `ld.shared.v4.f32`).
+    #[inline]
+    pub const fn bs_f32_stride(&self) -> u32 {
+        self.bn + 4
+    }
+
+    /// Shared memory bytes for one stage of dequantized fast-path `Bs[BK][bs_f32_stride]`.
+    #[inline]
+    pub const fn bs_f32_stage_bytes(&self) -> u32 {
+        self.bk * self.bs_f32_stride() * 4
+    }
+
+    /// Total bytes for one fast-path double-buffer stage (`As + Bs_f32`).
+    #[inline]
+    pub const fn fast_stage_bytes(&self) -> u32 {
+        self.as_stage_bytes() + self.bs_f32_stage_bytes()
+    }
+
+    /// Stride in `u32` words for fallback NT `Bs_q[BK/8][bsq_nt_stride]`.
     #[inline]
     pub const fn bsq_nt_stride(&self) -> u32 {
         self.bn + 4
     }
 
-    /// Row byte stride for NN `Bs_q[BK][bsq_nn_row_bytes]` (16-byte aligned; `64 B` for `BN=128`).
+    /// Row byte stride for fallback NN `Bs_q[BK][bsq_nn_row_bytes]` (16-byte aligned).
     #[inline]
     pub const fn bsq_nn_row_bytes(&self) -> u32 {
         align_up((self.bn / 2) as usize, 16) as u32
     }
 
-    /// Shared memory bytes for packed nibbles `Bs_q` in one stage.
+    /// Shared memory bytes for fallback packed nibbles `Bs_q` in one stage.
     #[inline]
     pub const fn bsq_stage_bytes(&self) -> u32 {
         if self.transpose_rhs {
@@ -143,7 +160,7 @@ impl GemmQ4Config {
         }
     }
 
-    /// Maximum distinct scale blocks touched per row inside a single tile.
+    /// Maximum distinct scale blocks touched per row inside a single fallback tile.
     #[inline]
     pub const fn scales_per_row(&self) -> u32 {
         if self.transpose_rhs {
@@ -153,13 +170,13 @@ impl GemmQ4Config {
         }
     }
 
-    /// Stride in floats for NT `Bs_s[s_per_row][bss_nt_stride]` (16-byte aligned).
+    /// Stride in floats for fallback NT `Bs_s[s_per_row][bss_nt_stride]` (16-byte aligned).
     #[inline]
     pub const fn bss_nt_stride(&self) -> u32 {
         self.bn + 4
     }
 
-    /// Shared memory bytes for scales `Bs_s` in one stage (rounded up to 16B).
+    /// Shared memory bytes for fallback scales `Bs_s` in one stage (rounded up to 16B).
     #[inline]
     pub const fn bss_stage_bytes(&self) -> u32 {
         let raw = if self.transpose_rhs {
@@ -170,7 +187,7 @@ impl GemmQ4Config {
         align_up(raw as usize, 16) as u32
     }
 
-    /// Shared memory bytes for `Bs_rem0` in one stage (rounded up to 16B).
+    /// Shared memory bytes for fallback `Bs_rem0` in one stage (rounded up to 16B).
     #[inline]
     pub const fn brem_stage_bytes(&self) -> u32 {
         let raw = if self.transpose_rhs {
@@ -181,19 +198,30 @@ impl GemmQ4Config {
         align_up(raw as usize, 16) as u32
     }
 
-    /// Total bytes for one double-buffer stage (`As + Bs_q + Bs_s + Bs_rem0`).
+    /// Total bytes for one fallback stage (`As + Bs_q + Bs_s + Bs_rem0`).
     #[inline]
-    pub const fn stage_bytes(&self) -> u32 {
+    pub const fn fallback_stage_bytes(&self) -> u32 {
         self.as_stage_bytes()
             + self.bsq_stage_bytes()
             + self.bss_stage_bytes()
             + self.brem_stage_bytes()
     }
 
-    /// Total shared memory bytes for double-buffered SMEM.
+    /// Total shared memory bytes required by this kernel (double-buffered fast path when
+    /// supported, or single-buffered fallback stage otherwise).
     #[inline]
     pub const fn smem_bytes(&self) -> u32 {
-        2 * self.stage_bytes()
+        if self.supports_fast_path() {
+            let fast = 2 * self.fast_stage_bytes();
+            let fb = self.fallback_stage_bytes();
+            if fast >= fb {
+                fast
+            } else {
+                fb
+            }
+        } else {
+            self.fallback_stage_bytes()
+        }
     }
 
     /// Whether this config uses `4x2` warp-level 2D register tiling (`BM=128, BN=128, TM=8, TN=8`).
@@ -202,26 +230,32 @@ impl GemmQ4Config {
         self.bm == 128 && self.bn == 128 && self.tm == 8 && self.tn == 8
     }
 
-    /// True if NT can use the pipelined single-scale-per-row-per-tile fast path.
+    /// True if NT can use the cooperative `lop3.b32` dequant-to-SMEM double-buffered fast path
+    /// (`128x128x16`, 8 nibbles/thread, `group_size >= 16` and multiple of 16).
     #[inline]
     const fn supports_nt_fast_path(&self) -> bool {
         self.uses_warp_tile()
             && self.transpose_rhs
-            && (self.bk == 32 || self.bk == 16)
-            && self.group_size >= self.bk
-            && self.group_size.is_multiple_of(self.bk)
+            && self.bk == 16
+            && self.group_size >= 16
+            && self.group_size.is_multiple_of(16)
     }
 
-    /// True if NN can use the pipelined aligned-group fast path.
+    /// True if NN can use the cooperative `lop3.b32` dequant-to-SMEM double-buffered fast path
+    /// (`128x128x16`, 8 nibbles/thread, power-of-two `group_size >= 8`).
     #[inline]
     const fn supports_nn_fast_path(&self) -> bool {
         self.uses_warp_tile()
             && !self.transpose_rhs
-            && (self.bk == 32 || self.bk == 16)
-            && self.group_size >= 16
+            && self.bk == 16
+            && self.group_size >= 8
             && self.group_size.is_power_of_two()
-            && self.bn.is_multiple_of(self.group_size)
-            && (self.bk * (self.bn / self.group_size)) <= self.num_threads()
+    }
+
+    /// True if either NT or NN cooperative dequant-to-SMEM fast path is enabled.
+    #[inline]
+    const fn supports_fast_path(&self) -> bool {
+        self.supports_nt_fast_path() || self.supports_nn_fast_path()
     }
 
     /// Deterministic PTX entry-point symbol name.
@@ -532,9 +566,7 @@ pub fn emit_gemm_q4_f32_ptx(config: &GemmQ4Config) -> Result<String> {
     let num_threads = config.num_threads();
     let total_smem_bytes = config.smem_bytes();
     let use_warp_tile = config.uses_warp_tile();
-    let nt_fast = config.supports_nt_fast_path();
-    let nn_fast = config.supports_nn_fast_path();
-    let has_fast = nt_fast || nn_fast;
+    let has_fast = config.supports_fast_path();
     let has_bias = config.epilogue.has_bias();
     let kernel_name = config.kernel_name();
 
@@ -568,7 +600,7 @@ pub fn emit_gemm_q4_f32_ptx(config: &GemmQ4Config) -> Result<String> {
     // Predicates
     writeln!(
         out,
-        "    .reg .pred %p_has_next, %p0, %p1, %p_ep0, %p_a0, %p_b0, %p_b1, %p_is_bq;"
+        "    .reg .pred %p_has_next, %p0, %p1, %p_ep0, %p_a0, %p_a1, %p_b0;"
     )
     .unwrap();
 
@@ -593,7 +625,6 @@ pub fn emit_gemm_q4_f32_ptx(config: &GemmQ4Config) -> Result<String> {
         "    .reg .u32 %r_q, %r_byte, %r_sh, %r_rem0;"
     )
     .unwrap();
-    writeln!(out, "    .reg .s32 %r_a_rem;").unwrap();
     writeln!(
         out,
         "    .reg .u32 %r_smem_base, %r_cur_a, %r_cur_bq, %r_cur_bs, %r_wr_a, %r_wr_b, %r_wr_bs, %r_sw_addr;"
@@ -621,18 +652,27 @@ pub fn emit_gemm_q4_f32_ptx(config: &GemmQ4Config) -> Result<String> {
     )
     .unwrap();
 
-    // Staging registers: ONLY 4 floats for staggered A prefetch + 4 b32 for B_q/B_s prefetch
-    writeln!(out, "    .reg .f32 %fpa0, %fpa1, %fpa2, %fpa3;").unwrap();
-    writeln!(out, "    .reg .b32 %r_pb0, %r_pb1, %r_pb2, %r_pb3;").unwrap();
+    // Staging registers:
+    // - 8 floats for A prefetch (%fpa0..3 step 0, %fpa4..7 step 1) in fast path; 4 in fallback
+    // - ONLY 1 u32 (%r_pb0 = 8 nibbles) + 1 f32 (%f_pbs = 1 scale) for B prefetch!
+    if has_fast {
+        writeln!(
+            out,
+            "    .reg .f32 %fpa0, %fpa1, %fpa2, %fpa3, %fpa4, %fpa5, %fpa6, %fpa7;"
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "    .reg .f32 %fpa0, %fpa1, %fpa2, %fpa3;").unwrap();
+    }
+    writeln!(out, "    .reg .b32 %r_pb0;").unwrap();
     writeln!(out, "    .reg .f32 %f_pbs;").unwrap();
 
     // Inner-loop fragment registers:
-    // - Double-buffered A fragments: fragA[2][8] (16 regs) in fast path, tm regs otherwise
-    // - Double-buffered 4-wide B fragments: %fb0..%fb7 (8 regs) in fast path for interleaved
-    //   unpack hidden behind FMAs; 4 regs in warp-tiled fallback; tn otherwise.
+    // - Double-buffered A & B fragments: fragA[2][8] (16 regs) and fragB[2][8] (16 regs) in fast
+    //   path; tm / (4 or tn) in fallback.
     let frag_a_count = if has_fast { 2 * tm } else { tm };
     let frag_b_count = if has_fast {
-        8
+        2 * tn
     } else if use_warp_tile {
         4
     } else {
@@ -641,12 +681,10 @@ pub fn emit_gemm_q4_f32_ptx(config: &GemmQ4Config) -> Result<String> {
     writeln!(out, "    .reg .f32 %fa<{frag_a_count}>;").unwrap();
     writeln!(out, "    .reg .f32 %fb<{frag_b_count}>;").unwrap();
     writeln!(out, "    .reg .f32 %f_q;").unwrap();
-
-    if config.transpose_rhs {
-        writeln!(out, "    .reg .f32 %fs<{tn}>;").unwrap();
-        writeln!(out, "    .reg .u32 %rq<{tn}>;").unwrap();
+    writeln!(out, "    .reg .f32 %fs0;").unwrap();
+    if config.transpose_rhs && use_warp_tile {
+        writeln!(out, "    .reg .u32 %rq<4>;").unwrap();
     } else {
-        writeln!(out, "    .reg .f32 %fs0;").unwrap();
         writeln!(out, "    .reg .u32 %rq0;").unwrap();
     }
 
@@ -681,11 +719,9 @@ pub fn emit_gemm_q4_f32_ptx(config: &GemmQ4Config) -> Result<String> {
     writeln!(out, "    setp.eq.u32 %p0, %r_k, 0;").unwrap();
     writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
 
-    // === FAST PIPELINED PATH ===
-    if nt_fast {
-        emit_nt_fast_path(&mut out, config);
-    } else if nn_fast {
-        emit_nn_fast_path(&mut out, config);
+    // === FAST PIPELINED PATH (cooperative lop3.b32 dequant-to-SMEM, 128x128x16) ===
+    if has_fast {
+        emit_fast_path(&mut out, config);
     } else {
         writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
         writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
@@ -776,33 +812,527 @@ fn emit_warp_lds_a(
     .unwrap();
 }
 
-/// Emits the hoisted-pointer A setup (global ptr `%rd_ga`, SMEM write ptr `%r_wr_a`,
-/// and signed `%r_a_rem = M - row0` or `%p_a0`) for `128x128x{16,32}` fast paths.
-fn emit_fast_a_setup(out: &mut String, config: &GemmQ4Config) {
+/// Emits one `ld.shared.v4.f32` for dequantized B fragment half `group in {0, 1}` into `buf`.
+fn emit_warp_lds_b(
+    out: &mut String,
+    base_reg: &str,
+    buf: u32,
+    group: u32,
+    k_off: u32,
+    bs_stride: u32,
+) {
+    let off = k_off * bs_stride * 4 + group * 32 * 4;
+    let base = buf * 8 + group * 4;
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%fb{}, %fb{}, %fb{}, %fb{}}}, [{base_reg} + {off}];",
+        base,
+        base + 1,
+        base + 2,
+        base + 3
+    )
+    .unwrap();
+}
+
+/// Emits 64 FMAs with double-buffered `LDS.128` preloads for `next_k_off` (pure FP32 core loop).
+#[allow(clippy::too_many_arguments)]
+fn emit_k_step_interleaved(
+    out: &mut String,
+    base_a: &str,
+    base_b: &str,
+    cur: u32,
+    nxt: u32,
+    next_k_off: Option<u32>,
+    as_stride: u32,
+    bs_stride: u32,
+) {
+    let fa_off = cur * 8;
+    let fb_off = cur * 8;
+    for chunk in 0..4u32 {
+        if let Some(k_off) = next_k_off {
+            match chunk {
+                0 => emit_warp_lds_a(out, base_a, nxt, 0, k_off, as_stride),
+                1 => emit_warp_lds_b(out, base_b, nxt, 0, k_off, bs_stride),
+                2 => emit_warp_lds_a(out, base_a, nxt, 1, k_off, as_stride),
+                _ => emit_warp_lds_b(out, base_b, nxt, 1, k_off, bs_stride),
+            }
+        }
+        for di in 0..2u32 {
+            let i = chunk * 2 + di;
+            for j in 0..8u32 {
+                let c_idx = i * 8 + j;
+                writeln!(
+                    out,
+                    "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
+                    fa_off + i,
+                    fb_off + j
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
+/// Emits the final `k = 15` step (`cur = 1`, `next_k = None`), overlapping next-tile A SMEM stores
+/// and cooperative `lop3.b32` B dequantization + SMEM stores across the 4 chunks (64 FMAs) using
+/// dead `%fb0..7` and the otherwise-idle LSU pipe.
+fn emit_k_step_final_with_commit(out: &mut String, config: &GemmQ4Config) {
     let as_stride = config.as_stride();
-    let bk = config.bk;
+    let bs_stride = config.bs_f32_stride();
+    let fa_off = 8u32;
+    let fb_off = 8u32;
+
+    for chunk in 0..4u32 {
+        match chunk {
+            0 => {
+                // Store A step 0 + lop3 low 4 nibbles -> %fb0..3
+                if !config.transpose_lhs {
+                    for c in 0..4u32 {
+                        writeln!(
+                            out,
+                            "    @%p_has_next st.shared.f32 [%r_wr_a + {}], %fpa{c};",
+                            c * as_stride * 4
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    writeln!(
+                        out,
+                        "    @%p_has_next st.shared.v4.f32 [%r_wr_a], {{%fpa0, %fpa1, %fpa2, %fpa3}};"
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t1, %r_pb0, 0x0000000F, 0x4B000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t2, %r_pb0, 0x000000F0, 0x49000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t3, %r_pb0, 0x00000F00, 0x47000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t4, %r_pb0, 0x0000F000, 0x45000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(out, "    mov.b32 %fb0, %r_t1;").unwrap();
+                writeln!(out, "    mov.b32 %fb1, %r_t2;").unwrap();
+                writeln!(out, "    mov.b32 %fb2, %r_t3;").unwrap();
+                writeln!(out, "    mov.b32 %fb3, %r_t4;").unwrap();
+            }
+            1 => {
+                // Bias-sub + scale-mul B low 4 + store A step 1
+                writeln!(out, "    add.rn.f32 %fb0, %fb0, 0fCB000008;").unwrap();
+                writeln!(out, "    add.rn.f32 %fb1, %fb1, 0fC9000080;").unwrap();
+                writeln!(out, "    add.rn.f32 %fb2, %fb2, 0fC7000800;").unwrap();
+                writeln!(out, "    add.rn.f32 %fb3, %fb3, 0fC5008000;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb0, %fb0, %f_pbs;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb1, %fb1, %f_pbs;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb2, %fb2, %f_pbs;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb3, %fb3, %f_pbs;").unwrap();
+                if !config.transpose_lhs {
+                    for c in 0..4u32 {
+                        writeln!(
+                            out,
+                            "    @%p_has_next st.shared.f32 [%r_wr_a + {}], %fpa{};",
+                            (c * as_stride + 64) * 4,
+                            4 + c
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    writeln!(
+                        out,
+                        "    @%p_has_next st.shared.v4.f32 [%r_wr_a + {}], {{%fpa4, %fpa5, %fpa6, %fpa7}};",
+                        8 * as_stride * 4
+                    )
+                    .unwrap();
+                }
+            }
+            2 => {
+                // Store B low 4 + shift & lop3 high 4 nibbles -> %fb4..7
+                if config.transpose_rhs {
+                    for j in 0..4u32 {
+                        writeln!(
+                            out,
+                            "    @%p_has_next st.shared.f32 [%r_wr_b + {}], %fb{j};",
+                            j * bs_stride * 4
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    writeln!(
+                        out,
+                        "    @%p_has_next st.shared.v4.f32 [%r_wr_b], {{%fb0, %fb1, %fb2, %fb3}};"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "    shr.b32 %r_t0, %r_pb0, 16;").unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t1, %r_t0, 0x0000000F, 0x4B000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t2, %r_t0, 0x000000F0, 0x49000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t3, %r_t0, 0x00000F00, 0x47000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_t4, %r_t0, 0x0000F000, 0x45000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(out, "    mov.b32 %fb4, %r_t1;").unwrap();
+                writeln!(out, "    mov.b32 %fb5, %r_t2;").unwrap();
+                writeln!(out, "    mov.b32 %fb6, %r_t3;").unwrap();
+                writeln!(out, "    mov.b32 %fb7, %r_t4;").unwrap();
+            }
+            _ => {
+                // Bias-sub + scale-mul B high 4
+                writeln!(out, "    add.rn.f32 %fb4, %fb4, 0fCB000008;").unwrap();
+                writeln!(out, "    add.rn.f32 %fb5, %fb5, 0fC9000080;").unwrap();
+                writeln!(out, "    add.rn.f32 %fb6, %fb6, 0fC7000800;").unwrap();
+                writeln!(out, "    add.rn.f32 %fb7, %fb7, 0fC5008000;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb4, %fb4, %f_pbs;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb5, %fb5, %f_pbs;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb6, %fb6, %f_pbs;").unwrap();
+                writeln!(out, "    mul.rn.f32 %fb7, %fb7, %f_pbs;").unwrap();
+            }
+        }
+        for di in 0..2u32 {
+            let i = chunk * 2 + di;
+            for j in 0..8u32 {
+                let c_idx = i * 8 + j;
+                writeln!(
+                    out,
+                    "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
+                    fa_off + i,
+                    fb_off + j
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    // Store B high 4 (all 16 FMAs of chunk 3 hid mul latency)
+    if config.transpose_rhs {
+        for j in 0..4u32 {
+            writeln!(
+                out,
+                "    @%p_has_next st.shared.f32 [%r_wr_b + {}], %fb{};",
+                (4 + j) * bs_stride * 4,
+                4 + j
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "    @%p_has_next st.shared.v4.f32 [%r_wr_b + 16], {{%fb4, %fb5, %fb6, %fb7}};"
+        )
+        .unwrap();
+    }
+}
+
+/// Emits bit-exact zero-shift `lop3.b32` IEEE-754 magic-float-bias dequantization of the 4 low
+/// nibbles (bits `0..15`) of `src_reg` with `scale_reg` into `%fb{dst_base..dst_base+4}`:
+/// - `j=0 (bits  0..3 )`: `(w & 0x000F) | 0x4B000000` (`2^23 + q0`) + `-8388616.0` (`0fCB000008`)
+/// - `j=1 (bits  4..7 )`: `(w & 0x00F0) | 0x49000000` (`2^19 + q1`) + ` -524296.0` (`0fC9000080`)
+/// - `j=2 (bits  8..11)`: `(w & 0x0F00) | 0x47000000` (`2^15 + q2`) + `  -32776.0` (`0fC7000800`)
+/// - `j=3 (bits 12..15)`: `(w & 0xF000) | 0x45000000` (`2^11 + q3`) + `   -2056.0` (`0fC5008000`)
+///
+/// Zero `bfe`, zero `shr`, zero 1/4-rate XU `cvt.rn.f32.u32`, 100% bit-exact on `sm_52` & `sm_61`.
+fn emit_lop3_dequant_4(out: &mut String, src_reg: &str, scale_reg: &str, dst_base: u32) {
+    let d0 = dst_base;
+    let d1 = dst_base + 1;
+    let d2 = dst_base + 2;
+    let d3 = dst_base + 3;
+    writeln!(
+        out,
+        "    lop3.b32 %r_t1, {src_reg}, 0x0000000F, 0x4B000000, 0xEA;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    lop3.b32 %r_t2, {src_reg}, 0x000000F0, 0x49000000, 0xEA;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    lop3.b32 %r_t3, {src_reg}, 0x00000F00, 0x47000000, 0xEA;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    lop3.b32 %r_t4, {src_reg}, 0x0000F000, 0x45000000, 0xEA;"
+    )
+    .unwrap();
+    writeln!(out, "    mov.b32 %fb{d0}, %r_t1;").unwrap();
+    writeln!(out, "    mov.b32 %fb{d1}, %r_t2;").unwrap();
+    writeln!(out, "    mov.b32 %fb{d2}, %r_t3;").unwrap();
+    writeln!(out, "    mov.b32 %fb{d3}, %r_t4;").unwrap();
+    writeln!(out, "    add.rn.f32 %fb{d0}, %fb{d0}, 0fCB000008;").unwrap();
+    writeln!(out, "    add.rn.f32 %fb{d1}, %fb{d1}, 0fC9000080;").unwrap();
+    writeln!(out, "    add.rn.f32 %fb{d2}, %fb{d2}, 0fC7000800;").unwrap();
+    writeln!(out, "    add.rn.f32 %fb{d3}, %fb{d3}, 0fC5008000;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fb{d0}, %fb{d0}, {scale_reg};").unwrap();
+    writeln!(out, "    mul.rn.f32 %fb{d1}, %fb{d1}, {scale_reg};").unwrap();
+    writeln!(out, "    mul.rn.f32 %fb{d2}, %fb{d2}, {scale_reg};").unwrap();
+    writeln!(out, "    mul.rn.f32 %fb{d3}, %fb{d3}, {scale_reg};").unwrap();
+}
+
+/// Emits global loads for A (`2 x ld.global.nc.v4.f32`) and advances `%rd_ga` by one `BK=16` tile.
+fn emit_fast_load_a(out: &mut String, config: &GemmQ4Config) {
     if !config.transpose_lhs {
-        // A[M, K] (K-contiguous): vpr = BK / 4 threads/row (8 for BK=32, 4 for BK=16)
-        let vpr = bk / 4;
-        emit_div_rem(out, "%r_tid", vpr, "%r_t0", "%r_t1"); // t0 = row0_local, t1 = k_vec
-        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_local
-        // Stage-0 SMEM write address: (k_local * as_stride + row0_local) * 4
+        writeln!(
+            out,
+            "    @%p_a0 ld.global.nc.v4.f32 {{%fpa0, %fpa1, %fpa2, %fpa3}}, [%rd_ga];"
+        )
+        .unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_tmp, %r_k, 256, %rd_ga;").unwrap();
+        writeln!(
+            out,
+            "    @%p_a1 ld.global.nc.v4.f32 {{%fpa4, %fpa5, %fpa6, %fpa7}}, [%rd_tmp];"
+        )
+        .unwrap();
+        writeln!(out, "    add.u64 %rd_ga, %rd_ga, 64;").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    @%p_a0 ld.global.nc.v4.f32 {{%fpa0, %fpa1, %fpa2, %fpa3}}, [%rd_ga];"
+        )
+        .unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_tmp, %r_m, 32, %rd_ga;").unwrap();
+        writeln!(
+            out,
+            "    @%p_a0 ld.global.nc.v4.f32 {{%fpa4, %fpa5, %fpa6, %fpa7}}, [%rd_tmp];"
+        )
+        .unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_ga, %r_m, 64, %rd_ga;").unwrap();
+    }
+}
+
+/// Emits global loads for B (`1 x u32` = 8 nibbles + `1 x f32` scale) and advances pointers.
+fn emit_fast_load_b(out: &mut String, config: &GemmQ4Config, advance: bool) {
+    let gs = config.group_size;
+    if config.transpose_rhs {
+        let gs_ratio = gs / config.bk;
+        if advance {
+            writeln!(out, "    add.u64 %rd_gb, %rd_gb, 8;").unwrap();
+            writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb0, [%rd_gb];").unwrap();
+            if gs_ratio == 1 {
+                writeln!(out, "    add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+            } else {
+                emit_rem_u32(out, "%r_kt_rem", gs_ratio, "%r_t0");
+                writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+                writeln!(out, "    @%p0 add.u64 %rd_gbs, %rd_gbs, 4;").unwrap();
+                writeln!(out, "    and.pred %p0, %p0, %p_b0;").unwrap();
+                writeln!(out, "    @%p0 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+            }
+        } else {
+            writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb0, [%rd_gb];").unwrap();
+            writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+        }
+    } else {
+        let gs_shift = gs.trailing_zeros();
+        writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb0, [%rd_gb];").unwrap();
+        writeln!(out, "    @%p_b0 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_gb, %r_n, 8, %rd_gb;").unwrap();
+        writeln!(out, "    shr.u32 %r_t0, %r_n, {gs_shift};").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, 64, %rd_gbs;").unwrap();
+    }
+}
+
+/// Commits prefetched A (`%fpa0..7`) and cooperatively dequantizes & stores B (`%r_pb0`, `%f_pbs`)
+/// into the next double-buffer SMEM stage, reusing dead `%fb0..7` and interleaving SMEM stores
+/// with `lop3.b32` + `add` + `mul` dequantization.
+fn emit_fast_commit_ab(out: &mut String, config: &GemmQ4Config) {
+    let as_stride = config.as_stride();
+    let bs_stride = config.bs_f32_stride();
+
+    // 1. Store A step 0 while dequantizing low 4 nibbles of B -> %fb0..3
+    if !config.transpose_lhs {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_wr_a + {}], %fpa{c};",
+                c * as_stride * 4
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "    st.shared.v4.f32 [%r_wr_a], {{%fpa0, %fpa1, %fpa2, %fpa3}};"
+        )
+        .unwrap();
+    }
+    emit_lop3_dequant_4(out, "%r_pb0", "%f_pbs", 0);
+
+    // 2. Store B low 4 + shift upper 4 nibbles + store A step 1
+    if config.transpose_rhs {
+        for j in 0..4u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_wr_b + {}], %fb{j};",
+                j * bs_stride * 4
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "    st.shared.v4.f32 [%r_wr_b], {{%fb0, %fb1, %fb2, %fb3}};"
+        )
+        .unwrap();
+    }
+    writeln!(out, "    shr.b32 %r_t0, %r_pb0, 16;").unwrap();
+    if !config.transpose_lhs {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_wr_a + {}], %fpa{};",
+                (c * as_stride + 64) * 4,
+                4 + c
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "    st.shared.v4.f32 [%r_wr_a + {}], {{%fpa4, %fpa5, %fpa6, %fpa7}};",
+            8 * as_stride * 4
+        )
+        .unwrap();
+    }
+
+    // 3. Dequantize upper 4 nibbles of B -> %fb4..7 and store B high 4
+    emit_lop3_dequant_4(out, "%r_t0", "%f_pbs", 4);
+    if config.transpose_rhs {
+        for j in 0..4u32 {
+            writeln!(
+                out,
+                "    st.shared.f32 [%r_wr_b + {}], %fb{};",
+                (4 + j) * bs_stride * 4,
+                4 + j
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "    st.shared.v4.f32 [%r_wr_b + 16], {{%fb4, %fb5, %fb6, %fb7}};"
+        )
+        .unwrap();
+    }
+}
+
+/// Emits the unified cooperative `lop3.b32` dequant-to-SMEM fast path (`128x128x16`,
+/// `33,792 B` double-buffered SMEM, `<= 128` regs, `0` spills, `2 CTAs/SM = 25%` occ)
+/// supporting both NT (`group_size >= 16`, multiple of 16) and NN (pow2 `group_size >= 8`).
+fn emit_fast_path(out: &mut String, config: &GemmQ4Config) {
+    let bm = config.bm;
+    let bn = config.bn;
+    let bk = config.bk;
+    let gs = config.group_size;
+    let as_stride = config.as_stride();
+    let bs_stride = config.bs_f32_stride();
+    let as_stage_bytes = config.as_stage_bytes();
+    let stage_bytes = config.fast_stage_bytes();
+    let inner_pairs = (bk / 2) - 1; // 7 pairs for BK=16
+
+    writeln!(
+        out,
+        "\n    // === Fast path setup & alignment check (cooperative lop3 dequant-to-SMEM) ==="
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [param_a];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_bq, [param_b_nibbles];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_bs, [param_b_scales];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
+    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_a];").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_a, %rd_bz, %rd_tmp, %rd_a;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_b];").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_bq, %rd_bz, %rd_tmp, %rd_bq;").unwrap();
+    writeln!(out, "    mad.lo.u64 %rd_bs, %rd_bz, %rd_tmp, %rd_bs;").unwrap();
+
+    // Check alignment: ptr_a % 16 == 0, ld_a % 4 == 0, ptr_bq % 4 == 0, K >= BK,
+    // and (NT: K % gs == 0) or (NN: N % gs == 0, where gs >= 8 is pow2).
+    let ld_a_reg = if config.transpose_lhs { "%r_m" } else { "%r_k" };
+    writeln!(out, "    and.b64 %rd_tmp, %rd_a, 15;").unwrap();
+    writeln!(out, "    setp.eq.u64 %p0, %rd_tmp, 0;").unwrap();
+    writeln!(out, "    and.b32 %r_t0, {ld_a_reg}, 3;").unwrap();
+    writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
+    writeln!(out, "    and.b64 %rd_tmp, %rd_bq, 3;").unwrap();
+    writeln!(out, "    setp.eq.and.u64 %p0, %rd_tmp, 0, %p0;").unwrap();
+    if config.transpose_rhs {
+        emit_rem_u32(out, "%r_k", gs, "%r_t0");
+    } else {
+        writeln!(out, "    and.b32 %r_t0, %r_n, {};", gs - 1).unwrap();
+    }
+    writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
+    writeln!(out, "    setp.ge.and.u32 %p0, %r_k, {bk}, %p0;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_ENTER;").unwrap();
+    writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
+    writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
+
+    writeln!(out, "\nFAST_ENTER:").unwrap();
+    emit_cta_swizzle(out, bm, bn);
+    emit_thread_tile_coords(out, config);
+
+    // 32-bit SMEM base and per-thread warp-tiled read pointers (%r_cur_a, %r_cur_bq = Bs_f32)
+    writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
+    writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
+    writeln!(out, "    shl.b32 %r_t0, %r_wm, 7;").unwrap();
+    writeln!(out, "    shl.b32 %r_t1, %r_lm, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
+    writeln!(out, "    add.u32 %r_cur_a, %r_smem_base, %r_t0;").unwrap();
+
+    writeln!(out, "    shl.b32 %r_t0, %r_wn, 8;").unwrap();
+    writeln!(out, "    shl.b32 %r_t1, %r_ln, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, {as_stage_bytes};").unwrap();
+    writeln!(out, "    add.u32 %r_cur_bq, %r_smem_base, %r_t0;").unwrap();
+
+    // Setup A hoisted global & SMEM write pointers (2 steps of v4.f32 per thread)
+    if !config.transpose_lhs {
+        // A[M, K]: vpr = 4 threads/row, 64 rows/step, 2 steps
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 2;").unwrap(); // row0_local (0..63)
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 3;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // k_local (0,4,8,12)
         writeln!(out, "    mad.lo.u32 %r_t2, %r_t1, {as_stride}, %r_t0;").unwrap();
         writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
         writeln!(out, "    add.u32 %r_wr_a, %r_smem_base, %r_t2;").unwrap();
-        // Global row0 = bm + row0_local; signed %r_a_rem = M - row0 (eliminates %r_m in K-loop!)
         writeln!(out, "    add.u32 %r_t0, %r_bm, %r_t0;").unwrap();
-        writeln!(out, "    sub.s32 %r_a_rem, %r_m, %r_t0;").unwrap();
-        // %rd_ga = %rd_a + (row0 * K + k_local) * 4
+        writeln!(out, "    setp.lt.u32 %p_a0, %r_t0, %r_m;").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_t0, 64;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_a1, %r_t2, %r_m;").unwrap();
         writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
         writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_k, %rd_tmp;").unwrap();
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
         writeln!(out, "    add.u64 %rd_ga, %rd_a, %rd_elem;").unwrap();
     } else {
-        // A[K, M] (M-contiguous): vpr = BM / 4 = 32 threads/row
-        let vpr = config.bm / 4;
-        emit_div_rem(out, "%r_tid", vpr, "%r_t0", "%r_t1"); // t0 = k0_local, t1 = m_vec
-        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // m_local
+        // A[K, M]: vpr = 32 threads/row, 8 rows/step, 2 steps
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 5;").unwrap(); // k0_local (0..7)
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 31;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap(); // m_local (0..124)
         writeln!(out, "    mad.lo.u32 %r_t2, %r_t0, {as_stride}, %r_t1;").unwrap();
         writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
         writeln!(out, "    add.u32 %r_wr_a, %r_smem_base, %r_t2;").unwrap();
@@ -813,804 +1343,118 @@ fn emit_fast_a_setup(out: &mut String, config: &GemmQ4Config) {
         writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
         writeln!(out, "    add.u64 %rd_ga, %rd_a, %rd_elem;").unwrap();
     }
-}
 
-/// Emits one staggered A global load step into `%fpa0..3` and advances `%rd_ga` (and `%r_a_rem`).
-fn emit_fast_a_load_one_step(out: &mut String, config: &GemmQ4Config) {
-    let bk = config.bk;
-    let num_threads = config.num_threads();
-    writeln!(out, "    mov.f32 %fpa0, 0f00000000;").unwrap();
-    writeln!(out, "    mov.f32 %fpa1, 0f00000000;").unwrap();
-    writeln!(out, "    mov.f32 %fpa2, 0f00000000;").unwrap();
-    writeln!(out, "    mov.f32 %fpa3, 0f00000000;").unwrap();
-    if !config.transpose_lhs {
-        let rows_per_step = num_threads / (bk / 4);
-        writeln!(out, "    setp.gt.s32 %p0, %r_a_rem, 0;").unwrap();
-        writeln!(
-            out,
-            "    @%p0 ld.global.nc.v4.f32 {{%fpa0, %fpa1, %fpa2, %fpa3}}, [%rd_ga];"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "    mad.wide.u32 %rd_ga, %r_k, {}, %rd_ga;",
-            rows_per_step * 4
-        )
-        .unwrap();
-        writeln!(out, "    sub.s32 %r_a_rem, %r_a_rem, {rows_per_step};").unwrap();
+    // Setup B hoisted global & SMEM write pointers (1 u32 = 8 nibbles + 1 f32 scale per thread)
+    if config.transpose_rhs {
+        // NT B[N, K]: n_local = tid & 127 (0..127), k_half = tid >> 7 (0..1)
+        // Zero bank conflicts on st.shared.f32: each warp has fixed k_half and 32 consecutive n_local!
+        writeln!(out, "    and.b32 %r_t0, %r_tid, 127;").unwrap(); // n_local
+        writeln!(out, "    shr.u32 %r_t1, %r_tid, 7;").unwrap(); // k_half
+        writeln!(out, "    shl.b32 %r_t2, %r_t1, 3;").unwrap(); // k_base = k_half * 8
+        writeln!(out, "    mad.lo.u32 %r_t3, %r_t2, {bs_stride}, %r_t0;").unwrap();
+        writeln!(out, "    shl.b32 %r_t3, %r_t3, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_t3, %r_t3, {as_stage_bytes};").unwrap();
+        writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_t3;").unwrap();
+
+        writeln!(out, "    add.u32 %r_t0, %r_bn, %r_t0;").unwrap(); // global row_n
+        writeln!(out, "    setp.lt.u32 %p_b0, %r_t0, %r_n;").unwrap();
+        writeln!(out, "    shr.u32 %r_t2, %r_k, 1;").unwrap(); // K / 2 bytes per row
+        writeln!(out, "    shl.b32 %r_t3, %r_t1, 2;").unwrap(); // k_half * 4 bytes
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t3;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_t2, %rd_tmp;").unwrap();
+        writeln!(out, "    add.u64 %rd_gb, %rd_bq, %rd_elem;").unwrap();
+
+        emit_div_u32(out, "%r_k", gs, "%r_t2"); // blocks_per_row = K / gs
+        writeln!(out, "    mul.wide.u32 %rd_elem, %r_t0, %r_t2;").unwrap();
+        writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
+        writeln!(out, "    add.u64 %rd_gbs, %rd_bs, %rd_elem;").unwrap();
     } else {
-        let k_per_step = num_threads / (config.bm / 4);
-        writeln!(
-            out,
-            "    @%p_a0 ld.global.nc.v4.f32 {{%fpa0, %fpa1, %fpa2, %fpa3}}, [%rd_ga];"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "    mad.wide.u32 %rd_ga, %r_m, {}, %rd_ga;",
-            k_per_step * 4
-        )
-        .unwrap();
+        // NN B[K, N]: k_local = tid >> 4 (0..15), n_local = (tid & 15) * 8 (0..120)
+        let gs_shift = gs.trailing_zeros();
+        writeln!(out, "    shr.u32 %r_t0, %r_tid, 4;").unwrap(); // k_local
+        writeln!(out, "    and.b32 %r_t1, %r_tid, 15;").unwrap();
+        writeln!(out, "    shl.b32 %r_t1, %r_t1, 3;").unwrap(); // n_local = n_vec8 * 8
+        writeln!(out, "    mad.lo.u32 %r_t2, %r_t0, {bs_stride}, %r_t1;").unwrap();
+        writeln!(out, "    shl.b32 %r_t2, %r_t2, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_t2, %r_t2, {as_stage_bytes};").unwrap();
+        writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_t2;").unwrap();
+
+        writeln!(out, "    add.u32 %r_t1, %r_bn, %r_t1;").unwrap(); // global col_n
+        writeln!(out, "    setp.lt.u32 %p_b0, %r_t1, %r_n;").unwrap();
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_n, %rd_tmp;").unwrap();
+        writeln!(out, "    shr.u64 %rd_elem, %rd_elem, 1;").unwrap();
+        writeln!(out, "    add.u64 %rd_gb, %rd_bq, %rd_elem;").unwrap();
+
+        writeln!(out, "    shr.u32 %r_t2, %r_n, {gs_shift};").unwrap(); // n_blocks = N / gs
+        writeln!(out, "    shr.u32 %r_t3, %r_t1, {gs_shift};").unwrap(); // s_col
+        writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t3;").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_t2, %rd_tmp;").unwrap();
+        writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
+        writeln!(out, "    add.u64 %rd_gbs, %rd_bs, %rd_elem;").unwrap();
     }
-}
 
-/// Emits one staggered A SMEM store step from `%fpa0..3` at `[%r_wr_a]` and advances `%r_wr_a`.
-fn emit_fast_a_store_one_step(out: &mut String, config: &GemmQ4Config) {
-    let as_stride = config.as_stride();
-    let num_threads = config.num_threads();
-    if !config.transpose_lhs {
-        let rows_per_step = num_threads / (config.bk / 4);
-        for c in 0..4u32 {
-            let off = c * as_stride * 4;
-            writeln!(out, "    st.shared.f32 [%r_wr_a + {off}], %fpa{c};").unwrap();
-        }
-        writeln!(out, "    add.u32 %r_wr_a, %r_wr_a, {};", rows_per_step * 4).unwrap();
-    } else {
-        let k_per_step = num_threads / (config.bm / 4);
-        writeln!(
-            out,
-            "    st.shared.v4.f32 [%r_wr_a], {{%fpa0, %fpa1, %fpa2, %fpa3}};"
-        )
+    // === PROLOGUE: Load tile 0 -> dequantize -> SMEM stage 0 ===
+    writeln!(out, "\n    // Fast prologue: tile 0 -> cooperative lop3 dequant -> SMEM stage 0")
         .unwrap();
-        writeln!(
-            out,
-            "    add.u32 %r_wr_a, %r_wr_a, {};",
-            k_per_step * as_stride * 4
-        )
-        .unwrap();
+    for c in 0..8u32 {
+        writeln!(out, "    mov.f32 %fpa{c}, 0f00000000;").unwrap();
     }
-}
-
-/// Rewinds `%rd_ga` to the next K-tile and rewinds `%r_a_rem` + `%r_wr_a` after `a_steps` chunks.
-fn emit_fast_a_tile_advance(out: &mut String, config: &GemmQ4Config, flip_stage: bool) {
-    let bm = config.bm;
-    let bk = config.bk;
-    let as_stage_bytes = config.as_stage_bytes();
-    if !config.transpose_lhs {
-        writeln!(out, "    mul.wide.u32 %rd_tmp, %r_k, {};", bm * 4).unwrap();
-        writeln!(out, "    sub.u64 %rd_ga, %rd_ga, %rd_tmp;").unwrap();
-        writeln!(out, "    add.u64 %rd_ga, %rd_ga, {};", bk * 4).unwrap();
-        writeln!(out, "    add.s32 %r_a_rem, %r_a_rem, {bm};").unwrap();
-        writeln!(out, "    sub.u32 %r_wr_a, %r_wr_a, {};", bm * 4).unwrap();
-    } else {
-        writeln!(out, "    sub.u32 %r_wr_a, %r_wr_a, {as_stage_bytes};").unwrap();
-    }
-    if flip_stage {
-        writeln!(out, "    sub.s32 %r_wr_a, %r_wr_a, %r_stage_delta;").unwrap();
-    }
-}
-
-/// Emits the pipelined NT fast path (`128x128x{16,32}`, single scale per row per K-tile,
-/// interleaved unpack hidden behind FMAs, `<= 128` regs, `0` spills, `2 CTAs/SM = 25%` occupancy).
-fn emit_nt_fast_path(out: &mut String, config: &GemmQ4Config) {
-    let bm = config.bm;
-    let bn = config.bn;
-    let bk = config.bk;
-    let gs = config.group_size;
-    let as_stride = config.as_stride();
-    let as_stage_bytes = config.as_stage_bytes();
-    let bsq_stride = config.bsq_nt_stride();
-    let bsq_off = as_stage_bytes;
-    let bss_off = bsq_off + config.bsq_stage_bytes();
-    let bss_minus_bsq = bss_off - bsq_off;
-    let stage_bytes = config.stage_bytes();
-    let k_chunks = bk / 8; // 4 for BK=32, 2 for BK=16
-    let bq_row_bytes = bk / 2; // 16 for BK=32 (v4.u32), 8 for BK=16 (v2.u32)
-    let gs_ratio = gs / bk; // number of K-tiles per scale block
-
-    writeln!(out, "\n    // === NT Fast path setup & alignment check ===").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_a, [param_a];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_bq, [param_b_nibbles];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_bs, [param_b_scales];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
-    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
-    writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_a];").unwrap();
-    writeln!(out, "    mad.lo.u64 %rd_a, %rd_bz, %rd_tmp, %rd_a;").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_b];").unwrap();
-    writeln!(out, "    mad.lo.u64 %rd_bq, %rd_bz, %rd_tmp, %rd_bq;").unwrap();
-    writeln!(out, "    mad.lo.u64 %rd_bs, %rd_bz, %rd_tmp, %rd_bs;").unwrap();
-
-    // Check alignment: ptr_a % 16 == 0, ld_a % 4 == 0, ptr_bq % bq_row_bytes == 0, K % gs == 0, K >= BK
-    let ld_a_reg = if config.transpose_lhs { "%r_m" } else { "%r_k" };
-    writeln!(out, "    and.b64 %rd_tmp, %rd_a, 15;").unwrap();
-    writeln!(out, "    setp.eq.u64 %p0, %rd_tmp, 0;").unwrap();
-    writeln!(out, "    and.b32 %r_t0, {ld_a_reg}, 3;").unwrap();
-    writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
-    writeln!(out, "    and.b64 %rd_tmp, %rd_bq, {};", bq_row_bytes - 1).unwrap();
-    writeln!(out, "    setp.eq.and.u64 %p0, %rd_tmp, 0, %p0;").unwrap();
-    emit_rem_u32(out, "%r_k", gs, "%r_t0");
-    writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
-    writeln!(out, "    setp.ge.and.u32 %p0, %r_k, {bk}, %p0;").unwrap();
-    writeln!(out, "    @%p0 bra NT_FAST_ENTER;").unwrap();
-    writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
-    writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
-
-    writeln!(out, "\nNT_FAST_ENTER:").unwrap();
-    emit_cta_swizzle(out, bm, bn);
-    emit_thread_tile_coords(out, config);
-
-    // 32-bit SMEM base and per-thread warp-tiled read pointers (%r_cur_a, %r_cur_bq)
-    writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
-    writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
-    // cur_a = smem_base + warp_m * 128 + lane_m * 16
-    writeln!(out, "    shl.b32 %r_t0, %r_wm, 7;").unwrap();
-    writeln!(out, "    shl.b32 %r_t1, %r_lm, 4;").unwrap();
-    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
-    writeln!(out, "    add.u32 %r_cur_a, %r_smem_base, %r_t0;").unwrap();
-    // cur_bq = smem_base + bsq_off + warp_n * 256 + lane_n * 16
-    // Note: Bs_s[0] is at constant offset +bss_minus_bsq from stage's cur_bq!
-    writeln!(out, "    shl.b32 %r_t0, %r_wn, 8;").unwrap();
-    writeln!(out, "    shl.b32 %r_t1, %r_ln, 4;").unwrap();
-    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
-    writeln!(out, "    add.u32 %r_t1, %r_t0, {bsq_off};").unwrap();
-    writeln!(out, "    add.u32 %r_cur_bq, %r_smem_base, %r_t1;").unwrap();
-
-    // Setup A hoisted global & SMEM write pointers
-    emit_fast_a_setup(out, config);
-
-    // Setup B_q (warps 0..3, tid < 128) & B_s (warps 4..7, tid >= 128) sharing %rd_gb & %r_wr_b!
-    writeln!(out, "    setp.lt.u32 %p_is_bq, %r_tid, 128;").unwrap();
-    writeln!(out, "    and.b32 %r_t0, %r_tid, 127;").unwrap(); // n_local (0..127)
-    writeln!(out, "    add.u32 %r_t1, %r_bn, %r_t0;").unwrap(); // global row_n
-    writeln!(out, "    setp.lt.u32 %p_b0, %r_t1, %r_n;").unwrap();
-
-    // %r_wr_b: bsq_off + n_local*4 for tid < 128, bss_off + n_local*4 for tid >= 128
-    writeln!(out, "    shl.b32 %r_t2, %r_t0, 2;").unwrap();
-    writeln!(out, "    add.u32 %r_t3, %r_t2, {bsq_off};").unwrap();
-    writeln!(out, "    add.u32 %r_t4, %r_t2, {bss_off};").unwrap();
-    writeln!(out, "    selp.u32 %r_wr_b, %r_t3, %r_t4, %p_is_bq;").unwrap();
-    writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_wr_b;").unwrap();
-
-    // %rd_gb: ptr_bq + row_n * (K/2) for tid < 128, ptr_bs + row_n * (K/gs) * 4 for tid >= 128
-    writeln!(out, "    @!%p_is_bq bra NT_SETUP_BS;").unwrap();
-    writeln!(out, "    shr.u32 %r_t2, %r_k, 1;").unwrap();
-    writeln!(out, "    mul.wide.u32 %rd_elem, %r_t1, %r_t2;").unwrap();
-    writeln!(out, "    add.u64 %rd_gb, %rd_bq, %rd_elem;").unwrap();
     writeln!(out, "    mov.b32 %r_pb0, 0x88888888;").unwrap();
-    writeln!(out, "    mov.b32 %r_pb1, 0x88888888;").unwrap();
-    if bk == 32 {
-        writeln!(out, "    mov.b32 %r_pb2, 0x88888888;").unwrap();
-        writeln!(out, "    mov.b32 %r_pb3, 0x88888888;").unwrap();
-    }
-    writeln!(out, "    bra NT_SETUP_B_DONE;").unwrap();
-    writeln!(out, "NT_SETUP_BS:").unwrap();
-    emit_div_u32(out, "%r_k", gs, "%r_t2"); // blocks_per_row = K / gs
-    writeln!(out, "    mul.wide.u32 %rd_elem, %r_t1, %r_t2;").unwrap();
-    writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
-    writeln!(out, "    add.u64 %rd_gb, %rd_bs, %rd_elem;").unwrap();
-    writeln!(out, "    mov.b32 %r_pb0, 0;").unwrap();
-    writeln!(out, "NT_SETUP_B_DONE:").unwrap();
-
-    // === PROLOGUE: Load tile 0 into SMEM stage 0 ===
-    writeln!(out, "\n    // NT Fast prologue: tile 0 -> SMEM stage 0").unwrap();
-    emit_nt_fast_load_b(out, bk, false, gs_ratio);
-    writeln!(out, "    mov.u32 %r_kc, 0;").unwrap();
-    writeln!(out, "NT_PRO_A_LOOP:").unwrap();
-    emit_fast_a_load_one_step(out, config);
-    emit_fast_a_store_one_step(out, config);
-    writeln!(out, "    add.u32 %r_kc, %r_kc, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_kc, {k_chunks};").unwrap();
-    writeln!(out, "    @%p0 bra NT_PRO_A_LOOP;").unwrap();
-    emit_fast_a_tile_advance(out, config, false);
-    emit_nt_fast_store_b(out, bk, bsq_stride);
-
-    // Point write pointers to SMEM stage 1
-    writeln!(out, "    add.u32 %r_wr_a, %r_wr_a, {stage_bytes};").unwrap();
-    writeln!(out, "    add.u32 %r_wr_b, %r_wr_b, {stage_bytes};").unwrap();
-    writeln!(out, "    mov.s32 %r_stage_delta, {stage_bytes};").unwrap();
-    writeln!(out, "    bar.sync 0;").unwrap();
-
-    // Preload tile 0 scales (%fs0..7), chunk 0 nibbles (%rq0..7), kk=0 A fragment (%fa0..7),
-    // and unpack kk=0 Half 0 into %fb0..3
-    emit_nt_lds_scales(out, "%r_cur_bq", bss_minus_bsq);
-    emit_nt_lds_bq(out, "%r_cur_bq");
-    emit_warp_lds_a(out, "%r_cur_a", 0, 0, 0, as_stride);
-    emit_warp_lds_a(out, "%r_cur_a", 0, 1, 0, as_stride);
-    emit_nt_unpack_4_plain(out, 0, 0, false);
-
-    // kt_rem = (K / BK) - 1
-    writeln!(
-        out,
-        "    shr.u32 %r_kt_rem, %r_k, {};",
-        bk.trailing_zeros()
-    )
-    .unwrap();
-    writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
-
-    // === MAIN DOUBLE-BUFFERED K-LOOP ===
-    writeln!(out, "\nNT_FAST_K_LOOP:").unwrap();
-    writeln!(out, "    setp.gt.u32 %p_has_next, %r_kt_rem, 0;").unwrap();
-    writeln!(out, "    @!%p_has_next bra NT_SKIP_B_PREFETCH;").unwrap();
-    emit_nt_fast_load_b(out, bk, true, gs_ratio);
-    writeln!(out, "NT_SKIP_B_PREFETCH:").unwrap();
-
-    // Rolled outer chunk loop: k_chunks (4 for BK=32, 2 for BK=16) chunks of 8 K-steps each
-    writeln!(out, "    mov.u32 %r_kc, 0;").unwrap();
-    writeln!(out, "NT_CHUNK_LOOP:").unwrap();
-    writeln!(out, "    @!%p_has_next bra NT_SKIP_A_LD;").unwrap();
-    emit_fast_a_load_one_step(out, config);
-    writeln!(out, "NT_SKIP_A_LD:").unwrap();
-
-    // Rolled inner pair loop: 4 pairs x 2 K-steps = 8 K-steps per chunk.
-    // Scales %fs0..7 stay live across the entire BK tile (ZERO per-k-step scale LDS!).
-    // Every half's 32 FMAs overlap the next half's LDS.128 (A) and I2F/add/mul unpack!
-    // On the last k-step of the tile (kk = BK - 1), the preloaded As[BK] falls inside Bs_q
-    // of the same SMEM stage (16B-aligned and strictly within smem[]), and is overwritten before use.
-    writeln!(out, "    mov.u32 %r_pair, 0;").unwrap();
-    writeln!(out, "NT_PAIR_LOOP:").unwrap();
-    // Step 0 Half 0 (fb0..3): preload fragA[1][0..3], unpack Step 0 Half 1 -> fb4..7
-    emit_nt_half_interleaved(out, "%r_cur_a", 0, 0, 1, 0, 1, 4, 4, false, as_stride);
-    // Step 0 Half 1 (fb4..7): preload fragA[1][4..7], unpack Step 1 Half 0 (hi+shr) -> fb0..3
-    emit_nt_half_interleaved(out, "%r_cur_a", 0, 4, 1, 1, 1, 0, 0, true, as_stride);
-    // Step 1 Half 0 (fb0..3): preload fragA[0][0..3], unpack Step 1 Half 1 (hi+shr) -> fb4..7
-    emit_nt_half_interleaved(out, "%r_cur_a", 1, 0, 0, 0, 2, 4, 4, true, as_stride);
-    // Step 1 Half 1 (fb4..7): preload fragA[0][4..7], unpack next Pair Step 0 Half 0 -> fb0..3
-    emit_nt_half_interleaved(out, "%r_cur_a", 1, 4, 0, 1, 2, 0, 0, false, as_stride);
-    writeln!(
-        out,
-        "    add.u32 %r_cur_a, %r_cur_a, {};",
-        2 * as_stride * 4
-    )
-    .unwrap();
-    writeln!(out, "    add.u32 %r_pair, %r_pair, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_pair, 4;").unwrap();
-    writeln!(out, "    @%p0 bra NT_PAIR_LOOP;").unwrap();
-
-    // Commit staggered A chunk to stage_nxt
-    writeln!(out, "    @!%p_has_next bra NT_SKIP_A_ST;").unwrap();
-    emit_fast_a_store_one_step(out, config);
-    writeln!(out, "NT_SKIP_A_ST:").unwrap();
-
-    // Advance chunk counter; if more chunks remain in this K-tile, load next %rq0..7 & unpack Half 0
-    writeln!(out, "    add.u32 %r_kc, %r_kc, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_kc, {k_chunks};").unwrap();
-    writeln!(out, "    @!%p0 bra NT_CHUNK_DONE;").unwrap();
-    writeln!(out, "    add.u32 %r_cur_bq, %r_cur_bq, {};", bsq_stride * 4).unwrap();
-    emit_nt_lds_bq(out, "%r_cur_bq");
-    emit_nt_unpack_4_plain(out, 0, 0, false);
-    writeln!(out, "    bra NT_CHUNK_LOOP;").unwrap();
-
-    writeln!(out, "NT_CHUNK_DONE:").unwrap();
-    writeln!(out, "    @!%p_has_next bra EPILOGUE;").unwrap();
-
-    // Commit prefetched B_q / B_s to stage_nxt, sync, flip stages, preload next tile
-    emit_nt_fast_store_b(out, bk, bsq_stride);
-    writeln!(out, "    bar.sync 0;").unwrap();
-
-    // Rewind %r_cur_a and %r_cur_bq and flip all stage pointers
-    writeln!(out, "    sub.u32 %r_cur_a, %r_cur_a, {as_stage_bytes};").unwrap();
-    writeln!(out, "    add.s32 %r_cur_a, %r_cur_a, %r_stage_delta;").unwrap();
-    writeln!(
-        out,
-        "    sub.u32 %r_cur_bq, %r_cur_bq, {};",
-        (k_chunks - 1) * bsq_stride * 4
-    )
-    .unwrap();
-    writeln!(out, "    add.s32 %r_cur_bq, %r_cur_bq, %r_stage_delta;").unwrap();
-    emit_fast_a_tile_advance(out, config, true);
-    writeln!(out, "    sub.s32 %r_wr_b, %r_wr_b, %r_stage_delta;").unwrap();
-    writeln!(out, "    neg.s32 %r_stage_delta, %r_stage_delta;").unwrap();
-
-    emit_nt_lds_scales(out, "%r_cur_bq", bss_minus_bsq);
-    emit_nt_lds_bq(out, "%r_cur_bq");
-    emit_warp_lds_a(out, "%r_cur_a", 0, 0, 0, as_stride);
-    emit_warp_lds_a(out, "%r_cur_a", 0, 1, 0, as_stride);
-    emit_nt_unpack_4_plain(out, 0, 0, false);
-
-    writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
-    writeln!(out, "    bra NT_FAST_K_LOOP;").unwrap();
-}
-
-/// Emits NT fast global loads: warps 0..3 load `B_q` (`v4.u32` for BK=32, `v2.u32` for BK=16),
-/// warps 4..7 load `B_s` (`b32` = f32 scale). If `advance` is true, advances `%rd_gb` before load.
-/// Uses `%r_kt_rem % gs_ratio == 0` (exact because `K % gs == 0` -> `total_tiles % gs_ratio == 0`),
-/// saving a live counter register!
-fn emit_nt_fast_load_b(out: &mut String, bk: u32, advance: bool, gs_ratio: u32) {
-    let tag = if advance { "MAIN" } else { "PRO" };
-    let bq_row_bytes = bk / 2;
-    writeln!(out, "    @!%p_is_bq bra NT_{tag}_LD_BS;").unwrap();
-    if advance {
-        writeln!(out, "    add.u64 %rd_gb, %rd_gb, {bq_row_bytes};").unwrap();
-    }
-    if bk == 32 {
-        writeln!(
-            out,
-            "    @%p_b0 ld.global.nc.v4.b32 {{%r_pb0, %r_pb1, %r_pb2, %r_pb3}}, [%rd_gb];"
-        )
-        .unwrap();
-    } else {
-        writeln!(
-            out,
-            "    @%p_b0 ld.global.nc.v2.b32 {{%r_pb0, %r_pb1}}, [%rd_gb];"
-        )
-        .unwrap();
-    }
-    writeln!(out, "    bra NT_{tag}_LD_B_DONE;").unwrap();
-    writeln!(out, "NT_{tag}_LD_BS:").unwrap();
-    if advance {
-        if gs_ratio == 1 {
-            writeln!(out, "    add.u64 %rd_gb, %rd_gb, 4;").unwrap();
-        } else {
-            emit_rem_u32(out, "%r_kt_rem", gs_ratio, "%r_t0");
-            writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
-            writeln!(out, "    @%p0 add.u64 %rd_gb, %rd_gb, 4;").unwrap();
-        }
-    }
-    writeln!(out, "    @%p_b0 ld.global.nc.b32 %r_pb0, [%rd_gb];").unwrap();
-    writeln!(out, "NT_{tag}_LD_B_DONE:").unwrap();
-}
-
-/// Emits NT fast SMEM stores for `B_q` (warps 0..3) and `B_s` (warps 4..7).
-fn emit_nt_fast_store_b(out: &mut String, bk: u32, bsq_stride: u32) {
-    let k_chunks = bk / 8;
-    let stride_bytes = bsq_stride * 4;
-    writeln!(out, "    st.shared.b32 [%r_wr_b], %r_pb0;").unwrap();
-    for kc in 1..k_chunks {
-        writeln!(
-            out,
-            "    @%p_is_bq st.shared.b32 [%r_wr_b + {}], %r_pb{kc};",
-            kc * stride_bytes
-        )
-        .unwrap();
-    }
-}
-
-/// Loads `%fs0..7` from NT `Bs_s[0]` at `[base_reg + bss_minus_bsq]`.
-fn emit_nt_lds_scales(out: &mut String, base_reg: &str, bss_minus_bsq: u32) {
-    writeln!(
-        out,
-        "    ld.shared.v4.f32 {{%fs0, %fs1, %fs2, %fs3}}, [{base_reg} + {bss_minus_bsq}];"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    ld.shared.v4.f32 {{%fs4, %fs5, %fs6, %fs7}}, [{base_reg} + {}];",
-        bss_minus_bsq + 128
-    )
-    .unwrap();
-}
-
-/// Loads `%rq0..7` (8 columns x 8 K-steps) from NT `Bs_q[kc]` at `[base_reg]`.
-fn emit_nt_lds_bq(out: &mut String, base_reg: &str) {
-    writeln!(
-        out,
-        "    ld.shared.v4.u32 {{%rq0, %rq1, %rq2, %rq3}}, [{base_reg}];"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    ld.shared.v4.u32 {{%rq4, %rq5, %rq6, %rq7}}, [{base_reg} + 128];"
-    )
-    .unwrap();
-}
-
-/// Unpacks 4 nibbles from `%rq{rq_base..rq_base+4}` into `%fb{fb_base..fb_base+4}` in-place
-/// using `%fs{rq_base..rq_base+4}`.
-fn emit_nt_unpack_4_plain(out: &mut String, rq_base: u32, fb_base: u32, high_nibble: bool) {
-    for c in 0..4u32 {
-        let rq = rq_base + c;
-        let fb = fb_base + c;
-        if !high_nibble {
-            writeln!(out, "    and.b32 %r_q, %rq{rq}, 15;").unwrap();
-        } else {
-            writeln!(out, "    bfe.u32 %r_q, %rq{rq}, 4, 4;").unwrap();
-            writeln!(out, "    shr.u32 %rq{rq}, %rq{rq}, 8;").unwrap();
-        }
-        writeln!(out, "    cvt.rn.f32.u32 %fb{fb}, %r_q;").unwrap();
-        writeln!(out, "    add.rn.f32 %fb{fb}, %fb{fb}, 0fC1000000;").unwrap();
-        writeln!(out, "    mul.rn.f32 %fb{fb}, %fb{fb}, %fs{rq};").unwrap();
-    }
-}
-
-/// Emits 32 FMAs for one half (`cur_col_base in {0, 4}`) of an NT k-step, interleaving:
-/// - `ld.shared.v4.f32` for `fragA[nxt_a][a_group]` at `i = 0`
-/// - `and/bfe` + `cvt.rn.f32.u32` (XU/SFU pipe, 4 cycles/op) spaced 4 FMAs apart at `i = 1, 2, 3, 4`
-/// - `add -8.0` and `mul %fs` spaced 8 FMAs after `cvt` at `i = 3, 4, 5, 6, 7`
-///
-/// This hides I2F, LDS, and FP32 unpack latency behind the 32 FMAs.
-#[allow(clippy::too_many_arguments)]
-fn emit_nt_half_interleaved(
-    out: &mut String,
-    base_a: &str,
-    cur_a: u32,
-    cur_col_base: u32,
-    nxt_a: u32,
-    nxt_a_group: u32,
-    nxt_k_off: u32,
-    nxt_rq_base: u32,
-    nxt_fb_base: u32,
-    nxt_high_nibble: bool,
-    as_stride: u32,
-) {
-    let fa_off = cur_a * 8;
-    let cur_fb_base = cur_col_base;
-    for i in 0..8u32 {
-        match i {
-            0 => {
-                emit_warp_lds_a(out, base_a, nxt_a, nxt_a_group, nxt_k_off, as_stride);
-            }
-            1 | 2 => {
-                let c = i - 1;
-                emit_nt_extract_cvt(out, nxt_rq_base + c, nxt_fb_base + c, nxt_high_nibble);
-            }
-            3 | 4 => {
-                let c = i - 1;
-                let prev = i - 3;
-                emit_nt_extract_cvt(out, nxt_rq_base + c, nxt_fb_base + c, nxt_high_nibble);
-                writeln!(
-                    out,
-                    "    add.rn.f32 %fb{}, %fb{}, 0fC1000000;",
-                    nxt_fb_base + prev,
-                    nxt_fb_base + prev
-                )
-                .unwrap();
-            }
-            5 => {
-                writeln!(
-                    out,
-                    "    add.rn.f32 %fb{}, %fb{}, 0fC1000000;",
-                    nxt_fb_base + 2,
-                    nxt_fb_base + 2
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    mul.rn.f32 %fb{}, %fb{}, %fs{};",
-                    nxt_fb_base, nxt_fb_base, nxt_rq_base
-                )
-                .unwrap();
-            }
-            6 => {
-                writeln!(
-                    out,
-                    "    add.rn.f32 %fb{}, %fb{}, 0fC1000000;",
-                    nxt_fb_base + 3,
-                    nxt_fb_base + 3
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    mul.rn.f32 %fb{}, %fb{}, %fs{};",
-                    nxt_fb_base + 1,
-                    nxt_fb_base + 1,
-                    nxt_rq_base + 1
-                )
-                .unwrap();
-            }
-            7 => {
-                writeln!(
-                    out,
-                    "    mul.rn.f32 %fb{}, %fb{}, %fs{};",
-                    nxt_fb_base + 2,
-                    nxt_fb_base + 2,
-                    nxt_rq_base + 2
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    mul.rn.f32 %fb{}, %fb{}, %fs{};",
-                    nxt_fb_base + 3,
-                    nxt_fb_base + 3,
-                    nxt_rq_base + 3
-                )
-                .unwrap();
-            }
-            _ => {}
-        }
-        for c in 0..4u32 {
-            let c_idx = i * 8 + cur_col_base + c;
-            writeln!(
-                out,
-                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                fa_off + i,
-                cur_fb_base + c
-            )
-            .unwrap();
-        }
-    }
-}
-
-fn emit_nt_extract_cvt(out: &mut String, rq: u32, fb: u32, high_nibble: bool) {
-    if !high_nibble {
-        writeln!(out, "    and.b32 %r_q, %rq{rq}, 15;").unwrap();
-    } else {
-        writeln!(out, "    bfe.u32 %r_q, %rq{rq}, 4, 4;").unwrap();
-        writeln!(out, "    shr.u32 %rq{rq}, %rq{rq}, 8;").unwrap();
-    }
-    writeln!(out, "    cvt.rn.f32.u32 %fb{fb}, %r_q;").unwrap();
-}
-
-/// Emits the pipelined NN fast path (`128x128x{16,32}`, `N % group_size == 0`,
-/// `<= 128` regs, `0` spills, `2 CTAs/SM = 25%` occupancy).
-fn emit_nn_fast_path(out: &mut String, config: &GemmQ4Config) {
-    let bm = config.bm;
-    let bn = config.bn;
-    let bk = config.bk;
-    let gs = config.group_size;
-    let as_stride = config.as_stride();
-    let as_stage_bytes = config.as_stage_bytes();
-    let bsq_row_bytes = config.bsq_nn_row_bytes();
-    let bsq_off = as_stage_bytes;
-    let bss_off = bsq_off + config.bsq_stage_bytes();
-    let stage_bytes = config.stage_bytes();
-    let s_per_row = config.scales_per_row();
-    let fast_spr = bn / gs; // exact scales/row in fast path (1, 2, 4, 8, or 16)
-    let total_fast_scales = bk * fast_spr;
-    let k_chunks = bk / 8; // 4 for BK=32, 2 for BK=16
-    let g1_scale_delta = if gs >= 64 { 0 } else { (32 / gs) * 4 };
-
-    writeln!(out, "\n    // === NN Fast path setup & alignment check ===").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_a, [param_a];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_bq, [param_b_nibbles];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_bs, [param_b_scales];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_m, [param_m];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_n, [param_n];").unwrap();
-    writeln!(out, "    mov.u32 %r_bz, %ctaid.z;").unwrap();
-    writeln!(out, "    cvt.u64.u32 %rd_bz, %r_bz;").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_a];").unwrap();
-    writeln!(out, "    mad.lo.u64 %rd_a, %rd_bz, %rd_tmp, %rd_a;").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_tmp, [param_bs_b];").unwrap();
-    writeln!(out, "    mad.lo.u64 %rd_bq, %rd_bz, %rd_tmp, %rd_bq;").unwrap();
-    writeln!(out, "    mad.lo.u64 %rd_bs, %rd_bz, %rd_tmp, %rd_bs;").unwrap();
-
-    // Check alignment: ptr_a % 16 == 0, ld_a % 4 == 0, ptr_bq % 8 == 0, N % max(gs, 16) == 0, K >= BK
-    let ld_a_reg = if config.transpose_lhs { "%r_m" } else { "%r_k" };
-    let n_align = gs.max(16);
-    writeln!(out, "    and.b64 %rd_tmp, %rd_a, 15;").unwrap();
-    writeln!(out, "    setp.eq.u64 %p0, %rd_tmp, 0;").unwrap();
-    writeln!(out, "    and.b32 %r_t0, {ld_a_reg}, 3;").unwrap();
-    writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
-    writeln!(out, "    and.b64 %rd_tmp, %rd_bq, 7;").unwrap();
-    writeln!(out, "    setp.eq.and.u64 %p0, %rd_tmp, 0, %p0;").unwrap();
-    writeln!(out, "    and.b32 %r_t0, %r_n, {};", n_align - 1).unwrap();
-    writeln!(out, "    setp.eq.and.u32 %p0, %r_t0, 0, %p0;").unwrap();
-    writeln!(out, "    setp.ge.and.u32 %p0, %r_k, {bk}, %p0;").unwrap();
-    writeln!(out, "    @%p0 bra NN_FAST_ENTER;").unwrap();
-    writeln!(out, "    mov.u32 %r_kbase, 0;").unwrap();
-    writeln!(out, "    bra FALLBACK_ENTRY;").unwrap();
-
-    writeln!(out, "\nNN_FAST_ENTER:").unwrap();
-    emit_cta_swizzle(out, bm, bn);
-    emit_thread_tile_coords(out, config);
-
-    // 32-bit SMEM base and per-thread warp-tiled read pointers
-    writeln!(out, "    mov.u64 %rd_tmp, smem;").unwrap();
-    writeln!(out, "    cvt.u32.u64 %r_smem_base, %rd_tmp;").unwrap();
-    // cur_a = smem_base + warp_m * 128 + lane_m * 16
-    writeln!(out, "    shl.b32 %r_t0, %r_wm, 7;").unwrap();
-    writeln!(out, "    shl.b32 %r_t1, %r_lm, 4;").unwrap();
-    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
-    writeln!(out, "    add.u32 %r_cur_a, %r_smem_base, %r_t0;").unwrap();
-    // cur_bq = smem_base + bsq_off + warp_n * 32 + lane_n * 2 (u16 read for 4 nibbles)
-    writeln!(out, "    shl.b32 %r_t0, %r_wn, 5;").unwrap();
-    writeln!(out, "    shl.b32 %r_t1, %r_ln, 1;").unwrap();
-    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
-    writeln!(out, "    add.u32 %r_t0, %r_t0, {bsq_off};").unwrap();
-    writeln!(out, "    add.u32 %r_cur_bq, %r_smem_base, %r_t0;").unwrap();
-    // cur_bs = smem_base + bss_off + ((warp_n * 64 + lane_n * 4) >> gs_shift) * 4
-    let gs_shift = gs.trailing_zeros();
-    writeln!(out, "    shl.b32 %r_t0, %r_wn, 6;").unwrap();
-    writeln!(out, "    shl.b32 %r_t1, %r_ln, 2;").unwrap();
-    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_t1;").unwrap();
-    writeln!(out, "    shr.u32 %r_t0, %r_t0, {gs_shift};").unwrap();
-    writeln!(out, "    shl.b32 %r_t0, %r_t0, 2;").unwrap();
-    writeln!(out, "    add.u32 %r_t0, %r_t0, {bss_off};").unwrap();
-    writeln!(out, "    add.u32 %r_cur_bs, %r_smem_base, %r_t0;").unwrap();
-
-    // Setup A hoisted global & SMEM write pointers
-    emit_fast_a_setup(out, config);
-
-    // Setup NN B_q hoisted global & SMEM write pointers (8 threads/row x 8B = 64B/row)
-    // k_local = tid >> 3, n_vec16 = tid & 7 (16 nibbles = 8 bytes = v2.u32)
-    writeln!(out, "    shr.u32 %r_t0, %r_tid, 3;").unwrap(); // k_local (0..31)
-    writeln!(out, "    and.b32 %r_t1, %r_tid, 7;").unwrap(); // n_vec16 (0..7)
-    writeln!(out, "    shl.b32 %r_t2, %r_t1, 3;").unwrap(); // byte col = n_vec16 * 8
-    writeln!(
-        out,
-        "    mad.lo.u32 %r_wr_b, %r_t0, {bsq_row_bytes}, %r_t2;"
-    )
-    .unwrap();
-    writeln!(out, "    add.u32 %r_wr_b, %r_wr_b, {bsq_off};").unwrap();
-    writeln!(out, "    add.u32 %r_wr_b, %r_smem_base, %r_wr_b;").unwrap();
-
-    writeln!(out, "    shl.b32 %r_t1, %r_t1, 4;").unwrap(); // n_local = n_vec16 * 16
-    writeln!(out, "    add.u32 %r_t1, %r_bn, %r_t1;").unwrap(); // global n_col
-    writeln!(out, "    setp.lt.u32 %p_b0, %r_t1, %r_n;").unwrap();
-    if bk < 32 {
-        writeln!(out, "    setp.lt.u32 %p_is_bq, %r_t0, {bk};").unwrap();
-        writeln!(out, "    and.pred %p_b0, %p_b0, %p_is_bq;").unwrap();
-    }
-    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t1;").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_n, %rd_tmp;").unwrap();
-    writeln!(out, "    shr.u64 %rd_elem, %rd_elem, 1;").unwrap();
-    writeln!(out, "    add.u64 %rd_gb, %rd_bq, %rd_elem;").unwrap();
-    writeln!(out, "    mov.b32 %r_pb0, 0x88888888;").unwrap();
-    writeln!(out, "    mov.b32 %r_pb1, 0x88888888;").unwrap();
-
-    // Setup NN B_s hoisted global & SMEM write pointers (<= 256 scales -> <= 1 float/thread)
-    emit_div_rem(out, "%r_tid", fast_spr, "%r_t0", "%r_t1"); // t0 = sk_local, t1 = si_local
-    writeln!(out, "    mad.lo.u32 %r_wr_bs, %r_t0, {s_per_row}, %r_t1;").unwrap();
-    writeln!(out, "    shl.b32 %r_wr_bs, %r_wr_bs, 2;").unwrap();
-    writeln!(out, "    add.u32 %r_wr_bs, %r_wr_bs, {bss_off};").unwrap();
-    writeln!(out, "    add.u32 %r_wr_bs, %r_smem_base, %r_wr_bs;").unwrap();
-
-    writeln!(out, "    shl.b32 %r_t2, %r_t1, {gs_shift};").unwrap(); // si_local * gs
-    writeln!(out, "    add.u32 %r_t2, %r_bn, %r_t2;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_b1, %r_t2, %r_n;").unwrap();
-    if total_fast_scales < config.num_threads() {
-        writeln!(
-            out,
-            "    setp.lt.and.u32 %p_b1, %r_tid, {total_fast_scales}, %p_b1;"
-        )
-        .unwrap();
-    }
-    writeln!(out, "    shr.u32 %r_t3, %r_n, {gs_shift};").unwrap(); // n_blocks = N / gs
-    writeln!(out, "    shr.u32 %r_t2, %r_t2, {gs_shift};").unwrap(); // s_col_global
-    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_t2;").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_elem, %r_t0, %r_t3, %rd_tmp;").unwrap();
-    writeln!(out, "    shl.b64 %rd_elem, %rd_elem, 2;").unwrap();
-    writeln!(out, "    add.u64 %rd_gbs, %rd_bs, %rd_elem;").unwrap();
     writeln!(out, "    mov.f32 %f_pbs, 0f00000000;").unwrap();
 
-    // === PROLOGUE: Load tile 0 into SMEM stage 0 ===
-    writeln!(out, "\n    // NN Fast prologue: tile 0 -> SMEM stage 0").unwrap();
-    writeln!(
-        out,
-        "    @%p_b0 ld.global.nc.v2.b32 {{%r_pb0, %r_pb1}}, [%rd_gb];"
-    )
-    .unwrap();
-    writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
+    emit_fast_load_a(out, config);
+    emit_fast_load_b(out, config, false);
+    emit_fast_commit_ab(out, config);
 
-    writeln!(out, "    mov.u32 %r_kc, 0;").unwrap();
-    writeln!(out, "NN_PRO_A_LOOP:").unwrap();
-    emit_fast_a_load_one_step(out, config);
-    emit_fast_a_store_one_step(out, config);
-    writeln!(out, "    add.u32 %r_kc, %r_kc, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_kc, {k_chunks};").unwrap();
-    writeln!(out, "    @%p0 bra NN_PRO_A_LOOP;").unwrap();
-    emit_fast_a_tile_advance(out, config, false);
-    emit_nn_fast_store_b(out, bk, total_fast_scales, config.num_threads());
-
-    // Advance B_q and B_s global pointers to tile 1, point write ptrs to stage 1
-    writeln!(out, "    mad.wide.u32 %rd_gb, %r_n, {}, %rd_gb;", bk / 2).unwrap();
-    writeln!(out, "    shr.u32 %r_t0, %r_n, {gs_shift};").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, {}, %rd_gbs;", bk * 4).unwrap();
     writeln!(out, "    add.u32 %r_wr_a, %r_wr_a, {stage_bytes};").unwrap();
     writeln!(out, "    add.u32 %r_wr_b, %r_wr_b, {stage_bytes};").unwrap();
-    writeln!(out, "    add.u32 %r_wr_bs, %r_wr_bs, {stage_bytes};").unwrap();
     writeln!(out, "    mov.s32 %r_stage_delta, {stage_bytes};").unwrap();
     writeln!(out, "    bar.sync 0;").unwrap();
 
-    // Preload kk = 0 A fragment (%fa0..7) and unpack kk = 0 Half 0 into %fb0..3
+    // Preload kk = 0 fragments from SMEM stage 0 into register buffer 0
     emit_warp_lds_a(out, "%r_cur_a", 0, 0, 0, as_stride);
     emit_warp_lds_a(out, "%r_cur_a", 0, 1, 0, as_stride);
-    writeln!(out, "    ld.shared.u16 %rq0, [%r_cur_bq];").unwrap();
-    writeln!(out, "    ld.shared.f32 %fs0, [%r_cur_bs];").unwrap();
-    emit_nn_unpack_4_inplace(out, "%rq0", "%fs0", 0);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 0, 0, bs_stride);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 1, 0, bs_stride);
 
-    // Remaining full tiles: kt_rem = (K / BK) - 1
-    writeln!(
-        out,
-        "    shr.u32 %r_kt_rem, %r_k, {};",
-        bk.trailing_zeros()
-    )
-    .unwrap();
+    // Remaining full tiles after tile 0: kt_rem = (K / 16) - 1
+    writeln!(out, "    shr.u32 %r_kt_rem, %r_k, 4;").unwrap();
     writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
 
     // === MAIN DOUBLE-BUFFERED K-LOOP ===
-    writeln!(out, "\nNN_FAST_K_LOOP:").unwrap();
+    // Rolled-by-2 pure FP32 inner loop (7 pairs + 1 peeled pair = 16 K-steps = 1,024 FMAs)
+    // fits inside Pascal 8 KB L1 I-cache with 0 in-loop dequant ops!
+    let rewind_a = inner_pairs * 2 * as_stride * 4;
+    let rewind_b = inner_pairs * 2 * bs_stride * 4;
+    writeln!(out, "\nFAST_K_LOOP:").unwrap();
     writeln!(out, "    setp.gt.u32 %p_has_next, %r_kt_rem, 0;").unwrap();
-    writeln!(out, "    @!%p_has_next bra NN_SKIP_B_PREFETCH;").unwrap();
-    writeln!(
-        out,
-        "    @%p_b0 ld.global.nc.v2.b32 {{%r_pb0, %r_pb1}}, [%rd_gb];"
-    )
-    .unwrap();
-    writeln!(out, "    @%p_b1 ld.global.nc.f32 %f_pbs, [%rd_gbs];").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_gb, %r_n, {}, %rd_gb;", bk / 2).unwrap();
-    writeln!(out, "    shr.u32 %r_t0, %r_n, {gs_shift};").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_gbs, %r_t0, {}, %rd_gbs;", bk * 4).unwrap();
-    writeln!(out, "NN_SKIP_B_PREFETCH:").unwrap();
+    writeln!(out, "    @!%p_has_next bra FAST_SKIP_PREFETCH;").unwrap();
+    emit_fast_load_a(out, config);
+    emit_fast_load_b(out, config, true);
+    writeln!(out, "FAST_SKIP_PREFETCH:").unwrap();
 
-    // Rolled outer chunk loop (k_chunks chunks x 8 K-steps each) with staggered A prefetch
-    writeln!(out, "    mov.u32 %r_kc, 0;").unwrap();
-    writeln!(out, "NN_CHUNK_LOOP:").unwrap();
-    writeln!(out, "    @!%p_has_next bra NN_SKIP_A_LD;").unwrap();
-    emit_fast_a_load_one_step(out, config);
-    writeln!(out, "NN_SKIP_A_LD:").unwrap();
-
-    // Rolled inner pair loop: 4 pairs x 2 K-steps = 8 K-steps per chunk.
-    // Every half's 32 FMAs overlap the next half's LDS (A + u16 nibbles + scale) and unpack!
-    // Note: on kk = BK - 1, As[BK] falls inside Bs_q, Bs_q[BK] falls inside Bs_s, and
-    // Bs_s[BK] falls inside Bs_rem0 (since gs >= 16 => s_per_row*4 <= 36 <= 64 <= Bs_rem0).
-    let bss_row_bytes = s_per_row * 4;
-    writeln!(out, "    mov.u32 %r_pair, 0;").unwrap();
-    writeln!(out, "NN_PAIR_LOOP:").unwrap();
-    // Step 0 Half 0 (fb0..3): preload fragA[1][0..3] + Step 0 Half 1 (bq+16, bs+g1_delta) -> fb4..7
-    emit_nn_half_interleaved(
+    writeln!(out, "    add.u32 %r_kc, %r_cur_a, {rewind_a};").unwrap();
+    writeln!(out, "FAST_INNER_PAIR:").unwrap();
+    emit_k_step_interleaved(
         out,
         "%r_cur_a",
         "%r_cur_bq",
-        "%r_cur_bs",
-        0,
         0,
         1,
-        0,
-        1,
-        16,
-        (g1_scale_delta > 0).then_some(g1_scale_delta),
-        4,
+        Some(1),
         as_stride,
+        bs_stride,
     );
-    // Step 0 Half 1 (fb4..7): preload fragA[1][4..7] + Step 1 Half 0 (bq+row, bs+row) -> fb0..3
-    emit_nn_half_interleaved(
+    emit_k_step_interleaved(
         out,
         "%r_cur_a",
         "%r_cur_bq",
-        "%r_cur_bs",
+        1,
         0,
-        4,
-        1,
-        1,
-        1,
-        bsq_row_bytes,
-        Some(bss_row_bytes),
-        0,
+        Some(2),
         as_stride,
-    );
-    // Step 1 Half 0 (fb0..3): preload fragA[0][0..3] + Step 1 Half 1 (bq+row+16, bs+row+g1) -> fb4..7
-    emit_nn_half_interleaved(
-        out,
-        "%r_cur_a",
-        "%r_cur_bq",
-        "%r_cur_bs",
-        1,
-        0,
-        0,
-        0,
-        2,
-        bsq_row_bytes + 16,
-        (g1_scale_delta > 0).then_some(bss_row_bytes + g1_scale_delta),
-        4,
-        as_stride,
-    );
-    // Step 1 Half 1 (fb4..7): preload fragA[0][4..7] + Next Step 0 Half 0 (bq+2*row, bs+2*row) -> fb0..3
-    emit_nn_half_interleaved(
-        out,
-        "%r_cur_a",
-        "%r_cur_bq",
-        "%r_cur_bs",
-        1,
-        4,
-        0,
-        1,
-        2,
-        2 * bsq_row_bytes,
-        Some(2 * bss_row_bytes),
-        0,
-        as_stride,
+        bs_stride,
     );
     writeln!(
         out,
@@ -1621,223 +1465,56 @@ fn emit_nn_fast_path(out: &mut String, config: &GemmQ4Config) {
     writeln!(
         out,
         "    add.u32 %r_cur_bq, %r_cur_bq, {};",
-        2 * bsq_row_bytes
+        2 * bs_stride * 4
     )
     .unwrap();
-    writeln!(
+    writeln!(out, "    setp.ne.u32 %p0, %r_cur_a, %r_kc;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_INNER_PAIR;").unwrap();
+
+    // Final pair: k = 14 (preload k = 15) and k = 15 (overlaps next-tile A/B commit & lop3 dequant)
+    emit_k_step_interleaved(
         out,
-        "    add.u32 %r_cur_bs, %r_cur_bs, {};",
-        2 * bss_row_bytes
-    )
-    .unwrap();
-    writeln!(out, "    add.u32 %r_pair, %r_pair, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_pair, 4;").unwrap();
-    writeln!(out, "    @%p0 bra NN_PAIR_LOOP;").unwrap();
+        "%r_cur_a",
+        "%r_cur_bq",
+        0,
+        1,
+        Some(1),
+        as_stride,
+        bs_stride,
+    );
+    emit_k_step_final_with_commit(out, config);
 
-    writeln!(out, "    @!%p_has_next bra NN_SKIP_A_ST;").unwrap();
-    emit_fast_a_store_one_step(out, config);
-    writeln!(out, "NN_SKIP_A_ST:").unwrap();
-
-    writeln!(out, "    add.u32 %r_kc, %r_kc, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p0, %r_kc, {k_chunks};").unwrap();
-    writeln!(out, "    @%p0 bra NN_CHUNK_LOOP;").unwrap();
-
-    writeln!(out, "    @!%p_has_next bra NN_FAST_DONE;").unwrap();
-
-    emit_nn_fast_store_b(out, bk, total_fast_scales, config.num_threads());
+    // End of K-tile: sync, rewind & flip stages, preload kk=0
+    writeln!(out, "    @!%p_has_next bra FAST_LOOP_DONE;").unwrap();
     writeln!(out, "    bar.sync 0;").unwrap();
 
-    // Rewind read pointers by 1 stage and flip to the other buffer
-    writeln!(out, "    sub.u32 %r_cur_a, %r_cur_a, {as_stage_bytes};").unwrap();
+    writeln!(out, "    sub.u32 %r_cur_a, %r_cur_a, {rewind_a};").unwrap();
     writeln!(out, "    add.s32 %r_cur_a, %r_cur_a, %r_stage_delta;").unwrap();
-    writeln!(
-        out,
-        "    sub.u32 %r_cur_bq, %r_cur_bq, {};",
-        bk * bsq_row_bytes
-    )
-    .unwrap();
+    writeln!(out, "    sub.u32 %r_cur_bq, %r_cur_bq, {rewind_b};").unwrap();
     writeln!(out, "    add.s32 %r_cur_bq, %r_cur_bq, %r_stage_delta;").unwrap();
-    writeln!(
-        out,
-        "    sub.u32 %r_cur_bs, %r_cur_bs, {};",
-        bk * bss_row_bytes
-    )
-    .unwrap();
-    writeln!(out, "    add.s32 %r_cur_bs, %r_cur_bs, %r_stage_delta;").unwrap();
-    emit_fast_a_tile_advance(out, config, true);
+    writeln!(out, "    sub.s32 %r_wr_a, %r_wr_a, %r_stage_delta;").unwrap();
     writeln!(out, "    sub.s32 %r_wr_b, %r_wr_b, %r_stage_delta;").unwrap();
-    writeln!(out, "    sub.s32 %r_wr_bs, %r_wr_bs, %r_stage_delta;").unwrap();
     writeln!(out, "    neg.s32 %r_stage_delta, %r_stage_delta;").unwrap();
 
     emit_warp_lds_a(out, "%r_cur_a", 0, 0, 0, as_stride);
     emit_warp_lds_a(out, "%r_cur_a", 0, 1, 0, as_stride);
-    writeln!(out, "    ld.shared.u16 %rq0, [%r_cur_bq];").unwrap();
-    writeln!(out, "    ld.shared.f32 %fs0, [%r_cur_bs];").unwrap();
-    emit_nn_unpack_4_inplace(out, "%rq0", "%fs0", 0);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 0, 0, bs_stride);
+    emit_warp_lds_b(out, "%r_cur_bq", 0, 1, 0, bs_stride);
+
     writeln!(out, "    sub.u32 %r_kt_rem, %r_kt_rem, 1;").unwrap();
-    writeln!(out, "    bra NN_FAST_K_LOOP;").unwrap();
+    writeln!(out, "    bra FAST_K_LOOP;").unwrap();
 
-    // Check if K % BK != 0 requires a single tail tile in the fallback path
-    writeln!(out, "\nNN_FAST_DONE:").unwrap();
-    writeln!(out, "    and.b32 %r_t0, %r_k, {};", bk - 1).unwrap();
-    writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
-    writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
-    writeln!(out, "    bar.sync 0;").unwrap();
-    writeln!(out, "    sub.u32 %r_kbase, %r_k, %r_t0;").unwrap();
-}
-
-/// Emits NN fast SMEM stores for `B_q` (`v2.b32`) and `B_s` (`f32`).
-fn emit_nn_fast_store_b(out: &mut String, bk: u32, total_fast_scales: u32, num_threads: u32) {
-    if bk == 32 {
-        writeln!(out, "    st.shared.v2.b32 [%r_wr_b], {{%r_pb0, %r_pb1}};").unwrap();
+    writeln!(out, "\nFAST_LOOP_DONE:").unwrap();
+    if config.transpose_rhs {
+        // K % gs == 0 and gs % 16 == 0 => K % 16 == 0 always
+        writeln!(out, "    bra EPILOGUE;").unwrap();
     } else {
-        writeln!(
-            out,
-            "    @%p_is_bq st.shared.v2.b32 [%r_wr_b], {{%r_pb0, %r_pb1}};"
-        )
-        .unwrap();
-    }
-    if total_fast_scales < num_threads {
-        writeln!(out, "    setp.lt.u32 %p0, %r_tid, {total_fast_scales};").unwrap();
-        writeln!(out, "    @%p0 st.shared.f32 [%r_wr_bs], %f_pbs;").unwrap();
-    } else {
-        writeln!(out, "    st.shared.f32 [%r_wr_bs], %f_pbs;").unwrap();
-    }
-}
-
-/// Unpacks 4 low nibbles from `q_reg` with scale `s_reg` in-place into `%fb{fb_base..fb_base+4}`.
-fn emit_nn_unpack_4_inplace(out: &mut String, q_reg: &str, s_reg: &str, fb_base: u32) {
-    for c in 0..4u32 {
-        let fb = fb_base + c;
-        if c == 0 {
-            writeln!(out, "    and.b32 %r_q, {q_reg}, 15;").unwrap();
-        } else {
-            writeln!(out, "    bfe.u32 %r_q, {q_reg}, {}, 4;", c * 4).unwrap();
-        }
-        writeln!(out, "    cvt.rn.f32.u32 %fb{fb}, %r_q;").unwrap();
-        writeln!(out, "    add.rn.f32 %fb{fb}, %fb{fb}, 0fC1000000;").unwrap();
-        writeln!(out, "    mul.rn.f32 %fb{fb}, %fb{fb}, {s_reg};").unwrap();
-    }
-}
-
-/// Emits 32 FMAs for one half (`cur_col_base in {0, 4}`) of an NN k-step, interleaving the next
-/// half's `LDS.128` (A), `LDS.U16` (nibbles), optional `LDS.F32` (scale), and `cvt`/`add`/`mul`
-/// unpack across the 8 rows of FMAs to hide all LDS & XU/SFU I2F latency!
-#[allow(clippy::too_many_arguments)]
-fn emit_nn_half_interleaved(
-    out: &mut String,
-    base_a: &str,
-    base_bq: &str,
-    base_bs: &str,
-    cur_a: u32,
-    cur_col_base: u32,
-    nxt_a: u32,
-    nxt_a_group: u32,
-    nxt_k_off: u32,
-    nxt_bq_off: u32,
-    nxt_bs_off: Option<u32>,
-    nxt_fb_base: u32,
-    as_stride: u32,
-) {
-    let fa_off = cur_a * 8;
-    let cur_fb_base = cur_col_base;
-    for i in 0..8u32 {
-        match i {
-            0 => {
-                emit_warp_lds_a(out, base_a, nxt_a, nxt_a_group, nxt_k_off, as_stride);
-                writeln!(out, "    ld.shared.u16 %rq0, [{base_bq} + {nxt_bq_off}];").unwrap();
-                if let Some(bs_off) = nxt_bs_off {
-                    writeln!(out, "    ld.shared.f32 %fs0, [{base_bs} + {bs_off}];").unwrap();
-                }
-            }
-            2 => {
-                writeln!(out, "    and.b32 %r_q, %rq0, 15;").unwrap();
-                writeln!(out, "    cvt.rn.f32.u32 %fb{}, %r_q;", nxt_fb_base).unwrap();
-            }
-            3 => {
-                writeln!(out, "    bfe.u32 %r_q, %rq0, 4, 4;").unwrap();
-                writeln!(out, "    cvt.rn.f32.u32 %fb{}, %r_q;", nxt_fb_base + 1).unwrap();
-            }
-            4 => {
-                writeln!(out, "    bfe.u32 %r_q, %rq0, 8, 4;").unwrap();
-                writeln!(out, "    cvt.rn.f32.u32 %fb{}, %r_q;", nxt_fb_base + 2).unwrap();
-                writeln!(
-                    out,
-                    "    add.rn.f32 %fb{}, %fb{}, 0fC1000000;",
-                    nxt_fb_base, nxt_fb_base
-                )
-                .unwrap();
-            }
-            5 => {
-                writeln!(out, "    bfe.u32 %r_q, %rq0, 12, 4;").unwrap();
-                writeln!(out, "    cvt.rn.f32.u32 %fb{}, %r_q;", nxt_fb_base + 3).unwrap();
-                writeln!(
-                    out,
-                    "    add.rn.f32 %fb{}, %fb{}, 0fC1000000;",
-                    nxt_fb_base + 1,
-                    nxt_fb_base + 1
-                )
-                .unwrap();
-            }
-            6 => {
-                writeln!(
-                    out,
-                    "    add.rn.f32 %fb{}, %fb{}, 0fC1000000;",
-                    nxt_fb_base + 2,
-                    nxt_fb_base + 2
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    mul.rn.f32 %fb{}, %fb{}, %fs0;",
-                    nxt_fb_base, nxt_fb_base
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    mul.rn.f32 %fb{}, %fb{}, %fs0;",
-                    nxt_fb_base + 1,
-                    nxt_fb_base + 1
-                )
-                .unwrap();
-            }
-            7 => {
-                writeln!(
-                    out,
-                    "    add.rn.f32 %fb{}, %fb{}, 0fC1000000;",
-                    nxt_fb_base + 3,
-                    nxt_fb_base + 3
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    mul.rn.f32 %fb{}, %fb{}, %fs0;",
-                    nxt_fb_base + 2,
-                    nxt_fb_base + 2
-                )
-                .unwrap();
-            }
-            _ => {}
-        }
-        for c in 0..4u32 {
-            let c_idx = i * 8 + cur_col_base + c;
-            writeln!(
-                out,
-                "    fma.rn.f32 %fc{c_idx}, %fa{}, %fb{}, %fc{c_idx};",
-                fa_off + i,
-                cur_fb_base + c
-            )
-            .unwrap();
-        }
-        if i == 7 {
-            writeln!(
-                out,
-                "    mul.rn.f32 %fb{}, %fb{}, %fs0;",
-                nxt_fb_base + 3,
-                nxt_fb_base + 3
-            )
-            .unwrap();
-        }
+        // Check if K % 16 != 0 requires a single tail tile in the fallback path
+        writeln!(out, "    and.b32 %r_t0, %r_k, 15;").unwrap();
+        writeln!(out, "    setp.eq.u32 %p0, %r_t0, 0;").unwrap();
+        writeln!(out, "    @%p0 bra EPILOGUE;").unwrap();
+        writeln!(out, "    bar.sync 0;").unwrap();
+        writeln!(out, "    sub.u32 %r_kbase, %r_k, %r_t0;").unwrap();
     }
 }
 
@@ -2242,9 +1919,13 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config) {
                     )
                     .unwrap();
                     writeln!(out, "    shr.u32 %r_q, %rq{c}, %r_sh;").unwrap();
-                    writeln!(out, "    and.b32 %r_q, %r_q, 15;").unwrap();
-                    writeln!(out, "    cvt.rn.f32.u32 %f_q, %r_q;").unwrap();
-                    writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fC1000000;").unwrap();
+                    writeln!(
+                        out,
+                        "    lop3.b32 %r_q, %r_q, 0x0000000F, 0x4B000000, 0xEA;"
+                    )
+                    .unwrap();
+                    writeln!(out, "    mov.b32 %f_q, %r_q;").unwrap();
+                    writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fCB000008;").unwrap();
                     writeln!(out, "    mul.rn.f32 %fb{c}, %f_q, %fs0;").unwrap();
                 }
                 for i in 0..8u32 {
@@ -2289,9 +1970,13 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config) {
                 .unwrap();
                 writeln!(out, "    ld.shared.f32 %fs0, [%r_t2 + {col_byte_off}];").unwrap();
                 writeln!(out, "    shr.u32 %r_q, %rq0, %r_sh;").unwrap();
-                writeln!(out, "    and.b32 %r_q, %r_q, 15;").unwrap();
-                writeln!(out, "    cvt.rn.f32.u32 %f_q, %r_q;").unwrap();
-                writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fC1000000;").unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_q, %r_q, 0x0000000F, 0x4B000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(out, "    mov.b32 %f_q, %r_q;").unwrap();
+                writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fCB000008;").unwrap();
                 writeln!(out, "    mul.rn.f32 %fb{j}, %f_q, %fs0;").unwrap();
             }
             for i in 0..tm {
@@ -2341,13 +2026,19 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config) {
                     writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap();
                     writeln!(out, "    add.u32 %r_t1, %r_cur_bs, %r_t1;").unwrap();
                     writeln!(out, "    ld.shared.f32 %fs0, [%r_t1];").unwrap();
-                    if c == 0 {
-                        writeln!(out, "    and.b32 %r_q, %rq0, 15;").unwrap();
-                    } else {
-                        writeln!(out, "    bfe.u32 %r_q, %rq0, {}, 4;", c * 4).unwrap();
-                    }
-                    writeln!(out, "    cvt.rn.f32.u32 %f_q, %r_q;").unwrap();
-                    writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fC1000000;").unwrap();
+                    const MASKS: [u32; 4] = [0x0000_000F, 0x0000_00F0, 0x0000_0F00, 0x0000_F000];
+                    const MAGICS: [u32; 4] = [0x4B00_0000, 0x4900_0000, 0x4700_0000, 0x4500_0000];
+                    const BIASES: [&str; 4] =
+                        ["0fCB000008", "0fC9000080", "0fC7000800", "0fC5008000"];
+                    let ci = c as usize;
+                    writeln!(
+                        out,
+                        "    lop3.b32 %r_q, %rq0, 0x{:08X}, 0x{:08X}, 0xEA;",
+                        MASKS[ci], MAGICS[ci]
+                    )
+                    .unwrap();
+                    writeln!(out, "    mov.b32 %f_q, %r_q;").unwrap();
+                    writeln!(out, "    add.rn.f32 %f_q, %f_q, {};", BIASES[ci]).unwrap();
                     writeln!(out, "    mul.rn.f32 %fb{c}, %f_q, %fs0;").unwrap();
                 }
                 for i in 0..8u32 {
@@ -2396,8 +2087,13 @@ fn emit_fallback_path(out: &mut String, config: &GemmQ4Config) {
                 writeln!(out, "    shl.b32 %r_t1, %r_t1, 2;").unwrap();
                 writeln!(out, "    add.u32 %r_t1, %r_cur_bs, %r_t1;").unwrap();
                 writeln!(out, "    ld.shared.f32 %fs0, [%r_t1];").unwrap();
-                writeln!(out, "    cvt.rn.f32.u32 %f_q, %r_q;").unwrap();
-                writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fC1000000;").unwrap();
+                writeln!(
+                    out,
+                    "    lop3.b32 %r_q, %r_q, 0x0000000F, 0x4B000000, 0xEA;"
+                )
+                .unwrap();
+                writeln!(out, "    mov.b32 %f_q, %r_q;").unwrap();
+                writeln!(out, "    add.rn.f32 %f_q, %f_q, 0fCB000008;").unwrap();
                 writeln!(out, "    mul.rn.f32 %fb{j}, %f_q, %fs0;").unwrap();
             }
             for i in 0..tm {
@@ -2610,20 +2306,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_uses_bk32_and_fits_two_ctas_per_sm() {
+    fn default_config_uses_bk16_and_fits_two_ctas_per_sm() {
         let cfg = GemmQ4Config::default();
         assert_eq!(cfg.bm, 128);
         assert_eq!(cfg.bn, 128);
-        assert_eq!(cfg.bk, 32);
+        assert_eq!(cfg.bk, 16);
         assert_eq!(cfg.tm, 8);
         assert_eq!(cfg.tn, 8);
         assert_eq!(cfg.num_threads(), 256);
-        assert_eq!(cfg.smem_bytes(), 41_152);
+        assert_eq!(cfg.smem_bytes(), 33_792);
         assert!(cfg.smem_bytes() <= cfg.target.max_smem_per_block());
         assert!(2 * cfg.smem_bytes() <= cfg.target.max_smem_per_sm());
 
-        // Tiny group_size < 16 falls back cleanly to BK=16 and still fits 2 CTAs/SM
-        for gs in [2u32, 6] {
+        for gs in [2u32, 6, 32, 64, 128] {
             for t_rhs in [true, false] {
                 let small = GemmQ4Config::baseline(gs, t_rhs, EpilogueKind::None, TargetArch::Sm61);
                 assert_eq!(small.bk, 16);
