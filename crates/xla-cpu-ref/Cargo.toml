@@ -1,0 +1,8 @@
+[package]
+name = "xla-cpu-ref"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xla-ir.workspace = true

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xla-ir",
+    "crates/xla-runtime",
+    "crates/xla-codegen",
+    "crates/xla-cpu-ref",
+    "crates/xla-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["XLA-for-1080 Contributors"]
+
+[workspace.dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12060"] }
+thiserror = "2"
+xla-ir = { path = "crates/xla-ir" }
+xla-runtime = { path = "crates/xla-runtime" }
+xla-codegen = { path = "crates/xla-codegen" }
+xla-cpu-ref = { path = "crates/xla-cpu-ref" }

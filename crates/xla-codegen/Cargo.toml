@@ -1,0 +1,10 @@
+[package]
+name = "xla-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+xla-ir.workspace = true
+xla-runtime.workspace = true
