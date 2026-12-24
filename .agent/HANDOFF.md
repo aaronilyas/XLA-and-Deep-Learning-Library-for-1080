@@ -1,50 +1,47 @@
-# Handoff: Phase 3 Optimization Loop (10 Iterations Accepted -> Continue Iter 11+)
+# Handoff: Phase 3 Optimization Loop (15 Iterations Complete -> Continue Iter 16+)
 
 ## 1. Current Phase & Git SHA
 - **Phase:** Phase 3 (`gemm_f32` & `gemm_q4_f32`) — **Section 4 Optimization Loop IN PROGRESS**.
-- **Active Git SHA:** `358d27f` (10/10 iterations accepted & verified; `.agent/*` state commit follows immediately).
-- **Thread Rotation Trigger:** 5 optimization iterations completed in this thread (`[OPT-06]`..`[OPT-10]`, per `MASTER_PROMPT.md` Section 2.D).
-- **Do NOT advance to Phase 4 yet** until Section 4 plateau criteria are satisfied (`no_improve_streak >= 10` consecutive failed attempts including `>= 3` distinct Tier 2 + `>= 2` distinct Tier 3 refactors AND `Profile-SubAgent` confirms `>= 85%` roofline or documents the exact physical wall).
+- **Active Git SHA:** `b2869f4` (14 accepted `[OPT-01]`..`[OPT-10]`, `[OPT-12]`..`[OPT-15]`; 1 rejected `[OPT-11]`; `.agent/*` state commit follows immediately).
+- **Thread Rotation Trigger:** 5 optimization iterations completed in this thread (`[OPT-11]`..`[OPT-15]`, per `MASTER_PROMPT.md` Section 2.D).
+- **Do NOT advance to Phase 4 yet** until Section 4 plateau criteria are satisfied: (1) `no_improve_streak >= 10` consecutive failed verified attempts, (2) including `>= 3` distinct Tier 2 (algorithmic) and `>= 2` distinct Tier 3 (architectural) refactors, AND (3) `Profile-SubAgent` confirms `>= 85%` hardware roofline or documents exact physical walls.
 
 ## 2. Environment & Toolchain Facts (Do Not Re-Probe)
-- **GPU:** GTX 1080 (`sm_61`, 8192 MiB VRAM, 20 SMs, 8.87 TFLOPS FP32 base / ~10.3 boost, 320 GB/s GDDR5X peak / ~255–260 GB/s sustained STREAM, 96 KB SMEM/SM, 48 KB/block, 64K regs/SM).
+- **GPU:** GTX 1080 (`sm_61`, 8192 MiB VRAM, 20 SMs, 8.87 TFLOPS FP32 base / ~10.3 boost, 320 GB/s GDDR5X peak / ~255–260 GB/s sustained STREAM, 96 KB SMEM/SM, 48 KB/block, 64K regs/SM, 24 KB L1/Tex/SM, 2 MB L2).
 - **CUDA/Rust:** Driver 580.196.11 (CUDA Driver API 13.0, `/usr/lib/libcuda.so.1`; NO nvcc/ptxas/cuBLAS/PyTorch). Rust 1.99.1. PTX `.version 7.8`, `.target sm_61` / `sm_52`.
-- **Workspace Status:** `64/64` tests PASS, `0` OOB VRAM canary corruptions across 600+ launches, all `sm_52` PTX JIT modules PASS (152 core + Split-K + Stream-K + ZeroSplits), `clippy --workspace --all-targets -- -D warnings` clean, **0 spills / 0 stack** across ALL kernels & epilogues.
+- **Workspace Status:** `66/66` tests PASS, `0` OOB VRAM canary corruptions (380+ core + Split-DP/Tail-SK/Stream-K/Decode/LargeBk32 checks), `152/152`+ `sm_52` PTX JIT variants PASS, `clippy --workspace --all-targets -- -D warnings` CLEAN, **0 spills / 0 stack** across ALL kernels & epilogues.
 
 ## 3. Best Verified Metrics vs Roofline & Baseline (`c4a67ac`)
-| Kernel / Shape | Baseline (`c4a67ac`) | Current Best (`358d27f`) | Gain | % Roofline |
+| Kernel / Shape | Baseline (`c4a67ac`) | Current Best (`b2869f4`) | Gain | % Roofline |
 |---|---|---|---|---|
-| `gemm_f32` NN `4096^3` | 7.82 TF | **8.50–8.52 TF** (128r, 25% occ) | +9% | **96.0% base** |
-| `gemm_f32` NT `4096^3` | 4.70 TF | **8.31–8.42 TF** (128r, 25% occ) | +79% | **94.9% base** |
-| `gemm_f32` NN/NT `512x4096^2` | 7.05 / 5.16 TF | **8.44 / 8.14 TF** (Stream-K) | +20% / +58% | **95.1 / 91.7%** |
-| `gemm_f32` NN/NT `128x4096x11008` | 6.48 / 2.54 TF | **8.44 / 7.35 TF** (Stream-K / `SplitStageBk32`) | +30% / **+189%** | **95.2 / 82.9%** |
-| `gemm_f32` NN/NT `16x4096^2` | 106 / 84 GB/s | **245.5 / 239.6 GB/s** (`Skinny16`) | 2.31x / 2.85x | **76.7 / 74.9% (~94% sust)** |
-| `gemm_q4` NT/NN g32 `4096^3` | 3.79 / 5.50 TF | **8.23–8.28 / 8.05–8.07 TF** (118/117r) | **2.19x / 1.47x** | **93.4 / 91.0% base** |
-| `gemm_q4` NT/NN g32 `512x4096^2` | 3.57 / 4.54 TF | **8.27 / 8.12 TF** (Stream-K) | **2.32x / 1.79x** | **93.3 / 91.5% base** |
-| `gemm_q4` NT/NN g32 `128x4096^2` | 3.08 / 4.37 TF | **7.76–7.82 / 7.74 TF** (Stream-K) | **2.54x / 1.77x** | **88.1 / 87.2% base** |
-| `gemm_q4` NT/NN g32 `32x4096^2` | 0.79 / 1.12 TF | **5.63 (g128 5.98) / 6.61 (g128 6.64) TF** | **7.1x / 5.9x** | **63–67 / 75% base** |
-| `gemm_q4` NT/NN g32 `8x4096^2` | 0.20 / 0.28 TF | **3.76 (g128 3.96) / 3.76 (g128 3.86) TF** | **18.9x / 13.4x** | **42–45% TF / 47% BW** |
-| `gemm_q4` NT/NN `1x4096^2` | 7.8 / 11.0 GB/s | **233–235 / 222 GB/s** (`Gemv` 40/64r) | **30x / 20x** | **73.5 / 69.5% (~90% sust)** |
-| `gemm_q4` NT/NN `1x4096x11008` | 7.8 / 11.0 GB/s | **230 / 236 GB/s** | **29.6x / 21.6x** | **72.0 / 73.8% (~91% sust)** |
+| `gemm_f32` NN/NT `4096^3` | 7.82 / 4.70 TF | **8.66 / 8.55 TF** (128r, 25% occ) | +11% / **+82%** | **97.7 / 96.4% base** |
+| `gemm_f32` NN/NT `512x4096^2` | 7.05 / 5.16 TF | **8.65 / 8.55 TF** (Stream-K) | +23% / **+66%** | **97.5 / 96.4% base** |
+| `gemm_f32` NN/NT `2048^2x5504` | 7.60 / 4.98 TF | **8.41 / 8.32 TF** (2-Launch Split-DP+Tail-SK) | +11% / **+67%** | **94.8 / 93.7% base** |
+| `gemm_f32` NN/NT `128x4096x11008` | 6.48 / 2.54 TF | **8.60 / 7.37 TF** (Stream-K / 3-stage `Bs`) | +33% / **+189%** | **97.0 / 83.1% base** |
+| `gemm_f32` NN/NT `16x4096^2` | 106 / 84 GB/s | **245.5 / 239.6 GB/s** (`Skinny16`) | 2.31x / 2.85x | **~95 / ~92% sust BW** |
+| `gemm_q4` NT/NN g32 `4096^3` | 3.79 / 5.50 TF | **8.29 / 8.10 TF** (118/117r, 25% occ) | **2.19x / 1.47x** | **93.5 / 91.3% base** |
+| `gemm_q4` NT/NN g32 `512x4096^2` | 3.57 / 4.54 TF | **8.27 / 8.13 TF** (Stream-K) | **2.32x / 1.79x** | **93.3 / 91.6% base** |
+| `gemm_q4` NT/NN g32 `128x4096^2` | 3.08 / 4.37 TF | **7.86 / 7.74 TF** (Stream-K) | **2.55x / 1.77x** | **88.6 / 87.2% base** |
+| `gemm_q4` NT/NN `32x4096^2` | 0.79 / 1.12 TF | **5.69(g32)-6.07(g128) / 6.66 TF** (25% occ) | **7.7x / 5.9x** | **64-68 / 75.1% base** |
+| `gemm_q4` NT/NN `8x4096^2` | 0.20 / 0.28 TF | **4.18(g32)-4.22(g128) / 4.03-4.12 TF** | **21x / 14.7x** | **46-48% TF / 65% sust BW** |
+| `gemm_q4` NT/NN `1x4096^2` | 7.8 / 11.0 GB/s | **235 / 222 GB/s** (`Gemv` 40/64r) | **30x / 20x** | **~91 / ~86% sust BW** |
+| `gemm_q4` NT/NN `1x4096x11008` | 7.8 / 11.0 GB/s | **230 / 236 GB/s** | **29.6x / 21.6x** | **~89 / ~91% sust BW** |
 
-## 4. Optimization Loop State & Completed/Exhausted Families
-- **`no_improve_streak`:** `0` (`10/10` accepted: `[OPT-01]`..`[OPT-10]`).
-- **Completed (do not repeat):**
-  - `[OPT-01]`..`[OPT-02]` (Tier 1): `BK=16/32` coalesced loads, 2D L2 snake swizzle, `4x2` warp tiling, `<=128r`/`<=118r` (25% occ), dbl-buf frags, rolled-by-2 loop.
-  - `[OPT-03]` (Tier 2): Cooperative zero-shift `lop3.b32` (`0xEA`) magic-float dequant-to-SMEM (0 `cvt`; `a_sum` bias-hoist rejected for `4.2e-5` cancellation).
-  - `[OPT-04]`..`[OPT-05]` (Tier 2): Multi-tier small-M dispatch (`Gemv`, `GemvBatch`, `Skinny`, `Skinny16`, `Skinny32`, `LargeBk32`; `64x64` F32 rejected) + `rcp.approx.f32` SiLU fix.
-  - `[OPT-06]` (Tier 2): Q4 `M=1..8` overhaul (NT `BN=32` `v2.u32`, NN reg-only `shfl`+Split-K, `cuMemsetD32Async`; 0-SMEM `M=1` NT rejected: 209.8 GB/s Tex tag serialization).
-  - `[OPT-07]` (Tier 2): Unified Split-K (`splitk.rs`, atomic fast-path + 2-pass workspace for all 8 epilogues; `Skinny16` & `GEMV1_NN` `sk>1` rejected on <50us kernels).
-  - `[OPT-08]` (Tier 2/3): Q4 `M=2..8` MLP/LDS overhaul (`%fa0..7` dbl-buf, 4-row K-unrolled NN) + 2-warp `32x128x16` `8x8` Skinny (1-warp `32x64x16` single-buf rejected: L2 thrashing).
-  - `[OPT-09]` (Tier 3 #1): Hybrid DP + Persistent Stream-K (`40` CTAs, `+64 B` SMEM outer-state spill, `StreamKZeroSplitsKernel`).
-  - `[OPT-10]` (Tier 3 #2): `SplitStageBk32` double-buf Stream-K (`128B/row` B + half-pingpong `fragA[8]`) + Q4 Skinny NN 4-warp **Split-K-in-CTA** (`1Mx2Nx2K`, 25% occ, `80`-CTA Stream-K; `32x256` single-buf ruled out on Pascal NT for 24KB L1/Tex thrashing).
+## 4. Optimization Loop State & Exhausted/Ruled-Out Families (Do Not Repeat)
+- **`no_improve_streak`:** `0` (`14/15` accepted: `[OPT-01]`..`[OPT-10]`, `[OPT-12]`..`[OPT-15]`; `1` rejected: `[OPT-11]`).
+- **Completed / Shipped:**
+  - `[OPT-01]`..`[OPT-10]`: Coalesced `BK=16/32`, L2 snake swizzle, `4x2` warp tiling, zero-shift `lop3` (`0xEA`) magic-float coop dequant, multi-tier small-M dispatch, unified Split-K, Hybrid DP + Persistent Stream-K, `SplitStageBk32`, Q4 Skinny NN 4-warp Split-K-in-CTA.
+  - `[OPT-12]` (Tier 3): `gemm_f32` 3-stage `Bs` ring-buffer `SplitStageBk32` (`42.3 KB`) + `Large` `k=14/15` `STS` overlap (`4096^3` NN `8.66` / NT `8.55 TF`, `512x4096^2` NT `8.55 TF +5.3%`).
+  - `[OPT-13]` (Tier 2/3): Q4 `GemvBatch` (`M=2..8`) `BN=32` NT (`72r/43.8%`) + zero-SHFL `BN=256` `As`-bcast NN (`96r/31.2%`) + Persistent Stream-K.
+  - `[OPT-14]` (Tier 3): L1/Tex-safe 8-warp `32x128x32` Q4 `Skinny NT` 4-way Split-K-in-CTA + 40-CTA Stream-K (`119r/43.1KB/25%`, `256` strided cols/SM `<=24KB` L1/Tex; `g128 -> 6.07 TF`).
+  - `[OPT-15]` (Tier 3): Q4 `GemvBatch` NT `C_t=4` zero-extra-reg `W(next)+S(next)` (`4.18–4.22 TF`) + NN dbl-buf `Ss[2][64][8]` + 4-const `lop3` (`4.03–4.12 TF`, `g32 +11.9%`) + `gemm_f32` NT 2-Launch Split-DP + Tail-Lockstep-SK (`2048^2x5504 NT -> 8.32 TF`).
+- **Empirically Ruled Out (DO NOT REPEAT):**
+  - `a_sum` bias-hoist (`4.2e-5` cancellation); F32 `64x64`; 0-SMEM `M=1` NT (209.8 GB/s Tex tag serialization); Split-K on `<50us` kernels; 1-warp single-buf `32x64x16` Q4 Skinny; `32x256` NT single-buf & 4-CTA/SM 4-warp `32x128` Q4 Skinny NT (`[OPT-11]`, 512 cols/SM > 24KB L1/Tex); persistent Stream-K on `2048^2x5504 NT` (`-7.7%` L2 drift); TLB `G=2` grouping on `128x4096x11008 NT` (`-5.6%`); `Q4 Large` Split-Stage `BK=32` + runtime `setp.eq` swizzle (`-3.3..-7.6%`) & `k=14` A-STS (`-1.6%` LSU contention); `GemvBatch` NT `C_t=2` (hits Pascal 4-cyc/warp `LDS.128` floor) & `140`-CTA SK on single-wave `8x4096^2` (`-5..6%` vs 128-CTA DP); rewriting `128x4096x11008 NT` (`7.37 TF` physical 1-M-tile wall).
 
-## 5. Concrete Next Action (Start Immediately at Iter 11)
-Define the 4 subagents (`Codegen-SubAgent`, `Verify-SubAgent`, `Profile-SubAgent`, `Algo-Research-SubAgent`) and execute **Iter 11**:
-1. **Top Remaining Targets** (every `M>=128` F32 NN & Q4 shape is already at **87–96% base peak**, and `M=1`/`M=16` are at **~90–94% sustained GDDR5X BW**):
-   - **Target 1 (Biggest Gap): Q4 `M=8` (`3.62–3.96 TF`, ~45% ridge roofline) + Q4 NT `M=32` (`5.60–5.98 TF`, 12.5% occ)**:
-     - Evaluate porting 4-warp **Split-K-in-CTA** (`1Mx2Nx2K`, 25% occ, `80`-CTA Stream-K) cleanly to **Q4 NT `32x4096^2`** (matching NN's jump to `6.61–6.64 TF` -> +0.8–1.0 TF!).
-     - Consult `Algo-Research-SubAgent` for a fundamentally faster **Q4 `M=8`** algorithm (breaking the ~150 GB/s / 3.9 TF wall toward `200+ GB/s` / `5.0+ TF` — e.g., cooperative `8x128x32`/`16x128x32` or planar/warp-cooperative dequant with fewer barriers & higher DRAM MLP).
-   - **Target 2: `gemm_f32 NT` `128x4096x11008` (`7.35 TF`, 82.9%) & `2048^2x5504` (`7.65 TF`, 86.2%)**:
-     - Test enabling Stream-K for `NT total_tiles <= 256` (`2048^2x5504`) and trimming `SplitStageBk32` barrier/half-pingpong overhead to push `128x4096x11008 NT` toward `7.8–8.1 TF`.
-2. **Plateau Discipline:** Once all remaining targets hit diminishing returns (`< 1%` gain), systematically evaluate & log distinct Tier 2 (e.g., bit-interleaved/planar Q4 packing, `4096^3` `st.shared`/serpentine polish) and Tier 3 (e.g., persistent workspace Stream-K for all epilogues, cross-tile warp specialization) hypotheses until Section 4's exact plateau stopping criteria are met (`no_improve_streak >= 10` including >= 3 Tier 2 + >= 2 Tier 3 attempts + `Profile-SubAgent` roofline wall confirmation), then transition cleanly to **Phase 4 (Graph Fusion & Warp-Shuffle Reductions)**.
+## 5. Concrete Next Action (Start Immediately at Iter 16)
+Define the 4 subagents (`Codegen-SubAgent`, `Verify-SubAgent`, `Profile-SubAgent`, `Algo-Research-SubAgent`) and execute **Iter 16+**:
+1. **Almost every kernel is now at 88–97.7% of FP32 base peak or ~90–95% of sustained GDDR5X BW.** Evaluate the last few genuinely distinct Tier 2/3 algorithmic candidates (consult `Algo-Research-SubAgent` first):
+   - **Q4 `M=8` (`4.03–4.22 TF`, 161–168 GB/s)**: e.g., `Q4` planar/bit-interleaved weight layout (`u32` low/high nibble planes or `prmt`/`lop3` 2x-density unpack), or register-tiled `16x128` / `8x64` / warp-specialized dequant-compute split.
+   - **Q4 `M=1` NN `1x4096^2` (`222 GB/s` vs NT `235 GB/s`)** & **Q4 `M=32` NT `g32` (`5.65 TF` vs `g128 6.07 TF` & NN `6.66 TF`)**: e.g., `g32` scale-vectorization/eliminating 2-step reduction overhead or `M=1` NN `Ss` streaming cache / occupancy lift.
+   - **Tier 3 Architectural Probes** (needed to satisfy Section 4's plateau criteria if gains stop clearing `>= 1.0%`): e.g., persistent workspace Stream-K supporting all 8 epilogues natively, warp-specialized producer/consumer DMA+FMA split on `Large`/`Skinny`, or planar Q4 memory layout (`Q4Block` planar storage format if it unlocks `>= 1%` across `M=1..4096`).
+2. **Exit Phase 3 Cleanly Once Plateau Criteria Are Met:** As soon as `no_improve_streak >= 10` consecutive verified attempts fail to clear `>= 1.0%` (with `>= 3` distinct Tier 2 + `>= 2` distinct Tier 3 refactors logged in `EXPERIMENTS.md` AND `Profile-SubAgent` confirming hardware roofline walls), exit Phase 3 and immediately begin **Phase 4 — Graph Fusion & Warp-Shuffle Reductions (`xla-codegen`)**!
