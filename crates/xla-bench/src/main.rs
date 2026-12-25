@@ -3079,7 +3079,8 @@ fn run_phase7_benchmarks(
     // ------------------------------------------------------------------------
     if run_sec3 {
         const AUTO_BUDGET_6G: usize = 6 * 1024 * 1024 * 1024;
-        let configs: [(&str, usize, usize, Option<RematPolicy>); 6] = [
+        const AUTO_BUDGET_6_8G: usize = (68 * 1024 * 1024 * 1024) / 10;
+        let configs: [(&str, usize, usize, Option<RematPolicy>); 7] = [
             ("134M_B4_N512_full", 4, 512, None),
             ("134M_B4_N512_ckpt", 4, 512, Some(RematPolicy::Full)),
             ("134M_B8_N512_ckpt", 8, 512, Some(RematPolicy::Full)),
@@ -3100,6 +3101,14 @@ fn run_phase7_benchmarks(
                     budget_bytes: AUTO_BUDGET_6G,
                 }),
             ),
+            (
+                "134M_B16_N512_auto",
+                16,
+                512,
+                Some(RematPolicy::AutoBudget {
+                    budget_bytes: AUTO_BUDGET_6_8G,
+                }),
+            ),
         ];
 
         let warmup_steps = cli.warmup.min(2);
@@ -3111,7 +3120,8 @@ fn run_phase7_benchmarks(
                     Transformer4BitConfig::preset_100m_with_policy(batch, seq_len, policy, arch)
                 }
                 None => Transformer4BitConfig::preset_100m(batch, seq_len, false, arch),
-            };
+            }
+            .with_streaming_optimizer(true);
             let (total_params, _, _) = cfg.param_count();
             let mut engine = Transformer4BitEngine::new(ctx, cfg)?;
             let eff_policy = engine.effective_remat_policy();

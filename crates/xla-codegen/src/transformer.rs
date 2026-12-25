@@ -2676,6 +2676,11 @@ pub struct Transformer4BitConfig {
     pub checkpoint_layers: bool,
     /// Optional explicit rematerialization policy overriding `checkpoint_layers`.
     pub remat_policy: Option<RematPolicy>,
+    /// When `true`, eliminates the entire Region 1 FP32 weight-gradient buffer (`R1_grad = 0`)
+    /// by consuming each parameter's `dW` / `d_gamma` inline via `AdamW` immediately after it is
+    /// computed (strictly after pre-update weights are no longer needed for `dX`), using a
+    /// phase-disjoint Region 3 transient scratchpad overlay.
+    pub streaming_optimizer: bool,
     pub lm_head_chunk_tokens: usize,
     pub num_slots: usize,
     pub arch: TargetArch,
@@ -2705,6 +2710,7 @@ impl Transformer4BitConfig {
             rms_eps: 1e-5,
             checkpoint_layers,
             remat_policy: None,
+            streaming_optimizer: false,
             lm_head_chunk_tokens: 2048,
             num_slots: 1,
             arch,
@@ -2726,6 +2732,13 @@ impl Transformer4BitConfig {
         );
         cfg.remat_policy = Some(policy);
         cfg
+    }
+
+    /// Enables or disables the zero-grad-buffer inline streaming optimizer.
+    #[inline]
+    pub const fn with_streaming_optimizer(mut self, enabled: bool) -> Self {
+        self.streaming_optimizer = enabled;
+        self
     }
 
     /// Returns the requested [`RematPolicy`], falling back to `checkpoint_layers` when
@@ -2929,7 +2942,9 @@ impl BumpPlanner {
 #[derive(Debug, Clone, Copy)]
 struct ParamBuffers {
     w: BufferSlice,
-    grad: BufferSlice,
+    /// Persistent Region 1 FP32 gradient buffer (`Some` when `streaming_optimizer == false`,
+    /// `None` when `streaming_optimizer == true` since gradients are consumed inline from R3).
+    grad: Option<BufferSlice>,
     m: BufferSlice,
     v: BufferSlice,
     numel: usize,
@@ -3087,17 +3102,25 @@ struct ActivationPlan {
     lm_chunk_tokens: usize,
     slot_offsets: SlotOffsets,
     slot_bytes: usize,
+    // Persistent Region 3 base (live across Forward / Phase_LM / Phase_Layer / Phase_Emb)
+    loss_scalar_r: (usize, usize),
     x_norm_r: (usize, usize),
     d_x_r: (usize, usize),
     d_branch_r: (usize, usize),
+    // Phase_LM (disjoint from Phase_Layer & Phase_Emb)
+    logits_r: (usize, usize),
+    dw_lm_r: Option<(usize, usize)>,
+    dw_lm_chunk_r: Option<(usize, usize)>,
+    // Phase_Layer (disjoint from Phase_LM & Phase_Emb)
     dqkv_r: (usize, usize),
     d_vec_r: (usize, usize),
     swiglu_r: (usize, usize),
     d_gate_up_r: (usize, usize),
-    logits_r: (usize, usize),
-    dw_lm_chunk_r: Option<(usize, usize)>,
-    loss_scalar_r: (usize, usize),
     ckpt_work_r: Option<LayerWorkOffsets>,
+    dw_scratch_r: Option<(usize, usize)>,
+    dgamma_scratch_r: Option<(usize, usize)>,
+    // Phase_Emb (disjoint from Phase_LM & Phase_Layer)
+    g_emb_r: Option<(usize, usize)>,
     region3_transient_bytes: usize,
 }
 
@@ -3145,50 +3168,93 @@ impl ActivationPlan {
             inv_rms_final: inv_rms_final_r,
         };
 
-        // Region 3: Transient Scratchpad
-        let mut r3 = BumpPlanner::new();
-        let x_norm_r = r3.alloc(t * d * 4);
-        let d_x_r = r3.alloc(t * d * 4);
-        let d_branch_r = r3.alloc(t * d * 4);
-        let dqkv_r = r3.alloc(t * d_qkv * 4);
-        let d_vec_r = r3.alloc(flash_attn_workspace_bytes(
+        // Region 3: Transient Scratchpad with Phase-Disjoint Overlay (all slices 256B-aligned).
+        // Persistent base (live across phases):
+        // - loss_scalar: written in Phase_LM, read at step end
+        // - x_norm: written in Forward, read throughout Phase_LM, reused in Phase_Layer
+        // - d_x: written by Final RMSNorm Bwd, carried across Phase_Layer, read in Phase_Emb
+        // - d_branch: written in Phase_LM (dX_lm), read by Final RMSNorm Bwd, reused in Phase_Layer
+        let mut r3_base = BumpPlanner::new();
+        let loss_scalar_r = r3_base.alloc(4);
+        let x_norm_r = r3_base.alloc(t * d * 4);
+        let d_x_r = r3_base.alloc(t * d * 4);
+        let d_branch_r = r3_base.alloc(t * d * 4);
+        let phase_base = r3_base.total_aligned();
+
+        // Phase_LM: active ONLY during chunked LM head Fwd/CE/dX/dW + inline AdamW(w_lm).
+        let mut p_lm = BumpPlanner { cursor: phase_base };
+        let chunk_t = lm_chunk_tokens.min(t).max(1);
+        let logits_r = p_lm.alloc(chunk_t * v * 4);
+        let dw_lm_r = if cfg.streaming_optimizer {
+            Some(p_lm.alloc(v * d * 4))
+        } else {
+            None
+        };
+        let dw_lm_chunk_r = if t > chunk_t {
+            Some(p_lm.alloc(v * d * 4))
+        } else {
+            None
+        };
+        let phase_lm_end = p_lm.total_aligned();
+
+        // Phase_Layer: active during Forward layers (swiglu/ckpt_work), Final RMSNorm bwd
+        // (dgamma_scratch, strictly after Phase_LM finishes), and Layer Backward l = L-1..=0.
+        let mut p_layer = BumpPlanner { cursor: phase_base };
+        let dqkv_r = p_layer.alloc(t * d_qkv * 4);
+        let d_vec_r = p_layer.alloc(flash_attn_workspace_bytes(
             cfg.batch_size as u32,
             cfg.n_heads as u32,
             cfg.seq_len as u32,
         ));
-        let swiglu_r = r3.alloc(t * f * 4);
-        let d_gate_up_r = r3.alloc(t * two_f * 4);
-        let chunk_t = lm_chunk_tokens.min(t).max(1);
-        let logits_r = r3.alloc(chunk_t * v * 4);
-        let dw_lm_chunk_r = if t > chunk_t {
-            Some(r3.alloc(v * d * 4))
-        } else {
-            None
-        };
-        let loss_scalar_r = r3.alloc(4);
+        let swiglu_r = p_layer.alloc(t * f * 4);
+        let d_gate_up_r = p_layer.alloc(t * two_f * 4);
         let ckpt_work_r = if any_checkpointed {
-            Some(LayerWorkOffsets::plan(&mut r3, cfg, false))
+            Some(LayerWorkOffsets::plan(&mut p_layer, cfg, false))
         } else {
             None
         };
-        let region3_transient_bytes = r3.total_aligned();
+        let (dw_scratch_r, dgamma_scratch_r) = if cfg.streaming_optimizer {
+            let dw_numel = (d_qkv * d).max(d * d).max(two_f * d).max(d * f);
+            (
+                Some(p_layer.alloc(dw_numel * 4)),
+                Some(p_layer.alloc(d * 4)),
+            )
+        } else {
+            (None, None)
+        };
+        let phase_layer_end = p_layer.total_aligned();
+
+        // Phase_Emb: active ONLY after layer 0 backward finishes (EmbeddingBwd + inline AdamW(w_emb)).
+        let mut p_emb = BumpPlanner { cursor: phase_base };
+        let g_emb_r = if cfg.streaming_optimizer {
+            Some(p_emb.alloc(v * d * 4))
+        } else {
+            None
+        };
+        let phase_emb_end = p_emb.total_aligned();
+
+        let region3_transient_bytes = phase_lm_end.max(phase_layer_end).max(phase_emb_end);
 
         Self {
             policy,
             lm_chunk_tokens: chunk_t,
             slot_offsets,
             slot_bytes,
+            loss_scalar_r,
             x_norm_r,
             d_x_r,
             d_branch_r,
+            logits_r,
+            dw_lm_r,
+            dw_lm_chunk_r,
             dqkv_r,
             d_vec_r,
             swiglu_r,
             d_gate_up_r,
-            logits_r,
-            dw_lm_chunk_r,
-            loss_scalar_r,
             ckpt_work_r,
+            dw_scratch_r,
+            dgamma_scratch_r,
+            g_emb_r,
             region3_transient_bytes,
         }
     }
@@ -3256,19 +3322,27 @@ fn resolve_activation_plan(
 
 #[derive(Debug, Clone, Copy)]
 struct TransientBuffers {
+    // Persistent Region 3 base
+    loss_scalar: BufferSlice,
     x_norm: BufferSlice,
     d_x: BufferSlice,
     d_branch: BufferSlice,
+    // Phase_LM overlay
+    logits: BufferSlice,
+    dw_lm: Option<BufferSlice>,
+    dw_lm_chunk: Option<BufferSlice>,
+    // Phase_Layer overlay
     /// Packed `[dQ | dK | dV]` gradient buffer `[T, D_q + 2*D_kv]`.
     dqkv: BufferSlice,
     d_vec: BufferSlice,
     swiglu: BufferSlice,
     /// Interleaved-row `[dGate | dUp]` gradient buffer `[T, 2*F]`.
     d_gate_up: BufferSlice,
-    logits: BufferSlice,
-    dw_lm_chunk: Option<BufferSlice>,
-    loss_scalar: BufferSlice,
     ckpt_work: Option<LayerWorkBuffers>,
+    dw_scratch: Option<BufferSlice>,
+    dgamma_scratch: Option<BufferSlice>,
+    // Phase_Emb overlay
+    g_emb: Option<BufferSlice>,
 }
 
 // ============================================================================
@@ -3302,7 +3376,7 @@ impl<'a> StepProfiler<'a> {
             ctx,
             stream,
             events: vec![start],
-            segments: Vec::with_capacity(256),
+            segments: Vec::with_capacity(384),
         })
     }
 
@@ -3504,26 +3578,46 @@ impl Transformer4BitEngine {
         let w_lm_w_r = r1_weights.alloc(q4_bytes(v * d)?);
         let region1_weights_bytes = r1_weights.total_aligned();
 
-        // Grad ranges
-        let mut r1_grad = BumpPlanner {
-            cursor: region1_weights_bytes,
-        };
-        let g_emb_r = r1_grad.alloc(f32_bytes(v * d));
-        let mut layer_g_r = Vec::with_capacity(cfg.n_layers);
-        for _ in 0..cfg.n_layers {
-            layer_g_r.push((
-                r1_grad.alloc(f32_bytes(d)),
-                r1_grad.alloc(f32_bytes(d_qkv * d)),
-                r1_grad.alloc(f32_bytes(d * d)),
-                r1_grad.alloc(f32_bytes(d)),
-                r1_grad.alloc(f32_bytes(two_f * d)),
-                r1_grad.alloc(f32_bytes(d * f)),
-            ));
-        }
-        let gamma_final_g_r = r1_grad.alloc(f32_bytes(d));
-        let w_lm_g_r = r1_grad.alloc(f32_bytes(v * d));
-        let region1_grad_end = r1_grad.total_aligned();
-        let region1_grad_bytes = region1_grad_end - region1_weights_bytes;
+        // Grad ranges (skipped completely when streaming_optimizer == true -> R1_grad = 0!)
+        let (g_emb_r, layer_g_r, gamma_final_g_r, w_lm_g_r, region1_grad_end, region1_grad_bytes) =
+            if cfg.streaming_optimizer {
+                (
+                    None,
+                    vec![(None, None, None, None, None, None); cfg.n_layers],
+                    None,
+                    None,
+                    region1_weights_bytes,
+                    0usize,
+                )
+            } else {
+                let mut r1_grad = BumpPlanner {
+                    cursor: region1_weights_bytes,
+                };
+                let g_emb_r = Some(r1_grad.alloc(f32_bytes(v * d)));
+                let mut layer_g_r = Vec::with_capacity(cfg.n_layers);
+                for _ in 0..cfg.n_layers {
+                    layer_g_r.push((
+                        Some(r1_grad.alloc(f32_bytes(d))),
+                        Some(r1_grad.alloc(f32_bytes(d_qkv * d))),
+                        Some(r1_grad.alloc(f32_bytes(d * d))),
+                        Some(r1_grad.alloc(f32_bytes(d))),
+                        Some(r1_grad.alloc(f32_bytes(two_f * d))),
+                        Some(r1_grad.alloc(f32_bytes(d * f))),
+                    ));
+                }
+                let gamma_final_g_r = Some(r1_grad.alloc(f32_bytes(d)));
+                let w_lm_g_r = Some(r1_grad.alloc(f32_bytes(v * d)));
+                let grad_end = r1_grad.total_aligned();
+                let grad_bytes = grad_end - region1_weights_bytes;
+                (
+                    g_emb_r,
+                    layer_g_r,
+                    gamma_final_g_r,
+                    w_lm_g_r,
+                    grad_end,
+                    grad_bytes,
+                )
+            };
 
         // Optimizer m & v ranges
         let mut r1_opt = BumpPlanner {
@@ -3576,13 +3670,16 @@ impl Transformer4BitEngine {
 
         // 6. Resolve Region 1 slices
         let mk_param = |w: (usize, usize),
-                        g: (usize, usize),
+                        g: Option<(usize, usize)>,
                         mv: ((usize, usize), (usize, usize)),
                         numel: usize|
          -> Result<ParamBuffers> {
             Ok(ParamBuffers {
                 w: arena.layout().weight_subslice(w.0, w.1)?,
-                grad: arena.layout().weight_subslice(g.0, g.1)?,
+                grad: match g {
+                    Some(gr) => Some(arena.layout().weight_subslice(gr.0, gr.1)?),
+                    None => None,
+                },
                 m: arena.layout().weight_subslice(mv.0 .0, mv.0 .1)?,
                 v: arena.layout().weight_subslice(mv.1 .0, mv.1 .1)?,
                 numel,
@@ -3607,28 +3704,35 @@ impl Transformer4BitEngine {
         let gamma_final = mk_param(gamma_final_w_r, gamma_final_g_r, mv_gamma_final_r, d)?;
         let w_lm = mk_param(w_lm_w_r, w_lm_g_r, mv_w_lm_r, v * d)?;
 
-        // 7. Resolve Region 3 transient slices
+        // 7. Resolve Region 3 transient slices (base + 3 phase-disjoint overlays)
         let tsub = |r: (usize, usize)| -> Result<BufferSlice> {
             Ok(arena.layout().transient_subslice(r.0, r.1)?)
         };
+        let tsub_opt = |r: Option<(usize, usize)>| -> Result<Option<BufferSlice>> {
+            match r {
+                Some(range) => Ok(Some(tsub(range)?)),
+                None => Ok(None),
+            }
+        };
         let tmp = TransientBuffers {
+            loss_scalar: tsub(act_plan.loss_scalar_r)?,
             x_norm: tsub(act_plan.x_norm_r)?,
             d_x: tsub(act_plan.d_x_r)?,
             d_branch: tsub(act_plan.d_branch_r)?,
+            logits: tsub(act_plan.logits_r)?,
+            dw_lm: tsub_opt(act_plan.dw_lm_r)?,
+            dw_lm_chunk: tsub_opt(act_plan.dw_lm_chunk_r)?,
             dqkv: tsub(act_plan.dqkv_r)?,
             d_vec: tsub(act_plan.d_vec_r)?,
             swiglu: tsub(act_plan.swiglu_r)?,
             d_gate_up: tsub(act_plan.d_gate_up_r)?,
-            logits: tsub(act_plan.logits_r)?,
-            dw_lm_chunk: match act_plan.dw_lm_chunk_r {
-                Some(r) => Some(tsub(r)?),
-                None => None,
-            },
-            loss_scalar: tsub(act_plan.loss_scalar_r)?,
             ckpt_work: match act_plan.ckpt_work_r {
                 Some(ref r) => Some(r.resolve_transient(&arena)?),
                 None => None,
             },
+            dw_scratch: tsub_opt(act_plan.dw_scratch_r)?,
+            dgamma_scratch: tsub_opt(act_plan.dgamma_scratch_r)?,
+            g_emb: tsub_opt(act_plan.g_emb_r)?,
         };
 
         let engine = Self {
@@ -4343,16 +4447,25 @@ impl Transformer4BitEngine {
 
     /// Runs full forward + backward pass populating all Region 1 `grad_acc` buffers (without
     /// applying optimizer updates) and returns mean cross-entropy loss.
+    ///
+    /// Returns an error if `streaming_optimizer` is enabled (since weight gradients are consumed
+    /// inline by `AdamW` and not retained in Region 1; use [`Self::train_step`] or
+    /// [`Self::train_step_profiled`] instead).
     pub fn forward_backward(
         &mut self,
         ctx: &DeviceContext,
         token_ids: &[u32],
         target_ids: &[u32],
     ) -> Result<f32> {
+        if self.cfg.streaming_optimizer {
+            return Err(CodegenError::InvalidLaunch(
+                "forward_backward() is unsupported when streaming_optimizer=true (gradients are consumed inline in Region 3; call train_step or train_step_profiled)".into(),
+            ));
+        }
         self.validate_tokens(token_ids, target_ids)?;
         let stream = ctx.compute_stream();
         let a = self.arena.arena();
-        self.forward_backward_async(stream, token_ids, target_ids, None)?;
+        self.forward_backward_async(stream, token_ids, target_ids, None, None)?;
         let mut loss_bytes = [0u8; 4];
         unsafe {
             a.copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
@@ -4361,11 +4474,61 @@ impl Transformer4BitEngine {
         Ok(f32::from_le_bytes(loss_bytes))
     }
 
+    #[inline]
+    fn step_param_f32(
+        &self,
+        stream: &GpuStream,
+        p: ParamBuffers,
+        grad: BufferSlice,
+        opt: AdamWParams,
+    ) -> Result<()> {
+        self.adamw_f32.launch(
+            self.arena.arena(),
+            stream,
+            &AdamWF32LaunchArgs {
+                w: p.w,
+                grad,
+                m: p.m,
+                v: p.v,
+                numel: p.numel as u32,
+                params: opt,
+            },
+        )
+    }
+
+    #[inline]
+    fn step_param_q4(
+        &self,
+        stream: &GpuStream,
+        p: ParamBuffers,
+        grad: BufferSlice,
+        opt: AdamWParams,
+        tensor_idx: u32,
+    ) -> Result<()> {
+        let mut p_opt = opt;
+        p_opt.rng_seed = opt
+            .rng_seed
+            .wrapping_add(tensor_idx.wrapping_mul(SEED_STRIDE));
+        self.adamw_q4.launch(
+            self.arena.arena(),
+            stream,
+            &AdamWQ4LaunchArgs {
+                w_q4: p.w,
+                grad,
+                m: p.m,
+                v: p.v,
+                numel: p.numel as u32,
+                params: p_opt,
+            },
+        )
+    }
+
     fn forward_backward_async(
         &self,
         stream: &GpuStream,
         token_ids: &[u32],
         target_ids: &[u32],
+        inline_opt: Option<AdamWParams>,
         mut prof: Option<&mut StepProfiler<'_>>,
     ) -> Result<()> {
         let a = self.arena.arena();
@@ -4397,13 +4560,17 @@ impl Transformer4BitEngine {
             self.slot_offsets.inv_rms_final.1,
         )?;
 
-        // Zero loss scalar & atomic-accumulated gradients (w_emb, gammas)
+        // Zero loss scalar; in non-streaming mode also zero Region 1 atomic-accumulated grads.
+        // In streaming mode, dgamma_scratch (3 KiB) and g_emb (Phase_Emb) are zeroed right before
+        // their respective atomic-add backward kernels so Phase_LM/Phase_Layer/Phase_Emb never alias.
         a.memset_zero_async(self.tmp.loss_scalar, stream)?;
-        a.memset_zero_async(self.w_emb.grad, stream)?;
-        a.memset_zero_async(self.gamma_final.grad, stream)?;
-        for lp in &self.layers {
-            a.memset_zero_async(lp.gamma1.grad, stream)?;
-            a.memset_zero_async(lp.gamma2.grad, stream)?;
+        if !self.cfg.streaming_optimizer {
+            a.memset_zero_async(self.w_emb.grad.expect("R1 w_emb grad"), stream)?;
+            a.memset_zero_async(self.gamma_final.grad.expect("R1 gamma_final grad"), stream)?;
+            for lp in &self.layers {
+                a.memset_zero_async(lp.gamma1.grad.expect("R1 gamma1 grad"), stream)?;
+                a.memset_zero_async(lp.gamma2.grad.expect("R1 gamma2 grad"), stream)?;
+            }
         }
 
         // H2D tokens & targets
@@ -4422,8 +4589,14 @@ impl Transformer4BitEngine {
             prof.as_deref_mut(),
         )?;
 
+        // ---- Phase_LM ----
         // Chunked LM Head Fwd + In-Place Sparse CE Fwd/Bwd + LM Head dX + LM Head dW
         // LM dX writes into tmp.d_branch so Final RMSNorm Bwd writes cleanly into tmp.d_x.
+        let dw_lm_buf = if self.cfg.streaming_optimizer {
+            self.tmp.dw_lm.expect("Phase_LM dw_lm allocated in streaming mode")
+        } else {
+            self.w_lm.grad.expect("R1 w_lm grad")
+        };
         let chunk_t = self.effective_lm_head_chunk_tokens;
         let inv_total = 1.0f32 / (t as f32);
         let mut chunk_start = 0usize;
@@ -4484,7 +4657,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDx)?;
             }
 
-            // LM Head Bwd dW (F32 TN): [cur_t, V]^T @ [cur_t, D] -> [V, D]
+            // LM Head Bwd dW (F32 TN): [cur_t, V]^T @ [cur_t, D] -> [V, D] (beta=0 overwrites)
             if chunk_start == 0 {
                 self.gemm_f32_tn.launch(
                     a,
@@ -4492,7 +4665,7 @@ impl Transformer4BitEngine {
                     &GemmF32LaunchArgs::gemm_2d(
                         logits_chunk,
                         x_chunk,
-                        self.w_lm.grad,
+                        dw_lm_buf,
                         None,
                         v as u32,
                         d as u32,
@@ -4518,7 +4691,7 @@ impl Transformer4BitEngine {
                     ),
                 )?;
                 self.add_inplace
-                    .launch(a, stream, self.w_lm.grad, dw_tmp, (v * d) as u32)?;
+                    .launch(a, stream, dw_lm_buf, dw_tmp, (v * d) as u32)?;
             }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDw)?;
@@ -4526,8 +4699,28 @@ impl Transformer4BitEngine {
 
             chunk_start += cur_t;
         }
+        // Inline AdamW(w_lm) strictly AFTER all chunks finish using pre-update w_lm!
+        if let Some(opt) = inline_opt {
+            self.step_param_q4(
+                stream,
+                self.w_lm,
+                dw_lm_buf,
+                opt,
+                (4 * self.cfg.n_layers + 1) as u32,
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::Optimizer)?;
+            }
+        }
 
+        // ---- Phase_Layer (Phase_LM is now dead) ----
         // Final RMSNorm Backward: d_y = tmp.d_branch -> d_x = tmp.d_x (overwrite)
+        let d_gamma_final_buf = if let Some(dg) = self.tmp.dgamma_scratch {
+            a.memset_zero_async(dg, stream)?;
+            dg
+        } else {
+            self.gamma_final.grad.expect("R1 gamma_final grad")
+        };
         self.rmsnorm_bwd.launch(
             a,
             stream,
@@ -4536,13 +4729,19 @@ impl Transformer4BitEngine {
             inv_rms_final,
             self.tmp.d_branch,
             self.tmp.d_x,
-            self.gamma_final.grad,
+            d_gamma_final_buf,
             t as u32,
             d as u32,
             false,
         )?;
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
+        }
+        if let Some(opt) = inline_opt {
+            self.step_param_f32(stream, self.gamma_final, d_gamma_final_buf, opt)?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::Optimizer)?;
+            }
         }
 
         // Backward over layers (n_layers - 1)..=0
@@ -4551,6 +4750,14 @@ impl Transformer4BitEngine {
         let d_qkv_u32 = d_qkv as u32;
         let f_u32 = f as u32;
         let two_f_u32 = 2 * f_u32;
+
+        let dw_buf = |p: ParamBuffers| -> Result<BufferSlice> {
+            if let Some(scratch) = self.tmp.dw_scratch {
+                Ok(scratch.subslice(0, p.numel * 4)?)
+            } else {
+                Ok(p.grad.expect("R1 param grad"))
+            }
+        };
 
         for l in (0..self.cfg.n_layers).rev() {
             let lp = &self.layers[l];
@@ -4592,14 +4799,15 @@ impl Transformer4BitEngine {
             };
 
             // ---- FFN Backward ----
-            // dW_down [D, F] = d_x [T, D]^T @ swiglu [T, F]
+            // dW_down [D, F] = d_x [T, D]^T @ swiglu [T, F] (must precede d_swiglu which overwrites tmp.swiglu)
+            let dw_down_buf = dw_buf(lp.w_down)?;
             self.gemm_f32_tn.launch(
                 a,
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_x,
                     swiglu_src,
-                    lp.w_down.grad,
+                    dw_down_buf,
                     None,
                     d_u32,
                     f_u32,
@@ -4610,7 +4818,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // d_swiglu [T, F] = d_x [T, D] @ w_down [D, F] (writes into tmp.swiglu)
+            // d_swiglu [T, F] = d_x [T, D] @ w_down [D, F] (pre-update w_down! writes into tmp.swiglu)
             self.gemm_q4_nn.launch(
                 a,
                 stream,
@@ -4626,6 +4834,12 @@ impl Transformer4BitEngine {
             )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
+            }
+            if let Some(opt) = inline_opt {
+                self.step_param_q4(stream, lp.w_down, dw_down_buf, opt, (4 * l + 4) as u32)?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::Optimizer)?;
+                }
             }
 
             // Fused SwiGLU Backward -> tmp.d_gate_up [T, 2*F]
@@ -4643,13 +4857,14 @@ impl Transformer4BitEngine {
             }
 
             // Fused dW_gate_up [2*F, D] = d_gate_up [T, 2*F]^T @ x_norm2 [T, D]
+            let dw_gate_up_buf = dw_buf(lp.w_gate_up)?;
             self.gemm_f32_tn.launch(
                 a,
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_gate_up,
                     x_norm2_src,
-                    lp.w_gate_up.grad,
+                    dw_gate_up_buf,
                     None,
                     two_f_u32,
                     d_u32,
@@ -4660,7 +4875,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // Fused d_x_norm2 [T, D] = d_gate_up [T, 2*F] @ w_gate_up [2*F, D] (ZERO add_inplace!)
+            // Fused d_x_norm2 [T, D] = d_gate_up [T, 2*F] @ w_gate_up [2*F, D] (pre-update w_gate_up!)
             self.gemm_q4_nn.launch(
                 a,
                 stream,
@@ -4677,8 +4892,26 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
+            if let Some(opt) = inline_opt {
+                self.step_param_q4(
+                    stream,
+                    lp.w_gate_up,
+                    dw_gate_up_buf,
+                    opt,
+                    (4 * l + 3) as u32,
+                )?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::Optimizer)?;
+                }
+            }
 
             // RMSNorm 2 Backward (accumulate onto residual tmp.d_x!)
+            let dg2_buf = if let Some(dg) = self.tmp.dgamma_scratch {
+                a.memset_zero_async(dg, stream)?;
+                dg
+            } else {
+                lp.gamma2.grad.expect("R1 gamma2 grad")
+            };
             self.rmsnorm_bwd.launch(
                 a,
                 stream,
@@ -4687,7 +4920,7 @@ impl Transformer4BitEngine {
                 work.inv_rms2,
                 self.tmp.d_branch,
                 self.tmp.d_x,
-                lp.gamma2.grad,
+                dg2_buf,
                 t_u32,
                 d_u32,
                 true,
@@ -4695,16 +4928,23 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
+            if let Some(opt) = inline_opt {
+                self.step_param_f32(stream, lp.gamma2, dg2_buf, opt)?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::Optimizer)?;
+                }
+            }
 
             // ---- Attention Backward ----
             // dW_o [D, D] = d_x [T, D]^T @ attn_o [T, D]
+            let dw_o_buf = dw_buf(lp.w_o)?;
             self.gemm_f32_tn.launch(
                 a,
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_x,
                     work.attn_o,
-                    lp.w_o.grad,
+                    dw_o_buf,
                     None,
                     d_u32,
                     d_u32,
@@ -4715,7 +4955,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // d_attn_o [T, D] = d_x [T, D] @ w_o [D, D]
+            // d_attn_o [T, D] = d_x [T, D] @ w_o [D, D] (pre-update w_o!)
             self.gemm_q4_nn.launch(
                 a,
                 stream,
@@ -4731,6 +4971,12 @@ impl Transformer4BitEngine {
             )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
+            }
+            if let Some(opt) = inline_opt {
+                self.step_param_q4(stream, lp.w_o, dw_o_buf, opt, (4 * l + 2) as u32)?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::Optimizer)?;
+                }
             }
 
             // FlashAttention-2 Backward (fused inverse RoPE, causal, zero-copy strided packed QKV/dQKV)
@@ -4771,7 +5017,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdAttn)?;
             }
 
-            // Use saved x_norm1 (RematPolicy::None) or recompute into tmp.x_norm
+            // Use saved x_norm1 (RematPolicy::None) or recompute into tmp.x_norm (pre-update gamma1!)
             let x_norm1_src = if let Some(xn1) = work.x_norm1 {
                 xn1
             } else {
@@ -4793,13 +5039,14 @@ impl Transformer4BitEngine {
             };
 
             // Fused dW_qkv [D_qkv, D] = dqkv [T, D_qkv]^T @ x_norm1 [T, D] (F32 TN)
+            let dw_qkv_buf = dw_buf(lp.w_qkv)?;
             self.gemm_f32_tn.launch(
                 a,
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.dqkv,
                     x_norm1_src,
-                    lp.w_qkv.grad,
+                    dw_qkv_buf,
                     None,
                     d_qkv_u32,
                     d_u32,
@@ -4810,7 +5057,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // Fused d_x_norm1 [T, D] = dqkv [T, D_qkv] @ w_qkv [D_qkv, D] (Q4 NN, ZERO add_inplace!)
+            // Fused d_x_norm1 [T, D] = dqkv [T, D_qkv] @ w_qkv [D_qkv, D] (pre-update w_qkv!)
             self.gemm_q4_nn.launch(
                 a,
                 stream,
@@ -4827,8 +5074,20 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
+            if let Some(opt) = inline_opt {
+                self.step_param_q4(stream, lp.w_qkv, dw_qkv_buf, opt, (4 * l + 1) as u32)?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::Optimizer)?;
+                }
+            }
 
             // RMSNorm 1 Backward (accumulate onto residual tmp.d_x!)
+            let dg1_buf = if let Some(dg) = self.tmp.dgamma_scratch {
+                a.memset_zero_async(dg, stream)?;
+                dg
+            } else {
+                lp.gamma1.grad.expect("R1 gamma1 grad")
+            };
             self.rmsnorm_bwd.launch(
                 a,
                 stream,
@@ -4837,7 +5096,7 @@ impl Transformer4BitEngine {
                 work.inv_rms1,
                 self.tmp.d_branch,
                 self.tmp.d_x,
-                lp.gamma1.grad,
+                dg1_buf,
                 t_u32,
                 d_u32,
                 true,
@@ -4845,20 +5104,39 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
+            if let Some(opt) = inline_opt {
+                self.step_param_f32(stream, lp.gamma1, dg1_buf, opt)?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::Optimizer)?;
+                }
+            }
         }
 
-        // Embedding Backward
+        // ---- Phase_Emb (Phase_Layer is now dead) ----
+        // Embedding Backward + optional inline AdamW(w_emb)
+        let g_emb_buf = if let Some(ge) = self.tmp.g_emb {
+            a.memset_zero_async(ge, stream)?;
+            ge
+        } else {
+            self.w_emb.grad.expect("R1 w_emb grad")
+        };
         self.emb_bwd.launch(
             a,
             stream,
             self.tmp.d_x,
             tok_slice,
-            self.w_emb.grad,
+            g_emb_buf,
             t_u32,
             d_u32,
         )?;
-        if let Some(p) = prof {
+        if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
+        }
+        if let Some(opt) = inline_opt {
+            self.step_param_f32(stream, self.w_emb, g_emb_buf, opt)?;
+            if let Some(p) = prof {
+                p.mark(ProfBucket::Optimizer)?;
+            }
         }
 
         Ok(())
@@ -4866,54 +5144,52 @@ impl Transformer4BitEngine {
 
     fn optimizer_step_async(&self, stream: &GpuStream, opt: AdamWParams) -> Result<()> {
         opt.validate()?;
-        let a = self.arena.arena();
-        let mut tensor_idx: u32 = 0;
-
-        let step_f32 = |p: ParamBuffers| -> Result<()> {
-            self.adamw_f32.launch(
-                a,
+        self.step_param_f32(stream, self.w_emb, self.w_emb.grad.expect("R1 w_emb grad"), opt)?;
+        for (l, lp) in self.layers.iter().enumerate() {
+            self.step_param_f32(stream, lp.gamma1, lp.gamma1.grad.expect("R1 gamma1 grad"), opt)?;
+            self.step_param_q4(
                 stream,
-                &AdamWF32LaunchArgs {
-                    w: p.w,
-                    grad: p.grad,
-                    m: p.m,
-                    v: p.v,
-                    numel: p.numel as u32,
-                    params: opt,
-                },
-            )
-        };
-        let mut step_q4 = |p: ParamBuffers| -> Result<()> {
-            tensor_idx = tensor_idx.wrapping_add(1);
-            let mut p_opt = opt;
-            p_opt.rng_seed = opt
-                .rng_seed
-                .wrapping_add(tensor_idx.wrapping_mul(SEED_STRIDE));
-            self.adamw_q4.launch(
-                a,
+                lp.w_qkv,
+                lp.w_qkv.grad.expect("R1 w_qkv grad"),
+                opt,
+                (4 * l + 1) as u32,
+            )?;
+            self.step_param_q4(
                 stream,
-                &AdamWQ4LaunchArgs {
-                    w_q4: p.w,
-                    grad: p.grad,
-                    m: p.m,
-                    v: p.v,
-                    numel: p.numel as u32,
-                    params: p_opt,
-                },
-            )
-        };
-
-        step_f32(self.w_emb)?;
-        for lp in &self.layers {
-            step_f32(lp.gamma1)?;
-            step_q4(lp.w_qkv)?;
-            step_q4(lp.w_o)?;
-            step_f32(lp.gamma2)?;
-            step_q4(lp.w_gate_up)?;
-            step_q4(lp.w_down)?;
+                lp.w_o,
+                lp.w_o.grad.expect("R1 w_o grad"),
+                opt,
+                (4 * l + 2) as u32,
+            )?;
+            self.step_param_f32(stream, lp.gamma2, lp.gamma2.grad.expect("R1 gamma2 grad"), opt)?;
+            self.step_param_q4(
+                stream,
+                lp.w_gate_up,
+                lp.w_gate_up.grad.expect("R1 w_gate_up grad"),
+                opt,
+                (4 * l + 3) as u32,
+            )?;
+            self.step_param_q4(
+                stream,
+                lp.w_down,
+                lp.w_down.grad.expect("R1 w_down grad"),
+                opt,
+                (4 * l + 4) as u32,
+            )?;
         }
-        step_f32(self.gamma_final)?;
-        step_q4(self.w_lm)?;
+        self.step_param_f32(
+            stream,
+            self.gamma_final,
+            self.gamma_final.grad.expect("R1 gamma_final grad"),
+            opt,
+        )?;
+        self.step_param_q4(
+            stream,
+            self.w_lm,
+            self.w_lm.grad.expect("R1 w_lm grad"),
+            opt,
+            (4 * self.cfg.n_layers + 1) as u32,
+        )?;
         Ok(())
     }
 
@@ -4932,8 +5208,12 @@ impl Transformer4BitEngine {
         let stream = ctx.compute_stream();
         let a = self.arena.arena();
 
-        self.forward_backward_async(stream, token_ids, target_ids, None)?;
-        self.optimizer_step_async(stream, opt)?;
+        if self.cfg.streaming_optimizer {
+            self.forward_backward_async(stream, token_ids, target_ids, Some(opt), None)?;
+        } else {
+            self.forward_backward_async(stream, token_ids, target_ids, None, None)?;
+            self.optimizer_step_async(stream, opt)?;
+        }
 
         let mut loss_bytes = [0u8; 4];
         unsafe {
@@ -4957,9 +5237,13 @@ impl Transformer4BitEngine {
         let a = self.arena.arena();
 
         let mut prof = StepProfiler::new(ctx, stream)?;
-        self.forward_backward_async(stream, token_ids, target_ids, Some(&mut prof))?;
-        self.optimizer_step_async(stream, opt)?;
-        prof.mark(ProfBucket::Optimizer)?;
+        if self.cfg.streaming_optimizer {
+            self.forward_backward_async(stream, token_ids, target_ids, Some(opt), Some(&mut prof))?;
+        } else {
+            self.forward_backward_async(stream, token_ids, target_ids, None, Some(&mut prof))?;
+            self.optimizer_step_async(stream, opt)?;
+            prof.mark(ProfBucket::Optimizer)?;
+        }
 
         let mut loss_bytes = [0u8; 4];
         unsafe {
@@ -5052,6 +5336,7 @@ mod tests {
             rms_eps: 1e-5,
             checkpoint_layers,
             remat_policy: None,
+            streaming_optimizer: false,
             lm_head_chunk_tokens: 32,
             num_slots: 1,
             arch: TargetArch::Sm61,
@@ -5184,22 +5469,34 @@ mod tests {
             );
         };
 
-        check_grad("w_emb", eng_full.w_emb.grad, eng_ckpt.w_emb.grad);
+        check_grad(
+            "w_emb",
+            eng_full.w_emb.grad.unwrap(),
+            eng_ckpt.w_emb.grad.unwrap(),
+        );
         check_grad(
             "gamma_final",
-            eng_full.gamma_final.grad,
-            eng_ckpt.gamma_final.grad,
+            eng_full.gamma_final.grad.unwrap(),
+            eng_ckpt.gamma_final.grad.unwrap(),
         );
-        check_grad("w_lm", eng_full.w_lm.grad, eng_ckpt.w_lm.grad);
+        check_grad(
+            "w_lm",
+            eng_full.w_lm.grad.unwrap(),
+            eng_ckpt.w_lm.grad.unwrap(),
+        );
         for l in 0..2 {
             let lf = &eng_full.layers[l];
             let lc = &eng_ckpt.layers[l];
-            check_grad("gamma1", lf.gamma1.grad, lc.gamma1.grad);
-            check_grad("w_qkv", lf.w_qkv.grad, lc.w_qkv.grad);
-            check_grad("w_o", lf.w_o.grad, lc.w_o.grad);
-            check_grad("gamma2", lf.gamma2.grad, lc.gamma2.grad);
-            check_grad("w_gate_up", lf.w_gate_up.grad, lc.w_gate_up.grad);
-            check_grad("w_down", lf.w_down.grad, lc.w_down.grad);
+            check_grad("gamma1", lf.gamma1.grad.unwrap(), lc.gamma1.grad.unwrap());
+            check_grad("w_qkv", lf.w_qkv.grad.unwrap(), lc.w_qkv.grad.unwrap());
+            check_grad("w_o", lf.w_o.grad.unwrap(), lc.w_o.grad.unwrap());
+            check_grad("gamma2", lf.gamma2.grad.unwrap(), lc.gamma2.grad.unwrap());
+            check_grad(
+                "w_gate_up",
+                lf.w_gate_up.grad.unwrap(),
+                lc.w_gate_up.grad.unwrap(),
+            );
+            check_grad("w_down", lf.w_down.grad.unwrap(), lc.w_down.grad.unwrap());
         }
     }
 
@@ -5217,13 +5514,22 @@ mod tests {
         let stream = ctx.compute_stream();
 
         // Snapshot analytic gradients before eval_loss checks
-        let g_emb = read_f32_slice(eng.arena.arena(), stream, eng.w_emb.grad);
-        let g_gamma1_0 = read_f32_slice(eng.arena.arena(), stream, eng.layers[0].gamma1.grad);
-        let g_gamma2_1 = read_f32_slice(eng.arena.arena(), stream, eng.layers[1].gamma2.grad);
-        let g_gamma_final = read_f32_slice(eng.arena.arena(), stream, eng.gamma_final.grad);
-        let g_w_down_1 = read_f32_slice(eng.arena.arena(), stream, eng.layers[1].w_down.grad);
-        let g_w_gate_up_1 = read_f32_slice(eng.arena.arena(), stream, eng.layers[1].w_gate_up.grad);
-        let g_w_qkv_0 = read_f32_slice(eng.arena.arena(), stream, eng.layers[0].w_qkv.grad);
+        let g_emb = read_f32_slice(eng.arena.arena(), stream, eng.w_emb.grad.unwrap());
+        let g_gamma1_0 =
+            read_f32_slice(eng.arena.arena(), stream, eng.layers[0].gamma1.grad.unwrap());
+        let g_gamma2_1 =
+            read_f32_slice(eng.arena.arena(), stream, eng.layers[1].gamma2.grad.unwrap());
+        let g_gamma_final =
+            read_f32_slice(eng.arena.arena(), stream, eng.gamma_final.grad.unwrap());
+        let g_w_down_1 =
+            read_f32_slice(eng.arena.arena(), stream, eng.layers[1].w_down.grad.unwrap());
+        let g_w_gate_up_1 = read_f32_slice(
+            eng.arena.arena(),
+            stream,
+            eng.layers[1].w_gate_up.grad.unwrap(),
+        );
+        let g_w_qkv_0 =
+            read_f32_slice(eng.arena.arena(), stream, eng.layers[0].w_qkv.grad.unwrap());
 
         // 1. Check FP32 parameter finite differences (w_emb, gamma1, gamma2, gamma_final)
         let eps = 2e-3f32;
@@ -5869,17 +6175,376 @@ mod tests {
                     "{label} grad mismatch on {pname}: max_diff={diff}"
                 );
             };
-            check("w_emb", eng_none.w_emb.grad, eng.w_emb.grad);
-            check("gamma_final", eng_none.gamma_final.grad, eng.gamma_final.grad);
-            check("w_lm", eng_none.w_lm.grad, eng.w_lm.grad);
+            check("w_emb", eng_none.w_emb.grad.unwrap(), eng.w_emb.grad.unwrap());
+            check(
+                "gamma_final",
+                eng_none.gamma_final.grad.unwrap(),
+                eng.gamma_final.grad.unwrap(),
+            );
+            check("w_lm", eng_none.w_lm.grad.unwrap(), eng.w_lm.grad.unwrap());
             for l in 0..2 {
-                check("gamma1", eng_none.layers[l].gamma1.grad, eng.layers[l].gamma1.grad);
-                check("w_qkv", eng_none.layers[l].w_qkv.grad, eng.layers[l].w_qkv.grad);
-                check("w_o", eng_none.layers[l].w_o.grad, eng.layers[l].w_o.grad);
-                check("gamma2", eng_none.layers[l].gamma2.grad, eng.layers[l].gamma2.grad);
-                check("w_gate_up", eng_none.layers[l].w_gate_up.grad, eng.layers[l].w_gate_up.grad);
-                check("w_down", eng_none.layers[l].w_down.grad, eng.layers[l].w_down.grad);
+                check(
+                    "gamma1",
+                    eng_none.layers[l].gamma1.grad.unwrap(),
+                    eng.layers[l].gamma1.grad.unwrap(),
+                );
+                check(
+                    "w_qkv",
+                    eng_none.layers[l].w_qkv.grad.unwrap(),
+                    eng.layers[l].w_qkv.grad.unwrap(),
+                );
+                check(
+                    "w_o",
+                    eng_none.layers[l].w_o.grad.unwrap(),
+                    eng.layers[l].w_o.grad.unwrap(),
+                );
+                check(
+                    "gamma2",
+                    eng_none.layers[l].gamma2.grad.unwrap(),
+                    eng.layers[l].gamma2.grad.unwrap(),
+                );
+                check(
+                    "w_gate_up",
+                    eng_none.layers[l].w_gate_up.grad.unwrap(),
+                    eng.layers[l].w_gate_up.grad.unwrap(),
+                );
+                check(
+                    "w_down",
+                    eng_none.layers[l].w_down.grad.unwrap(),
+                    eng.layers[l].w_down.grad.unwrap(),
+                );
             }
         }
+    }
+
+    #[test]
+    fn streaming_optimizer_10step_parity_and_r3_overlay_canaries() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let stream = ctx.compute_stream();
+        let (tokens, targets) = make_structured_batch(2, 32, 64);
+
+        // Verify 10-step loss + weight + optimizer-state parity between streaming_optimizer=false
+        // and streaming_optimizer=true across None, CheapRemat, and Full (both chunked T>chunk_t
+        // and unchunked T==chunk_t LM head!).
+        let cases: [(&str, RematPolicy, usize); 4] = [
+            ("None(chunk32)", RematPolicy::None, 32),
+            ("None(chunk64)", RematPolicy::None, 64),
+            ("CheapRemat(chunk32)", RematPolicy::CheapRemat, 32),
+            ("Full(chunk32)", RematPolicy::Full, 32),
+        ];
+
+        for &(label, policy, lm_chunk) in &cases {
+            let mut base_cfg = tiny_cfg_with_policy(policy);
+            base_cfg.lm_head_chunk_tokens = lm_chunk;
+            base_cfg.num_slots = 2; // Slot 1 sits immediately before Region 3 as an OOB canary guard!
+
+            let stream_cfg = base_cfg.with_streaming_optimizer(true);
+
+            let mut eng_ref = Transformer4BitEngine::new(&ctx, base_cfg).expect("ref engine");
+            let mut eng_str = Transformer4BitEngine::new(&ctx, stream_cfg).expect("stream engine");
+
+            // 1. Region 1 grad bytes must drop to exactly 0 in streaming mode
+            assert!(eng_ref.vram_stats().region1_grad_bytes > 0);
+            assert_eq!(
+                eng_str.vram_stats().region1_grad_bytes,
+                0,
+                "{label}: expected region1_grad_bytes == 0"
+            );
+            assert_eq!(
+                eng_str.vram_stats().region1_weights_bytes,
+                eng_ref.vram_stats().region1_weights_bytes
+            );
+            assert_eq!(
+                eng_str.vram_stats().region1_opt_bytes,
+                eng_ref.vram_stats().region1_opt_bytes
+            );
+
+            // 2. forward_backward() must return Err when streaming_optimizer == true
+            assert!(
+                eng_str.forward_backward(&ctx, &tokens, &targets).is_err(),
+                "{label}: forward_backward() must fail when streaming_optimizer=true"
+            );
+
+            // 3. Verify Phase-Disjoint Region 3 alignment & overlap invariants
+            let r3 = eng_str.arena.transient_region();
+            let r3_start = r3.offset;
+            let r3_end = r3.offset + r3.len;
+            let check_aligned_in_r3 = |name: &str, s: BufferSlice| {
+                assert_eq!(
+                    s.offset % DEFAULT_ALIGN,
+                    0,
+                    "{label}: {name} not 256B-aligned (off={})",
+                    s.offset
+                );
+                assert!(
+                    s.offset >= r3_start && s.offset + s.len <= r3_end,
+                    "{label}: {name} [{}, {}) out of R3 [{r3_start}, {r3_end})",
+                    s.offset,
+                    s.offset + s.len
+                );
+            };
+            let t = eng_str.tmp;
+            check_aligned_in_r3("loss_scalar", t.loss_scalar);
+            check_aligned_in_r3("x_norm", t.x_norm);
+            check_aligned_in_r3("d_x", t.d_x);
+            check_aligned_in_r3("d_branch", t.d_branch);
+            check_aligned_in_r3("logits", t.logits);
+            check_aligned_in_r3("dw_lm", t.dw_lm.unwrap());
+            check_aligned_in_r3("dqkv", t.dqkv);
+            check_aligned_in_r3("d_vec", t.d_vec);
+            check_aligned_in_r3("swiglu", t.swiglu);
+            check_aligned_in_r3("d_gate_up", t.d_gate_up);
+            check_aligned_in_r3("dw_scratch", t.dw_scratch.unwrap());
+            check_aligned_in_r3("dgamma_scratch", t.dgamma_scratch.unwrap());
+            check_aligned_in_r3("g_emb", t.g_emb.unwrap());
+
+            // All 3 phases must overlay at the exact same phase_base after persistent R3 base!
+            let phase_base = t.logits.offset;
+            assert!(phase_base >= t.d_branch.offset + t.d_branch.len);
+            assert_eq!(t.dqkv.offset, phase_base, "{label}: Phase_Layer must start at phase_base");
+            assert_eq!(
+                t.g_emb.unwrap().offset,
+                phase_base,
+                "{label}: Phase_Emb must start at phase_base"
+            );
+
+            // Pairwise disjointness within Phase_LM and within Phase_Layer
+            let assert_disjoint = |phase: &str, slices: &[(&str, BufferSlice)]| {
+                for i in 0..slices.len() {
+                    for j in (i + 1)..slices.len() {
+                        let (na, a) = slices[i];
+                        let (nb, b) = slices[j];
+                        let disjoint = (a.offset + a.len <= b.offset) || (b.offset + b.len <= a.offset);
+                        assert!(
+                            disjoint,
+                            "{label} ({phase}): {na} [{}, {}) aliases {nb} [{}, {})",
+                            a.offset,
+                            a.offset + a.len,
+                            b.offset,
+                            b.offset + b.len
+                        );
+                    }
+                }
+            };
+            let mut lm_slices = vec![("logits", t.logits), ("dw_lm", t.dw_lm.unwrap())];
+            if let Some(c) = t.dw_lm_chunk {
+                check_aligned_in_r3("dw_lm_chunk", c);
+                lm_slices.push(("dw_lm_chunk", c));
+            }
+            assert_disjoint("Phase_LM", &lm_slices);
+
+            let mut layer_slices = vec![
+                ("dqkv", t.dqkv),
+                ("d_vec", t.d_vec),
+                ("swiglu", t.swiglu),
+                ("d_gate_up", t.d_gate_up),
+                ("dw_scratch", t.dw_scratch.unwrap()),
+                ("dgamma_scratch", t.dgamma_scratch.unwrap()),
+            ];
+            if let Some(cw) = t.ckpt_work {
+                layer_slices.push(("ckpt.inv_rms1", cw.inv_rms1));
+                layer_slices.push(("ckpt.qkv", cw.qkv));
+                layer_slices.push(("ckpt.attn_o", cw.attn_o));
+                layer_slices.push(("ckpt.attn_lse", cw.attn_lse));
+                layer_slices.push(("ckpt.x_mid", cw.x_mid));
+                layer_slices.push(("ckpt.inv_rms2", cw.inv_rms2));
+                layer_slices.push(("ckpt.gate_up", cw.gate_up));
+            }
+            assert_disjoint("Phase_Layer", &layer_slices);
+
+            // 4. Plant 0xA5 OOB canaries in:
+            //    (a) Region 2 Slot 1 (immediately precedes Region 3 in the unified arena)
+            //    (b) Region 3 loss_scalar 256B alignment padding [4..256)
+            let slot1 = eng_str.arena.slot(1).expect("slot 1");
+            let slot1_canary = vec![0xA5u8; slot1.len];
+            write_bytes_slice(eng_str.arena.arena(), stream, slot1, &slot1_canary);
+
+            let loss_pad = eng_str
+                .arena
+                .layout()
+                .transient_subslice(4, DEFAULT_ALIGN - 4)
+                .expect("loss_scalar pad");
+            let pad_canary = vec![0xA5u8; loss_pad.len];
+            write_bytes_slice(eng_str.arena.arena(), stream, loss_pad, &pad_canary);
+
+            // 5. Run 10 training steps (mix of train_step and train_step_profiled) and verify parity
+            let mut max_loss_diff = 0.0f32;
+            for step in 1..=10u32 {
+                let opt = AdamWParams {
+                    lr: 2e-3,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    eps: 1e-8,
+                    weight_decay: 0.01,
+                    step,
+                    grad_scale: 1.0,
+                    rng_seed: step.wrapping_mul(0x9E37_79B9),
+                };
+                let (l_ref, l_str) = if step == 10 {
+                    let p_ref = eng_ref
+                        .train_step_profiled(&ctx, &tokens, &targets, opt)
+                        .expect("ref profiled");
+                    let p_str = eng_str
+                        .train_step_profiled(&ctx, &tokens, &targets, opt)
+                        .expect("str profiled");
+                    assert!(p_str.optimizer_ms > 0.0, "{label}: inline optimizer_ms must be > 0");
+                    (p_ref.loss, p_str.loss)
+                } else {
+                    (
+                        eng_ref.train_step(&ctx, &tokens, &targets, opt).expect("ref step"),
+                        eng_str.train_step(&ctx, &tokens, &targets, opt).expect("str step"),
+                    )
+                };
+                let diff = (l_ref - l_str).abs();
+                max_loss_diff = max_loss_diff.max(diff);
+                assert!(
+                    diff <= 1e-6,
+                    "{label} step {step}: loss mismatch ref={l_ref:.8} str={l_str:.8} diff={diff:.3e}"
+                );
+                // On step 1, w_lm is updated strictly BEFORE any atomicAdd gradient (d_gamma/dQ/d_emb),
+                // so w_lm Q4 bytes MUST be 100% bit-exact (proving exact tensor_idx PRNG seed & dW_lm)!
+                if step == 1 {
+                    let lm_ref = read_bytes_slice(eng_ref.arena.arena(), stream, eng_ref.w_lm.w);
+                    let lm_str = read_bytes_slice(eng_str.arena.arena(), stream, eng_str.w_lm.w);
+                    assert_eq!(
+                        lm_ref, lm_str,
+                        "{label}: step 1 w_lm must be 100% bit-exact!"
+                    );
+                }
+            }
+
+            // 6. Verify OOB canaries remain 100% intact after 10 steps
+            let slot1_after = read_bytes_slice(eng_str.arena.arena(), stream, slot1);
+            assert_eq!(slot1_after, slot1_canary, "{label}: Slot 1 canary corrupted!");
+            let pad_after = read_bytes_slice(eng_str.arena.arena(), stream, loss_pad);
+            assert_eq!(pad_after, pad_canary, "{label}: R3 loss_scalar padding canary corrupted!");
+
+            // 7. Verify ALL weights (FP32 and Q4 nibbles + scales) match after 10 steps
+            let mut max_f32_w_diff = 0.0f32;
+            let mut max_q4_scale_diff = 0.0f32;
+            let mut q4_nibble_mismatches = 0usize;
+            let mut check_f32_w = |name: &str, a: BufferSlice, b: BufferSlice| {
+                let va = read_f32_slice(eng_ref.arena.arena(), stream, a);
+                let vb = read_f32_slice(eng_str.arena.arena(), stream, b);
+                let d = va
+                    .iter()
+                    .zip(vb.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                max_f32_w_diff = max_f32_w_diff.max(d);
+                assert!(
+                    d <= 1e-6,
+                    "{label}: FP32 weight {name} mismatch after 10 steps: max_diff={d:.3e}"
+                );
+            };
+            let gs = base_cfg.q4_group_size;
+            let mut check_q4_w = |name: &str, a: BufferSlice, b: BufferSlice, numel: usize| {
+                let layout = q4_layout(numel, gs).unwrap();
+                let ba = read_bytes_slice(eng_ref.arena.arena(), stream, a);
+                let bb = read_bytes_slice(eng_str.arena.arena(), stream, b);
+                let nib_diffs = ba[..layout.scales_offset]
+                    .iter()
+                    .zip(bb[..layout.scales_offset].iter())
+                    .filter(|(x, y)| x != y)
+                    .count();
+                q4_nibble_mismatches += nib_diffs;
+                let mut scale_diff = 0.0f32;
+                for g in 0..layout.num_blocks {
+                    let off = layout.scales_offset + g * 4;
+                    let sa = f32::from_le_bytes(ba[off..off + 4].try_into().unwrap());
+                    let sb = f32::from_le_bytes(bb[off..off + 4].try_into().unwrap());
+                    scale_diff = scale_diff.max((sa - sb).abs());
+                }
+                max_q4_scale_diff = max_q4_scale_diff.max(scale_diff);
+                assert_eq!(
+                    nib_diffs, 0,
+                    "{label}: Q4 weight {name} had {nib_diffs} nibble byte mismatches after 10 steps (scale_diff={scale_diff:.3e})!"
+                );
+                assert!(
+                    scale_diff <= 1e-6,
+                    "{label}: Q4 weight {name} scale mismatch after 10 steps: max_diff={scale_diff:.3e}"
+                );
+            };
+
+            check_f32_w("w_emb", eng_ref.w_emb.w, eng_str.w_emb.w);
+            check_f32_w("gamma_final", eng_ref.gamma_final.w, eng_str.gamma_final.w);
+            check_q4_w("w_lm", eng_ref.w_lm.w, eng_str.w_lm.w, eng_ref.w_lm.numel);
+            for l in 0..base_cfg.n_layers {
+                let lr = &eng_ref.layers[l];
+                let ls = &eng_str.layers[l];
+                check_f32_w("gamma1", lr.gamma1.w, ls.gamma1.w);
+                check_q4_w("w_qkv", lr.w_qkv.w, ls.w_qkv.w, lr.w_qkv.numel);
+                check_q4_w("w_o", lr.w_o.w, ls.w_o.w, lr.w_o.numel);
+                check_f32_w("gamma2", lr.gamma2.w, ls.gamma2.w);
+                check_q4_w("w_gate_up", lr.w_gate_up.w, ls.w_gate_up.w, lr.w_gate_up.numel);
+                check_q4_w("w_down", lr.w_down.w, ls.w_down.w, lr.w_down.numel);
+            }
+
+            // 8. eval_loss() also matches cleanly in streaming mode
+            let eval_ref = eng_ref.eval_loss(&ctx, &tokens, &targets).expect("eval ref");
+            let eval_str = eng_str.eval_loss(&ctx, &tokens, &targets).expect("eval str");
+            assert!(
+                (eval_ref - eval_str).abs() <= 1e-6,
+                "{label}: eval_loss mismatch ref={eval_ref} str={eval_str}"
+            );
+
+            eprintln!(
+                "[Streaming Opt Parity] {label:<20}: 10-step max_loss_diff={max_loss_diff:.3e}, max_f32_w_diff={max_f32_w_diff:.3e}, max_q4_scale_diff={max_q4_scale_diff:.3e}, q4_nibble_diffs={q4_nibble_mismatches}, R1_grad=0 B, canaries=OK"
+            );
+        }
+
+        // Verify AutoBudget on 134M B=16 N=512 (T=8192) fits cleanly inside 6.8 GiB with streaming_optimizer=true
+        let b16_cfg = Transformer4BitConfig::preset_100m_with_policy(
+            16,
+            512,
+            RematPolicy::AutoBudget {
+                budget_bytes: (68usize * 1024 * 1024 * 1024) / 10,
+            },
+            TargetArch::Sm61,
+        )
+        .with_streaming_optimizer(true);
+        let gs = b16_cfg.q4_group_size;
+        let q4_b = |n: usize| q4_layout(n, gs).unwrap().total_bytes;
+        let d = b16_cfg.d_model;
+        let d_qkv = b16_cfg.d_qkv();
+        let f = b16_cfg.d_ffn;
+        let v = b16_cfg.vocab_size;
+        let mut r1 = BumpPlanner::new();
+        r1.alloc(v * d * 4);
+        for _ in 0..b16_cfg.n_layers {
+            r1.alloc(d * 4);
+            r1.alloc(q4_b(d_qkv * d));
+            r1.alloc(q4_b(d * d));
+            r1.alloc(d * 4);
+            r1.alloc(q4_b(2 * f * d));
+            r1.alloc(q4_b(d * f));
+        }
+        r1.alloc(d * 4);
+        r1.alloc(q4_b(v * d));
+        let mut r1_opt = BumpPlanner {
+            cursor: r1.total_aligned(),
+        };
+        let mut mv = |n: usize| {
+            r1_opt.alloc(n * 4);
+            r1_opt.alloc(n * 4);
+        };
+        mv(v * d);
+        for _ in 0..b16_cfg.n_layers {
+            mv(d);
+            mv(d_qkv * d);
+            mv(d * d);
+            mv(d);
+            mv(2 * f * d);
+            mv(d * f);
+        }
+        mv(d);
+        mv(v * d);
+        let plan = resolve_activation_plan(&b16_cfg, r1_opt.total_aligned())
+            .expect("134M B16 N512 AutoBudget 6.8 GiB must fit with streaming_optimizer=true");
+        assert!(
+            matches!(plan.policy, RematPolicy::None | RematPolicy::CheapRemat),
+            "expected zero GEMM/Attn recompute for 134M B16 N512 AutoBudget 6.8 GiB, got {:?}",
+            plan.policy
+        );
     }
 }
