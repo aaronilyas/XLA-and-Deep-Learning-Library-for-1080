@@ -98,10 +98,7 @@ impl FlashAttnConfig {
     /// Backward tile `(Br, Bc)` for this `head_dim`.
     #[inline]
     pub const fn bwd_tile(&self) -> (u32, u32) {
-        match self.head_dim {
-            64 => (32, 32),
-            _ => (16, 16),
-        }
+        (64, 64)
     }
 
     /// Static shared memory bytes required by the forward kernel.
@@ -120,16 +117,9 @@ impl FlashAttnConfig {
     /// Static shared memory bytes required by the backward main kernel.
     #[inline]
     pub const fn bwd_smem_bytes(&self) -> u32 {
-        match self.head_dim {
-            64 => {
-                // Ks[32][68] + Vs[32][68] + Qs[32][68] + dOs[32][68] + Ps[32][36] + dSs[32][36] + Ls[32] + Ds[32]
-                (32 * 68 * 4 + 32 * 36 * 2 + 32 * 2) * 4
-            }
-            _ => {
-                // Ks[16][132] + Vs[16][132] + Qs[16][132] + dOs[16][132] + Ps[16][20] + dSs[16][20] + Ls[16] + Ds[16]
-                (16 * 132 * 4 + 16 * 20 * 2 + 16 * 2) * 4
-            }
-        }
+        // Exact 48 KB (49,152 B -> 2 CTAs/SM = 25% occ on sm_61 and sm_52):
+        // Three 16 KB (64 x 64) XOR-swizzled slots reused across the 5 backward matmuls.
+        49_152
     }
 
     /// Canonical forward kernel entry name.
@@ -425,116 +415,6 @@ fn emit_rope_pair(
         writeln!(out, "    neg.f32 %f_nsin, %f_sin;").unwrap();
         writeln!(out, "    fma.rn.f32 {x1}, {x0}, %f_nsin, %f_r1;").unwrap();
         writeln!(out, "    mov.f32 {x0}, %f_r0;").unwrap();
-    }
-}
-
-/// Emits loading a `[rows x D]` tile from global memory into shared memory (`st.shared.v4.f32`),
-/// optionally applying forward RoPE in registers and zeroing OOB rows (`row >= seq_len`).
-#[allow(clippy::too_many_arguments)]
-fn emit_load_tile_to_smem(
-    out: &mut String,
-    base_rd: &str,
-    row_stride_r: &str,
-    start_row_r: &str,
-    smem_off_bytes: u32,
-    rows: u32,
-    smem_stride_floats: u32,
-    d_chunks: u32,
-    apply_rope: bool,
-    label_prefix: &str,
-) {
-    let iters = rows / 16;
-    let smem_row_bytes = smem_stride_floats * 4;
-    for it in 0..iters {
-        let row_add = it * 16;
-        if row_add == 0 {
-            writeln!(out, "    mov.u32 %r_lr, %r_ty;").unwrap();
-        } else {
-            writeln!(out, "    add.u32 %r_lr, %r_ty, {row_add};").unwrap();
-        }
-        writeln!(out, "    add.u32 %r_gr, {start_row_r}, %r_lr;").unwrap();
-        writeln!(out, "    mad.lo.u32 %r_soff, %r_lr, {smem_row_bytes}, %r_smem;").unwrap();
-        if smem_off_bytes > 0 {
-            writeln!(out, "    add.u32 %r_soff, %r_soff, {smem_off_bytes};").unwrap();
-        }
-        writeln!(out, "    add.u32 %r_soff, %r_soff, %r_tx16;").unwrap();
-
-        writeln!(out, "    setp.lt.u32 %p_in, %r_gr, %r_seq_len;").unwrap();
-        writeln!(out, "    @!%p_in bra {label_prefix}_Z_{it};").unwrap();
-
-        writeln!(out, "    mad.wide.u32 %rd_addr, %r_gr, {row_stride_r}, {base_rd};").unwrap();
-        writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tx16;").unwrap();
-        if apply_rope {
-            writeln!(out, "    add.u32 %r_pos, %r_gr, %r_pos_off;").unwrap();
-            writeln!(out, "    cvt.rn.f32.u32 %f_pos, %r_pos;").unwrap();
-        }
-        for c in 0..d_chunks {
-            let chunk_off = c * 256;
-            if chunk_off == 0 {
-                writeln!(
-                    out,
-                    "    ld.global.nc.v4.f32 {{%f_ld0, %f_ld1, %f_ld2, %f_ld3}}, [%rd_addr];"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "    ld.global.nc.v4.f32 {{%f_ld0, %f_ld1, %f_ld2, %f_ld3}}, [%rd_addr+{chunk_off}];"
-                )
-                .unwrap();
-            }
-            if apply_rope {
-                emit_rope_pair(
-                    out,
-                    "%f_ld0",
-                    "%f_ld1",
-                    "%f_pos",
-                    &format!("%f_freq_{c}_0"),
-                    false,
-                );
-                emit_rope_pair(
-                    out,
-                    "%f_ld2",
-                    "%f_ld3",
-                    "%f_pos",
-                    &format!("%f_freq_{c}_1"),
-                    false,
-                );
-            }
-            if chunk_off == 0 {
-                writeln!(
-                    out,
-                    "    st.shared.v4.f32 [%r_soff], {{%f_ld0, %f_ld1, %f_ld2, %f_ld3}};"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "    st.shared.v4.f32 [%r_soff+{chunk_off}], {{%f_ld0, %f_ld1, %f_ld2, %f_ld3}};"
-                )
-                .unwrap();
-            }
-        }
-        writeln!(out, "    bra {label_prefix}_DONE_{it};").unwrap();
-        writeln!(out, "{label_prefix}_Z_{it}:").unwrap();
-        writeln!(out, "    mov.f32 %f_ld0, 0f00000000;").unwrap();
-        for c in 0..d_chunks {
-            let chunk_off = c * 256;
-            if chunk_off == 0 {
-                writeln!(
-                    out,
-                    "    st.shared.v4.f32 [%r_soff], {{%f_ld0, %f_ld0, %f_ld0, %f_ld0}};"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "    st.shared.v4.f32 [%r_soff+{chunk_off}], {{%f_ld0, %f_ld0, %f_ld0, %f_ld0}};"
-                )
-                .unwrap();
-            }
-        }
-        writeln!(out, "{label_prefix}_DONE_{it}:").unwrap();
     }
 }
 
@@ -3331,41 +3211,859 @@ pub fn emit_flash_attn_bwd_preprocess_ptx(
 }
 
 // ============================================================================
-// 3. Backward Pass 2 (`bwd`): dQ, dK, dV (KV-outer CTA, GQA loop, inverse RoPE)
+// 3. Backward Pass 2 (`bwd`): High-FMA-Density SIMT FlashAttention-2 (D=64 & D=128)
+//    - Br = 64, Bc = 64, 48 KB SMEM (3 x 16 KB XOR-swizzled 64x64 slots, 2 CTAs/SM = 25% occ)
+//    - 100% ld.shared.v4.f32 / st.shared.v4.f32 with swiz_c4 = c4 ^ (r >> 2) (0 bank conflicts)
+//    - ILP=8 u-outer software-pipelined 4x4 inner-product (S, dP, 0 RAW stalls) & 4-step outer-product
+//      (dV, dK, dQ) at 8.0 FMA/LDS, compact I-cache (<= 8 KB), 100% global-load prefetch hiding in D=64
+//    - Pre-scaled K (scale * LOG2E) -> single-op ex2.approx.ftz.f32(S - L*LOG2E), dK scaled once in epilogue
+//    - Head-first grid [H_kv, B, num_j_blks] (longest j_blk=0 first, shortest tail last, ~0 dQ contention)
+//    - <= 128 regs, 49,152 B SMEM, 25% occ, 0 spills, 0 stack on BOTH sm_61 and sm_52
 // ============================================================================
 
-/// Emits PTX `.version 7.8` source for the FlashAttention-2 Backward main kernel.
-pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Result<String> {
-    config.validate()?;
+const BWD_SLOT0: u32 = 0;
+const BWD_SLOT1: u32 = 16_384;
+const BWD_SLOT2: u32 = 32_768;
 
-    let d = config.head_dim;
-    let (br, bc) = config.bwd_tile();
-    debug_assert_eq!(br, bc);
-    let mr = br / 16; // 2 for D=64, 1 for D=128
-    let mc = bc / 16; // 2 for D=64, 1 for D=128
-    let d_chunks = d / 64; // 1 for D=64, 2 for D=128
+/// Emits computing `(base_rd, stride_r)` for a tensor (`Q/dQ`, `dO`, `K/dK`, or `V/dV`)
+/// from `.param` + `%ctaid.{x,y}` (`hkv = %ctaid.y`, `b = %ctaid.z`, `j_blk = %ctaid.x`).
+#[allow(clippy::too_many_arguments)]
+fn emit_bwd_tensor_ptr(
+    out: &mut String,
+    layout: FlashAttnLayout,
+    head_dim: u32,
+    ptr_param: &str,
+    stride_param: Option<&str>,
+    head_reg: &str,
+    num_heads_param: &str,
+    out_ptr_rd: &str,
+    out_stride_r: &str,
+) {
+    let d_shift = if head_dim == 64 { 8u32 } else { 9u32 };
+    writeln!(out, "    ld.param.u64 {out_ptr_rd}, [{ptr_param}];").unwrap();
+    writeln!(out, "    mov.u32 %r_tmp0, %ctaid.z;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    match layout {
+        FlashAttnLayout::Bhnd => {
+            writeln!(out, "    ld.param.u32 %r_a_base, [{num_heads_param}];").unwrap();
+            writeln!(out, "    mov.u32 %r_b_base, {head_reg};").unwrap();
+            writeln!(
+                out,
+                "    mad.lo.u32 %r_a_base, %r_tmp0, %r_a_base, %r_b_base;"
+            )
+            .unwrap();
+            writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_a_base, %r_tmp1;").unwrap();
+            writeln!(out, "    shl.b64 %rd_tmp0, %rd_tmp0, {d_shift};").unwrap();
+            writeln!(out, "    add.u64 {out_ptr_rd}, {out_ptr_rd}, %rd_tmp0;").unwrap();
+            writeln!(out, "    mov.u32 {out_stride_r}, {};", head_dim * 4).unwrap();
+        }
+        FlashAttnLayout::Bnhd => {
+            if let Some(sp) = stride_param {
+                writeln!(out, "    ld.param.u32 {out_stride_r}, [{sp}];").unwrap();
+            } else {
+                writeln!(out, "    ld.param.u32 %r_a_base, [{num_heads_param}];").unwrap();
+                writeln!(out, "    shl.b32 {out_stride_r}, %r_a_base, {d_shift};").unwrap();
+            }
+            writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_tmp0, %r_tmp1;").unwrap();
+            writeln!(out, "    cvt.u64.u32 %rd_tmp1, {out_stride_r};").unwrap();
+            writeln!(out, "    mul.lo.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+            writeln!(out, "    mov.u32 %r_b_base, {head_reg};").unwrap();
+            writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_b_base;").unwrap();
+            writeln!(out, "    shl.b64 %rd_tmp1, %rd_tmp1, {d_shift};").unwrap();
+            writeln!(out, "    add.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+            writeln!(out, "    add.u64 {out_ptr_rd}, {out_ptr_rd}, %rd_tmp0;").unwrap();
+        }
+    }
+}
 
-    let kv_stride = d + 4; // 68 or 132
-    let q_stride = d + 4; // 68 or 132
-    let p_stride = bc + 4; // 36 or 20
-    let kv_row_bytes = kv_stride * 4;
-    let q_row_bytes = q_stride * 4;
-    let p_row_bytes = p_stride * 4;
+/// Emits computing `(base_rd)` for `p_lse` or `p_dvec` for `(b = %ctaid.z, hq = %r_hq)`.
+fn emit_bwd_vec_ptr(out: &mut String, ptr_param: &str, out_ptr_rd: &str) {
+    writeln!(out, "    ld.param.u64 {out_ptr_rd}, [{ptr_param}];").unwrap();
+    writeln!(out, "    mov.u32 %r_tmp0, %ctaid.z;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_num_q_heads];").unwrap();
+    writeln!(out, "    mad.lo.u32 %r_tmp0, %r_tmp0, %r_tmp1, %r_hq;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp0, %rd_tmp0, 2;").unwrap();
+    writeln!(out, "    add.u64 {out_ptr_rd}, {out_ptr_rd}, %rd_tmp0;").unwrap();
+}
 
-    let off_k: u32 = 0;
-    let off_v: u32 = off_k + bc * kv_row_bytes;
-    let off_q: u32 = off_v + bc * kv_row_bytes;
-    let off_do: u32 = off_q + br * q_row_bytes;
-    let off_p: u32 = off_do + br * q_row_bytes;
-    let off_ds: u32 = off_p + br * p_row_bytes;
-    let off_l: u32 = off_ds + br * p_row_bytes;
-    let off_d: u32 = off_l + br * 4;
-    let total_smem: u32 = off_d + br * 4;
-    debug_assert_eq!(total_smem, config.bwd_smem_bytes());
+/// Emits loading a `[64 x 64]` tile from a hoisted `(base_rd, stride_r)` (already offset by `tx*16`)
+/// into 16 registers `{dst}_{0..3}_{0..3}`, with fast 4x burst and compact tail path.
+#[allow(clippy::too_many_arguments)]
+fn emit_bwd_load_64x64_from_ptr(
+    out: &mut String,
+    base_rd: &str,
+    stride_r: &str,
+    blk_reg: &str,
+    dst_prefix: &str,
+    label: &str,
+) {
+    writeln!(out, "    mov.u32 %r_tmp0, {blk_reg};").unwrap();
+    writeln!(out, "    shl.b32 %r_gr, %r_tmp0, 6;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    add.u32 %r_tmp0, %r_gr, 64;").unwrap();
+    writeln!(out, "    setp.le.u32 %p_in, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_gr, %r_gr, %r_tmp0;").unwrap();
+    writeln!(out, "    @!%p_in bra {label}_TAIL;").unwrap();
 
+    writeln!(out, "    mad.wide.u32 %rd_addr, %r_gr, {stride_r}, {base_rd};").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp0, {stride_r};").unwrap();
+    for it in 0..4u32 {
+        if it > 0 {
+            writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tmp0;").unwrap();
+        }
+        writeln!(
+            out,
+            "    ld.global.nc.v4.f32 {{{dst_prefix}_{it}_0, {dst_prefix}_{it}_1, {dst_prefix}_{it}_2, {dst_prefix}_{it}_3}}, [%rd_addr];"
+        )
+        .unwrap();
+    }
+    writeln!(out, "    bra {label}_DONE;").unwrap();
+
+    writeln!(out, "{label}_TAIL:").unwrap();
+    for it in 0..4u32 {
+        if it > 0 {
+            writeln!(out, "    add.u32 %r_gr, %r_gr, 1;").unwrap();
+        }
+        writeln!(out, "    setp.lt.u32 %p_in, %r_gr, %r_tmp1;").unwrap();
+        writeln!(out, "    @!%p_in bra {label}_Z_{it};").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_addr, %r_gr, {stride_r}, {base_rd};").unwrap();
+        writeln!(
+            out,
+            "    ld.global.nc.v4.f32 {{{dst_prefix}_{it}_0, {dst_prefix}_{it}_1, {dst_prefix}_{it}_2, {dst_prefix}_{it}_3}}, [%rd_addr];"
+        )
+        .unwrap();
+        writeln!(out, "    bra {label}_N_{it};").unwrap();
+        writeln!(out, "{label}_Z_{it}:").unwrap();
+        for u in 0..4u32 {
+            writeln!(out, "    mov.f32 {dst_prefix}_{it}_{u}, 0f00000000;").unwrap();
+        }
+        writeln!(out, "{label}_N_{it}:").unwrap();
+    }
+    writeln!(out, "{label}_DONE:").unwrap();
+}
+
+/// Emits loading a `[64 x 64]` tile from global memory into 16 registers `{dst}_{0..3}_{0..3}`,
+/// computing base ptr on-the-fly (for register-tight `D = 128`).
+#[allow(clippy::too_many_arguments)]
+fn emit_bwd_load_64x64_to_regs(
+    out: &mut String,
+    layout: FlashAttnLayout,
+    head_dim: u32,
+    ptr_param: &str,
+    stride_param: Option<&str>,
+    head_reg: &str,
+    num_heads_param: &str,
+    blk_reg: &str,
+    d_half_reg: Option<&str>,
+    dst_prefix: &str,
+    label: &str,
+) {
+    emit_bwd_tensor_ptr(
+        out,
+        layout,
+        head_dim,
+        ptr_param,
+        stride_param,
+        head_reg,
+        num_heads_param,
+        "%rd_base",
+        "%r_stride",
+    );
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    if let Some(hreg) = d_half_reg {
+        writeln!(out, "    shl.b32 %r_a_base, {hreg}, 8;").unwrap();
+        writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, %r_a_base;").unwrap();
+    }
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_base, %rd_base, %rd_tmp1;").unwrap();
+    emit_bwd_load_64x64_from_ptr(out, "%rd_base", "%r_stride", blk_reg, dst_prefix, label);
+}
+
+/// Emits on-the-fly RoPE frequency calculation for `tx` into `%f_freq_0`, `%f_freq_1`.
+fn emit_bwd_rope_freqs(out: &mut String, half_reg: Option<&str>) {
+    writeln!(out, "    ld.param.f32 %f_tmp1, [p_rope_step];").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 1;").unwrap();
+    if let Some(hreg) = half_reg {
+        writeln!(out, "    shl.b32 %r_tmp1, {hreg}, 5;").unwrap();
+        writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, %r_tmp1;").unwrap();
+    }
+    writeln!(out, "    cvt.rn.f32.u32 %f_tmp0, %r_tmp0;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_tmp0, %f_tmp0, %f_tmp1;").unwrap();
+    writeln!(out, "    ex2.approx.f32 %f_freq_0, %f_tmp0;").unwrap();
+
+    writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, 1;").unwrap();
+    writeln!(out, "    cvt.rn.f32.u32 %f_tmp0, %r_tmp0;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_tmp0, %f_tmp0, %f_tmp1;").unwrap();
+    writeln!(out, "    ex2.approx.f32 %f_freq_1, %f_tmp0;").unwrap();
+}
+
+/// Applies optional forward RoPE and optional `* scale * LOG2E` in-place on 16 registers
+/// `{src}_{0..3}_{0..3}`, then stores row-major into XOR-swizzled SMEM `slot_off`.
+#[allow(clippy::too_many_arguments)]
+fn emit_bwd_store_64x64_from_regs(
+    out: &mut String,
+    src_prefix: &str,
+    slot_off: u32,
+    apply_rope: bool,
+    recompute_freqs: bool,
+    blk_reg: &str,
+    half_reg: Option<&str>,
+    prescale_k: bool,
+) {
+    if apply_rope {
+        if recompute_freqs {
+            emit_bwd_rope_freqs(out, half_reg);
+        }
+        writeln!(out, "    mov.u32 %r_tmp0, {blk_reg};").unwrap();
+        writeln!(out, "    shl.b32 %r_pos, %r_tmp0, 6;").unwrap();
+        writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_pos, %r_pos, %r_tmp0;").unwrap();
+        writeln!(out, "    ld.param.u32 %r_tmp0, [p_pos_offset];").unwrap();
+        writeln!(out, "    add.u32 %r_pos, %r_pos, %r_tmp0;").unwrap();
+    }
+    if prescale_k {
+        let log2e_hex = f32_hex(LOG2E_F32);
+        writeln!(out, "    ld.param.f32 %f_tmp1, [p_scale];").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_tmp1, %f_tmp1, {log2e_hex};").unwrap();
+    }
+    writeln!(out, "    xor.b32 %r_tmp0, %r_tx, %r_ty;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    shl.b32 %r_aptr, %r_ty, 10;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_aptr, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_aptr, %r_smem;").unwrap();
+    for it in 0..4u32 {
+        if apply_rope {
+            if it > 0 {
+                writeln!(out, "    add.u32 %r_pos, %r_pos, 1;").unwrap();
+            }
+            writeln!(out, "    cvt.rn.f32.u32 %f_pos, %r_pos;").unwrap();
+            emit_rope_pair(
+                out,
+                &format!("{src_prefix}_{it}_0"),
+                &format!("{src_prefix}_{it}_1"),
+                "%f_pos",
+                "%f_freq_0",
+                false,
+            );
+            emit_rope_pair(
+                out,
+                &format!("{src_prefix}_{it}_2"),
+                &format!("{src_prefix}_{it}_3"),
+                "%f_pos",
+                "%f_freq_1",
+                false,
+            );
+        }
+        if prescale_k {
+            for u in 0..4u32 {
+                writeln!(
+                    out,
+                    "    mul.rn.f32 {src_prefix}_{it}_{u}, {src_prefix}_{it}_{u}, %f_tmp1;"
+                )
+                .unwrap();
+            }
+        }
+        let off = slot_off + it * 256;
+        if off == 0 {
+            writeln!(
+                out,
+                "    st.shared.v4.f32 [%r_aptr], {{{src_prefix}_{it}_0, {src_prefix}_{it}_1, {src_prefix}_{it}_2, {src_prefix}_{it}_3}};"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "    st.shared.v4.f32 [%r_aptr+{off}], {{{src_prefix}_{it}_0, {src_prefix}_{it}_1, {src_prefix}_{it}_2, {src_prefix}_{it}_3}};"
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// Stores 16 registers `{src}_{0..3}_{0..3}` transposed as `M_T[tx*4+v][ty*4+0..3]` into
+/// XOR-swizzled SMEM `slot_off`.
+fn emit_bwd_store_64x64_transposed_from_regs(out: &mut String, src_prefix: &str, slot_off: u32) {
+    writeln!(out, "    xor.b32 %r_tmp0, %r_tx, %r_ty;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    shl.b32 %r_aptr, %r_tx, 10;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_aptr, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_aptr, %r_smem;").unwrap();
+    for v in 0..4u32 {
+        let off = slot_off + v * 256;
+        if off == 0 {
+            writeln!(
+                out,
+                "    st.shared.v4.f32 [%r_aptr], {{{src_prefix}_0_{v}, {src_prefix}_1_{v}, {src_prefix}_2_{v}, {src_prefix}_3_{v}}};"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "    st.shared.v4.f32 [%r_aptr+{off}], {{{src_prefix}_0_{v}, {src_prefix}_1_{v}, {src_prefix}_2_{v}, {src_prefix}_3_{v}}};"
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// Emits an ILP=8 `u`-outer software-pipelined `4 x 4` inner-product matmul (`8.0 FMA/LDS`,
+/// 0 bank conflicts, 0 FMA RAW stalls!):
+///   `acc[0..4][0..4] += A[64][64] @ B[64][64]^T`
+fn emit_bwd_inner_4x4(
+    out: &mut String,
+    slot_a: u32,
+    slot_b: u32,
+    acc_prefix: &str,
+    label: &str,
+) {
+    writeln!(out, "    shl.b32 %r_a_base, %r_ty, 10;").unwrap();
+    writeln!(out, "    add.u32 %r_a_base, %r_a_base, %r_smem;").unwrap();
+    if slot_a > 0 {
+        writeln!(out, "    add.u32 %r_a_base, %r_a_base, {slot_a};").unwrap();
+    }
+    writeln!(out, "    shl.b32 %r_b_base, %r_tx, 10;").unwrap();
+    writeln!(out, "    add.u32 %r_b_base, %r_b_base, %r_smem;").unwrap();
+    if slot_b > 0 {
+        writeln!(out, "    add.u32 %r_b_base, %r_b_base, {slot_b};").unwrap();
+    }
+
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_a_base, %r_tmp0;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_bptr, %r_b_base, %r_tmp0;").unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_0_0, %f_b_0_1, %f_b_0_2, %f_b_0_3}}, [%r_bptr];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_1_0, %f_b_1_1, %f_b_1_2, %f_b_1_3}}, [%r_bptr+256];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_2_0, %f_b_2_1, %f_b_2_2, %f_b_2_3}}, [%r_bptr+512];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_3_0, %f_b_3_1, %f_b_3_2, %f_b_3_3}}, [%r_bptr+768];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qa0, %f_qa1, %f_qa2, %f_qa3}}, [%r_aptr];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qb0, %f_qb1, %f_qb2, %f_qb3}}, [%r_aptr+256];"
+    )
+    .unwrap();
+    writeln!(out, "    mov.u32 %r_k, 0;").unwrap();
+
+    writeln!(out, "{label}:").unwrap();
+    // r = 0 (u-outer -> 4 independent accumulators, hides r=2 qa load behind r=1!)
+    for u in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_0_{c}, %f_qa{u}, %f_b_{c}_{u}, {acc_prefix}_0_{c};"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qa0, %f_qa1, %f_qa2, %f_qa3}}, [%r_aptr+512];"
+    )
+    .unwrap();
+
+    // r = 1 (hides r=3 qb load behind r=2!)
+    for u in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_1_{c}, %f_qb{u}, %f_b_{c}_{u}, {acc_prefix}_1_{c};"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qb0, %f_qb1, %f_qb2, %f_qb3}}, [%r_aptr+768];"
+    )
+    .unwrap();
+
+    // Advance k4 and compute next swizzled pointers
+    writeln!(out, "    add.u32 %r_k, %r_k, 1;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_tmp, %r_k, 16;").unwrap();
+    writeln!(out, "    xor.b32 %r_tmp0, %r_k, %r_ty;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_a_base, %r_tmp0;").unwrap();
+    writeln!(out, "    xor.b32 %r_tmp0, %r_k, %r_tx;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_bptr, %r_b_base, %r_tmp0;").unwrap();
+
+    // r = 2 (hides next r=0 qa load behind r=3!)
+    for u in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_2_{c}, %f_qa{u}, %f_b_{c}_{u}, {acc_prefix}_2_{c};"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    @%p_tmp ld.shared.v4.f32 {{%f_qa0, %f_qa1, %f_qa2, %f_qa3}}, [%r_aptr];"
+    )
+    .unwrap();
+
+    // r = 3 (u=0..2 all 4 cols, u=3 interleaves next B[c] load right after b_{c}_3 finishes!)
+    for u in 0..3u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_3_{c}, %f_qb{u}, %f_b_{c}_{u}, {acc_prefix}_3_{c};"
+            )
+            .unwrap();
+        }
+    }
+    for c in 0..4u32 {
+        writeln!(
+            out,
+            "    fma.rn.f32 {acc_prefix}_3_{c}, %f_qb3, %f_b_{c}_3, {acc_prefix}_3_{c};"
+        )
+        .unwrap();
+        let off = c * 256;
+        if off == 0 {
+            writeln!(
+                out,
+                "    @%p_tmp ld.shared.v4.f32 {{%f_b_{c}_0, %f_b_{c}_1, %f_b_{c}_2, %f_b_{c}_3}}, [%r_bptr];"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "    @%p_tmp ld.shared.v4.f32 {{%f_b_{c}_0, %f_b_{c}_1, %f_b_{c}_2, %f_b_{c}_3}}, [%r_bptr+{off}];"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    @%p_tmp ld.shared.v4.f32 {{%f_qb0, %f_qb1, %f_qb2, %f_qb3}}, [%r_aptr+256];"
+    )
+    .unwrap();
+    writeln!(out, "    @%p_tmp bra {label};").unwrap();
+}
+
+/// Emits a 4-step software-pipelined `4 x 4` outer-product matmul (`8.0 FMA/LDS`, 0 bank conflicts):
+///   `acc[0..4][0..4] += A[64][64]^T @ B[64][64]`
+fn emit_bwd_outer_4x4(
+    out: &mut String,
+    slot_a: u32,
+    slot_b: u32,
+    acc_prefix: &str,
+    label: &str,
+) {
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_smem, %r_tmp0;").unwrap();
+    if slot_a > 0 {
+        writeln!(out, "    add.u32 %r_aptr, %r_aptr, {slot_a};").unwrap();
+    }
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_bptr, %r_smem, %r_tmp0;").unwrap();
+    if slot_b > 0 {
+        writeln!(out, "    add.u32 %r_bptr, %r_bptr, {slot_b};").unwrap();
+    }
+
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qa0, %f_qa1, %f_qa2, %f_qa3}}, [%r_aptr];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_0_0, %f_b_0_1, %f_b_0_2, %f_b_0_3}}, [%r_bptr];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qb0, %f_qb1, %f_qb2, %f_qb3}}, [%r_aptr+256];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_1_0, %f_b_1_1, %f_b_1_2, %f_b_1_3}}, [%r_bptr+256];"
+    )
+    .unwrap();
+    writeln!(out, "    mov.u32 %r_k, 0;").unwrap();
+
+    writeln!(out, "{label}:").unwrap();
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_{r}_{c}, %f_qa{r}, %f_b_0_{c}, {acc_prefix}_{r}_{c};"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qa0, %f_qa1, %f_qa2, %f_qa3}}, [%r_aptr+512];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_0_0, %f_b_0_1, %f_b_0_2, %f_b_0_3}}, [%r_bptr+512];"
+    )
+    .unwrap();
+
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_{r}_{c}, %f_qb{r}, %f_b_1_{c}, {acc_prefix}_{r}_{c};"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_qb0, %f_qb1, %f_qb2, %f_qb3}}, [%r_aptr+768];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.shared.v4.f32 {{%f_b_1_0, %f_b_1_1, %f_b_1_2, %f_b_1_3}}, [%r_bptr+768];"
+    )
+    .unwrap();
+
+    writeln!(out, "    add.u32 %r_k, %r_k, 1;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_tmp, %r_k, 16;").unwrap();
+    writeln!(out, "    shl.b32 %r_a_base, %r_k, 10;").unwrap();
+    writeln!(out, "    add.u32 %r_a_base, %r_a_base, %r_smem;").unwrap();
+    writeln!(out, "    xor.b32 %r_tmp0, %r_k, %r_ty;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_a_base, %r_tmp0;").unwrap();
+    if slot_a > 0 {
+        writeln!(out, "    add.u32 %r_aptr, %r_aptr, {slot_a};").unwrap();
+    }
+    writeln!(out, "    xor.b32 %r_tmp0, %r_k, %r_tx;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    add.u32 %r_bptr, %r_a_base, %r_tmp0;").unwrap();
+    if slot_b > 0 {
+        writeln!(out, "    add.u32 %r_bptr, %r_bptr, {slot_b};").unwrap();
+    }
+
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_{r}_{c}, %f_qa{r}, %f_b_0_{c}, {acc_prefix}_{r}_{c};"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    @%p_tmp ld.shared.v4.f32 {{%f_qa0, %f_qa1, %f_qa2, %f_qa3}}, [%r_aptr];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    @%p_tmp ld.shared.v4.f32 {{%f_b_0_0, %f_b_0_1, %f_b_0_2, %f_b_0_3}}, [%r_bptr];"
+    )
+    .unwrap();
+
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    fma.rn.f32 {acc_prefix}_{r}_{c}, %f_qb{r}, %f_b_1_{c}, {acc_prefix}_{r}_{c};"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "    @%p_tmp ld.shared.v4.f32 {{%f_qb0, %f_qb1, %f_qb2, %f_qb3}}, [%r_aptr+256];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    @%p_tmp ld.shared.v4.f32 {{%f_b_1_0, %f_b_1_1, %f_b_1_2, %f_b_1_3}}, [%r_bptr+256];"
+    )
+    .unwrap();
+    writeln!(out, "    @%p_tmp bra {label};").unwrap();
+}
+
+/// Emits converting `S_log2[4][4]` in `{p_prefix}_{0..3}_{0..3}` to `P[4][4] = ex2(S_log2 - L*LOG2E)`
+/// with a branch-free unmasked fast path on full interior blocks and exact masking on boundaries.
+fn emit_bwd_s_to_p(
+    out: &mut String,
+    p_prefix: &str,
+    hoisted_ld_off: Option<&str>,
+    causal: bool,
+    label: &str,
+) {
     let log2e_hex = f32_hex(LOG2E_F32);
+    if let Some(ld_off) = hoisted_ld_off {
+        writeln!(out, "    ld.param.u64 %rd_base, [p_lse];").unwrap();
+        writeln!(out, "    add.u64 %rd_base, %rd_base, {ld_off};").unwrap();
+    } else {
+        emit_bwd_vec_ptr(out, "p_lse", "%rd_base");
+    }
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    shl.b32 %r_a_base, %r_i_blk, 6;").unwrap();
+    writeln!(out, "    mov.u32 %r_b_base, %ctaid.x;").unwrap();
+    writeln!(out, "    add.u32 %r_tmp0, %r_a_base, 64;").unwrap();
+    writeln!(out, "    setp.le.u32 %p_in, %r_tmp0, %r_tmp1;").unwrap();
+    if causal {
+        writeln!(out, "    setp.gt.u32 %p_tmp, %r_i_blk, %r_b_base;").unwrap();
+    } else {
+        writeln!(out, "    shl.b32 %r_tmp0, %r_b_base, 6;").unwrap();
+        writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, 64;").unwrap();
+        writeln!(out, "    setp.le.u32 %p_tmp, %r_tmp0, %r_tmp1;").unwrap();
+    }
+    writeln!(out, "    and.pred %p_tmp, %p_in, %p_tmp;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_a_base, %r_tmp0;").unwrap();
+    writeln!(out, "    @!%p_tmp bra {label}_MASK;").unwrap();
 
-    let mut out = String::with_capacity(20 * 1024);
+    writeln!(out, "    mad.wide.u32 %rd_addr, %r_row, 4, %rd_base;").unwrap();
+    for r in 0..4u32 {
+        let off = r * 4;
+        if off == 0 {
+            writeln!(out, "    ld.global.nc.f32 %f_qa{r}, [%rd_addr];").unwrap();
+        } else {
+            writeln!(out, "    ld.global.nc.f32 %f_qa{r}, [%rd_addr+{off}];").unwrap();
+        }
+    }
+    for r in 0..4u32 {
+        writeln!(out, "    mul.rn.f32 %f_qa{r}, %f_qa{r}, {log2e_hex};").unwrap();
+        for c in 0..4u32 {
+            writeln!(
+                out,
+                "    sub.rn.f32 %f_tmp0, {p_prefix}_{r}_{c}, %f_qa{r};"
+            )
+            .unwrap();
+            writeln!(out, "    ex2.approx.ftz.f32 {p_prefix}_{r}_{c}, %f_tmp0;").unwrap();
+        }
+    }
+    writeln!(out, "    bra {label}_DONE;").unwrap();
+
+    writeln!(out, "{label}_MASK:").unwrap();
+    writeln!(out, "    shl.b32 %r_col, %r_b_base, 6;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_col, %r_col, %r_tmp0;").unwrap();
+    for r in 0..4u32 {
+        if r > 0 {
+            writeln!(out, "    add.u32 %r_row, %r_row, 1;").unwrap();
+        }
+        writeln!(out, "    setp.lt.u32 %p_in, %r_row, %r_tmp1;").unwrap();
+        writeln!(out, "    mov.f32 %f_qa0, 0f00000000;").unwrap();
+        writeln!(out, "    @!%p_in bra {label}_ML_{r};").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_addr, %r_row, 4, %rd_base;").unwrap();
+        writeln!(out, "    ld.global.nc.f32 %f_qa0, [%rd_addr];").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_qa0, %f_qa0, {log2e_hex};").unwrap();
+        writeln!(out, "{label}_ML_{r}:").unwrap();
+        for c in 0..4u32 {
+            if c == 0 {
+                writeln!(out, "    mov.u32 %r_tmp0, %r_col;").unwrap();
+            } else {
+                writeln!(out, "    add.u32 %r_tmp0, %r_col, {c};").unwrap();
+            }
+            writeln!(out, "    setp.ge.u32 %p_mask, %r_row, %r_tmp1;").unwrap();
+            writeln!(out, "    setp.ge.u32 %p_tmp, %r_tmp0, %r_tmp1;").unwrap();
+            writeln!(out, "    or.pred %p_mask, %p_mask, %p_tmp;").unwrap();
+            if causal {
+                writeln!(out, "    setp.gt.u32 %p_tmp, %r_tmp0, %r_row;").unwrap();
+                writeln!(out, "    or.pred %p_mask, %p_mask, %p_tmp;").unwrap();
+            }
+            writeln!(
+                out,
+                "    sub.rn.f32 %f_tmp0, {p_prefix}_{r}_{c}, %f_qa0;"
+            )
+            .unwrap();
+            writeln!(out, "    ex2.approx.ftz.f32 %f_tmp0, %f_tmp0;").unwrap();
+            writeln!(
+                out,
+                "    selp.f32 {p_prefix}_{r}_{c}, 0f00000000, %f_tmp0, %p_mask;"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(out, "{label}_DONE:").unwrap();
+}
+
+/// Emits loading `D_i[ty*4 + 0..3]` into `{dst_vec}0..3`.
+fn emit_bwd_load_d_vec(
+    out: &mut String,
+    hoisted_ld_off: Option<&str>,
+    dst_vec: &str,
+    label: &str,
+) {
+    if let Some(ld_off) = hoisted_ld_off {
+        writeln!(out, "    ld.param.u64 %rd_base, [p_dvec];").unwrap();
+        writeln!(out, "    add.u64 %rd_base, %rd_base, {ld_off};").unwrap();
+    } else {
+        emit_bwd_vec_ptr(out, "p_dvec", "%rd_base");
+    }
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    shl.b32 %r_row, %r_i_blk, 6;").unwrap();
+    writeln!(out, "    add.u32 %r_tmp0, %r_row, 64;").unwrap();
+    writeln!(out, "    setp.le.u32 %p_in, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_tmp0;").unwrap();
+    writeln!(out, "    @!%p_in bra {label}_TAIL;").unwrap();
+    writeln!(out, "    mad.wide.u32 %rd_addr, %r_row, 4, %rd_base;").unwrap();
+    for r in 0..4u32 {
+        let off = r * 4;
+        if off == 0 {
+            writeln!(out, "    ld.global.nc.f32 {dst_vec}{r}, [%rd_addr];").unwrap();
+        } else {
+            writeln!(out, "    ld.global.nc.f32 {dst_vec}{r}, [%rd_addr+{off}];").unwrap();
+        }
+    }
+    writeln!(out, "    bra {label}_DONE;").unwrap();
+    writeln!(out, "{label}_TAIL:").unwrap();
+    for r in 0..4u32 {
+        if r > 0 {
+            writeln!(out, "    add.u32 %r_row, %r_row, 1;").unwrap();
+        }
+        writeln!(out, "    mov.f32 {dst_vec}{r}, 0f00000000;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_in, %r_row, %r_tmp1;").unwrap();
+        writeln!(out, "    @!%p_in bra {label}_Z_{r};").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_addr, %r_row, 4, %rd_base;").unwrap();
+        writeln!(out, "    ld.global.nc.f32 {dst_vec}{r}, [%rd_addr];").unwrap();
+        writeln!(out, "{label}_Z_{r}:").unwrap();
+    }
+    writeln!(out, "{label}_DONE:").unwrap();
+}
+
+/// Emits scaling `dQ_part[4][4]` by `LN2`, applying optional inverse RoPE, and coalesced
+/// `red.global.add.f32` accumulation into global `dQ` (bounds-checked per row).
+#[allow(clippy::too_many_arguments)]
+fn emit_bwd_flush_dq_4x4(
+    out: &mut String,
+    hoisted_dq: Option<(&str, &str)>,
+    layout: FlashAttnLayout,
+    head_dim: u32,
+    dq_prefix: &str,
+    d_half_reg: Option<&str>,
+    apply_rope: bool,
+    recompute_freqs: bool,
+    label: &str,
+) {
+    let ln2_hex = f32_hex(LN2_F32);
+    let (base_rd, stride_r) = if let Some((b, s)) = hoisted_dq {
+        (b, s)
+    } else {
+        emit_bwd_tensor_ptr(
+            out,
+            layout,
+            head_dim,
+            "p_dq",
+            Some("p_q_rstride_bytes"),
+            "%r_hq",
+            "p_num_q_heads",
+            "%rd_base",
+            "%r_stride",
+        );
+        writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+        if let Some(hreg) = d_half_reg {
+            writeln!(out, "    shl.b32 %r_a_base, {hreg}, 8;").unwrap();
+            writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, %r_a_base;").unwrap();
+        }
+        writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+        writeln!(out, "    add.u64 %rd_base, %rd_base, %rd_tmp1;").unwrap();
+        ("%rd_base", "%r_stride")
+    };
+    if apply_rope {
+        if recompute_freqs {
+            emit_bwd_rope_freqs(out, d_half_reg);
+        }
+        writeln!(out, "    ld.param.u32 %r_b_base, [p_pos_offset];").unwrap();
+    }
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    shl.b32 %r_row, %r_i_blk, 6;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_tmp0;").unwrap();
+    for r in 0..4u32 {
+        if r > 0 {
+            writeln!(out, "    add.u32 %r_row, %r_row, 1;").unwrap();
+        }
+        writeln!(out, "    setp.lt.u32 %p_in, %r_row, %r_tmp1;").unwrap();
+        writeln!(out, "    @!%p_in bra {label}_S_{r};").unwrap();
+        for u in 0..4u32 {
+            writeln!(
+                out,
+                "    mul.rn.f32 {dq_prefix}_{r}_{u}, {dq_prefix}_{r}_{u}, {ln2_hex};"
+            )
+            .unwrap();
+        }
+        if apply_rope {
+            writeln!(out, "    add.u32 %r_pos, %r_row, %r_b_base;").unwrap();
+            writeln!(out, "    cvt.rn.f32.u32 %f_pos, %r_pos;").unwrap();
+            emit_rope_pair(
+                out,
+                &format!("{dq_prefix}_{r}_0"),
+                &format!("{dq_prefix}_{r}_1"),
+                "%f_pos",
+                "%f_freq_0",
+                true,
+            );
+            emit_rope_pair(
+                out,
+                &format!("{dq_prefix}_{r}_2"),
+                &format!("{dq_prefix}_{r}_3"),
+                "%f_pos",
+                "%f_freq_1",
+                true,
+            );
+        }
+        writeln!(
+            out,
+            "    mad.wide.u32 %rd_addr, %r_row, {stride_r}, {base_rd};"
+        )
+        .unwrap();
+        for u in 0..4u32 {
+            let off = u * 4;
+            if off == 0 {
+                writeln!(
+                    out,
+                    "    red.global.add.f32 [%rd_addr], {dq_prefix}_{r}_{u};"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "    red.global.add.f32 [%rd_addr+{off}], {dq_prefix}_{r}_{u};"
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "{label}_S_{r}:").unwrap();
+    }
+}
+
+/// Emits the high-FMA-density `D = 64, Br = 64, Bc = 64` FlashAttention-2 Backward PTX kernel
+/// with hoisted head pointers, precomputed RoPE freqs, ILP=8 zero-RAW-stall `inner_4x4`,
+/// 4-step `outer_4x4`, and 100% latency-hidden global loads (`Q`, `dO` #1, `dO` #2, `V` all prefetched!).
+fn emit_flash_attn_bwd_d64_ptx(config: FlashAttnConfig, kernel_name: &str) -> Result<String> {
+    let total_smem = config.bwd_smem_bytes();
+    debug_assert_eq!(total_smem, 49_152);
+
+    let mut out = String::with_capacity(32 * 1024);
     writeln!(out, ".version 7.8").unwrap();
     writeln!(out, ".target {}", config.arch.ptx_target()).unwrap();
     writeln!(out, ".address_size 64").unwrap();
@@ -3393,609 +4091,287 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, ") {{").unwrap();
     writeln!(out, "    .shared .align 16 .b8 smem[{total_smem}];").unwrap();
 
-    // Register declarations
     writeln!(out, "    .reg .pred %p_in, %p_loop, %p_hq_loop, %p_tmp, %p_mask;").unwrap();
-    writeln!(out, "    .reg .u32 %r_tid, %r_ty, %r_tx, %r_tx16, %r_smem, %r_soff;").unwrap();
-    writeln!(out, "    .reg .u32 %r_b, %r_hkv, %r_hq, %r_hq_end, %r_hq_cnt, %r_hkv_cnt, %r_gqa;").unwrap();
-    writeln!(out, "    .reg .u32 %r_seq_len, %r_j_blk, %r_j_start, %r_i_blk, %r_i_start, %r_num_i_blks;").unwrap();
-    writeln!(out, "    .reg .u32 %r_q_rstride, %r_o_rstride, %r_kv_rstride, %r_hidx, %r_pos_off, %r_pos;").unwrap();
-    writeln!(out, "    .reg .u32 %r_lr, %r_gr, %r_row, %r_col, %r_k, %r_tmp0, %r_tmp1;").unwrap();
-    writeln!(out, "    .reg .u32 %r_qs_row, %r_dos_row, %r_ks_c0, %r_vs_c0;").unwrap();
-    if mc == 2 {
-        writeln!(out, "    .reg .u32 %r_ks_c1, %r_vs_c1;").unwrap();
-    }
-    writeln!(out, "    .reg .u64 %rd_q_root, %rd_do_root, %rd_dq_root, %rd_lse_root, %rd_dvec_root;").unwrap();
-    writeln!(out, "    .reg .u64 %rd_q, %rd_k, %rd_v, %rd_do, %rd_lse, %rd_dvec, %rd_dq, %rd_dk, %rd_dv;").unwrap();
-    writeln!(out, "    .reg .u64 %rd_addr, %rd_tx16, %rd_tmp0, %rd_tmp1;").unwrap();
-    writeln!(out, "    .reg .f32 %f_scale, %f_rope_step, %f_pos, %f_tmp0, %f_tmp1;").unwrap();
-    writeln!(out, "    .reg .f32 %f_ld0, %f_ld1, %f_ld2, %f_ld3;").unwrap();
-    writeln!(out, "    .reg .f32 %f_a0, %f_a1, %f_a2, %f_a3;").unwrap();
-    writeln!(out, "    .reg .f32 %f_b0_0, %f_b0_1, %f_b0_2, %f_b0_3;").unwrap();
-    if mc == 2 {
-        writeln!(out, "    .reg .f32 %f_b1_0, %f_b1_1, %f_b1_2, %f_b1_3;").unwrap();
-    }
-    writeln!(out, "    .reg .f32 %f_lval, %f_dval, %f_pval, %f_dsval, %f_pval1;").unwrap();
-    if config.apply_rope {
-        writeln!(out, "    .reg .f32 %f_ang, %f_t, %f_nt, %f_sin, %f_cos, %f_r0, %f_r1, %f_nsin;").unwrap();
-        for c in 0..d_chunks {
-            writeln!(out, "    .reg .f32 %f_freq_{c}_0, %f_freq_{c}_1;").unwrap();
-        }
-    }
-    // Persistent dK, dV accumulators (8 regs each for BOTH D=64 and D=128)
-    for m in 0..mc {
-        for c in 0..d_chunks {
-            writeln!(
-                out,
-                "    .reg .f32 %f_dk_{m}_{c}_0, %f_dk_{m}_{c}_1, %f_dk_{m}_{c}_2, %f_dk_{m}_{c}_3;"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "    .reg .f32 %f_dv_{m}_{c}_0, %f_dv_{m}_{c}_1, %f_dv_{m}_{c}_2, %f_dv_{m}_{c}_3;"
-            )
-            .unwrap();
-        }
-    }
-    // Per-i-block temporary S/P, dP, and dQ_part accumulators
-    for r in 0..mr {
-        for m in 0..mc {
-            writeln!(out, "    .reg .f32 %f_s_{r}_{m}, %f_dp_{r}_{m};").unwrap();
-        }
-        for c in 0..d_chunks {
-            writeln!(
-                out,
-                "    .reg .f32 %f_dq_{r}_{c}_0, %f_dq_{r}_{c}_1, %f_dq_{r}_{c}_2, %f_dq_{r}_{c}_3;"
-            )
-            .unwrap();
-        }
-    }
-
-    // Load parameters
-    writeln!(out, "    ld.param.u64 %rd_q_root, [p_q];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_k, [p_k];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_v, [p_v];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_do_root, [p_do];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_lse_root, [p_lse];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dvec_root, [p_dvec];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dq_root, [p_dq];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dk, [p_dk];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dv, [p_dv];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_hq_cnt, [p_num_q_heads];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_hkv_cnt, [p_num_kv_heads];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_gqa, [p_gqa_ratio];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_seq_len, [p_seq_len];").unwrap();
-    writeln!(out, "    ld.param.f32 %f_scale, [p_scale];").unwrap();
-    if config.apply_rope {
-        writeln!(out, "    ld.param.f32 %f_rope_step, [p_rope_step];").unwrap();
-        writeln!(out, "    ld.param.u32 %r_pos_off, [p_pos_offset];").unwrap();
-    }
-
-    // Thread & CTA coordinates
-    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
-    writeln!(out, "    shr.u32 %r_ty, %r_tid, 4;").unwrap();
-    writeln!(out, "    and.b32 %r_tx, %r_tid, 15;").unwrap();
-    writeln!(out, "    shl.b32 %r_tx16, %r_tx, 4;").unwrap();
-    writeln!(out, "    cvt.u64.u32 %rd_tx16, %r_tx16;").unwrap();
-    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
-
-    writeln!(out, "    mov.u32 %r_j_blk, %ctaid.x;").unwrap();
-    writeln!(out, "    mul.lo.u32 %r_j_start, %r_j_blk, {bc};").unwrap();
-    writeln!(out, "    mov.u32 %r_hkv, %ctaid.y;").unwrap();
-    writeln!(out, "    mov.u32 %r_b, %ctaid.z;").unwrap();
-
-    // Advance K, V, dK, dV to (b, h_kv)
-    let d_shift = if d == 64 { 8u32 } else { 9u32 };
-    match config.layout {
-        FlashAttnLayout::Bhnd => {
-            emit_head_base_and_stride(
-                &mut out,
-                config.layout,
-                d,
-                "%r_b",
-                "%r_hkv",
-                "%r_hkv_cnt",
-                "%r_seq_len",
-                "%rd_tmp0",
-                "%r_kv_rstride",
-            );
-            writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_dk, %rd_dk, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_dv, %rd_dv, %rd_tmp0;").unwrap();
-        }
-        FlashAttnLayout::Bnhd => {
-            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
-            emit_bnhd_head_base_with_stride(
-                &mut out,
-                d,
-                "%r_b",
-                "%r_hkv",
-                "%r_seq_len",
-                "%r_kv_rstride",
-                "%rd_tmp0",
-            );
-            writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_dk, %rd_dk, %rd_tmp0;").unwrap();
-
-            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
-            emit_bnhd_head_base_with_stride(
-                &mut out,
-                d,
-                "%r_b",
-                "%r_hkv",
-                "%r_seq_len",
-                "%r_kv_rstride",
-                "%rd_tmp0",
-            );
-            writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_dv, %rd_dv, %rd_tmp0;").unwrap();
-        }
-    }
-
-    if config.apply_rope {
-        emit_precompute_rope_freqs(&mut out, d_chunks);
-    }
-
-    // Load K_j (with forward RoPE if enabled) and V_j ONCE into SMEM
-    if config.layout == FlashAttnLayout::Bnhd {
-        writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
-    }
-    emit_load_tile_to_smem(
-        &mut out,
-        "%rd_k",
-        "%r_kv_rstride",
-        "%r_j_start",
-        off_k,
-        bc,
-        kv_stride,
-        d_chunks,
-        config.apply_rope,
-        "LD_KJ",
-    );
-    if config.layout == FlashAttnLayout::Bnhd {
-        writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
-    }
-    emit_load_tile_to_smem(
-        &mut out,
-        "%rd_v",
-        "%r_kv_rstride",
-        "%r_j_start",
-        off_v,
-        bc,
-        kv_stride,
-        d_chunks,
-        false,
-        "LD_VJ",
-    );
-
-    // Precompute SMEM base offsets for S = Q @ K^T and dP = dO @ V^T
-    writeln!(out, "    mul.lo.u32 %r_tmp0, %r_ty, {};", mr * q_row_bytes).unwrap();
-    writeln!(out, "    add.u32 %r_qs_row, %r_smem, {off_q};").unwrap();
-    writeln!(out, "    add.u32 %r_qs_row, %r_qs_row, %r_tmp0;").unwrap();
-    writeln!(out, "    add.u32 %r_dos_row, %r_smem, {off_do};").unwrap();
-    writeln!(out, "    add.u32 %r_dos_row, %r_dos_row, %r_tmp0;").unwrap();
-
-    writeln!(out, "    mul.lo.u32 %r_tmp0, %r_tx, {kv_row_bytes};").unwrap();
-    writeln!(out, "    add.u32 %r_ks_c0, %r_smem, {off_k};").unwrap();
-    writeln!(out, "    add.u32 %r_ks_c0, %r_ks_c0, %r_tmp0;").unwrap();
-    writeln!(out, "    add.u32 %r_vs_c0, %r_smem, {off_v};").unwrap();
-    writeln!(out, "    add.u32 %r_vs_c0, %r_vs_c0, %r_tmp0;").unwrap();
-    if mc == 2 {
-        writeln!(out, "    add.u32 %r_ks_c1, %r_ks_c0, {};", 16 * kv_row_bytes).unwrap();
-        writeln!(out, "    add.u32 %r_vs_c1, %r_vs_c0, {};", 16 * kv_row_bytes).unwrap();
-    }
-
-    // Zero persistent dK_j, dV_j accumulators
-    for m in 0..mc {
-        for c in 0..d_chunks {
-            for j in 0..4 {
-                writeln!(out, "    mov.f32 %f_dk_{m}_{c}_{j}, 0f00000000;").unwrap();
-                writeln!(out, "    mov.f32 %f_dv_{m}_{c}_{j}, 0f00000000;").unwrap();
-            }
-        }
-    }
-
-    // num_i_blks = ceil(N / Br)
-    writeln!(out, "    add.u32 %r_tmp0, %r_seq_len, {};", br - 1).unwrap();
-    writeln!(out, "    div.u32 %r_num_i_blks, %r_tmp0, {br};").unwrap();
-
-    // Outer loop over GQA query heads: h_q in [h_kv * gqa_ratio, (h_kv + 1) * gqa_ratio)
-    writeln!(out, "    mul.lo.u32 %r_hq, %r_hkv, %r_gqa;").unwrap();
-    writeln!(out, "    add.u32 %r_hq_end, %r_hq, %r_gqa;").unwrap();
-    writeln!(out, "HQ_LOOP:").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_hq_loop, %r_hq, %r_hq_end;").unwrap();
-    writeln!(out, "    @!%p_hq_loop bra HQ_LOOP_END;").unwrap();
-
-    // Compute per-h_q base pointers for Q, dO, dQ, LSE, D_vec
-    match config.layout {
-        FlashAttnLayout::Bhnd => {
-            emit_head_base_and_stride(
-                &mut out,
-                config.layout,
-                d,
-                "%r_b",
-                "%r_hq",
-                "%r_hq_cnt",
-                "%r_seq_len",
-                "%rd_tmp0",
-                "%r_q_rstride",
-            );
-            writeln!(out, "    mov.u32 %r_o_rstride, %r_q_rstride;").unwrap();
-            writeln!(out, "    add.u64 %rd_q, %rd_q_root, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_do, %rd_do_root, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_dq, %rd_dq_root, %rd_tmp0;").unwrap();
-        }
-        FlashAttnLayout::Bnhd => {
-            writeln!(out, "    ld.param.u32 %r_q_rstride, [p_q_rstride_bytes];").unwrap();
-            emit_bnhd_head_base_with_stride(
-                &mut out,
-                d,
-                "%r_b",
-                "%r_hq",
-                "%r_seq_len",
-                "%r_q_rstride",
-                "%rd_tmp0",
-            );
-            writeln!(out, "    add.u64 %rd_q, %rd_q_root, %rd_tmp0;").unwrap();
-            writeln!(out, "    add.u64 %rd_dq, %rd_dq_root, %rd_tmp0;").unwrap();
-
-            writeln!(out, "    shl.b32 %r_o_rstride, %r_hq_cnt, {d_shift};").unwrap();
-            emit_bnhd_head_base_with_stride(
-                &mut out,
-                d,
-                "%r_b",
-                "%r_hq",
-                "%r_seq_len",
-                "%r_o_rstride",
-                "%rd_tmp0",
-            );
-            writeln!(out, "    add.u64 %rd_do, %rd_do_root, %rd_tmp0;").unwrap();
-        }
-    }
-
-    writeln!(out, "    mad.lo.u32 %r_hidx, %r_b, %r_hq_cnt, %r_hq;").unwrap();
-    writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_hidx, %r_seq_len;").unwrap();
-    writeln!(out, "    shl.b64 %rd_tmp0, %rd_tmp0, 2;").unwrap();
-    writeln!(out, "    add.u64 %rd_lse, %rd_lse_root, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_dvec, %rd_dvec_root, %rd_tmp0;").unwrap();
-
-    // Inner loop over Q-row blocks (causal skip starts at i_blk = j_blk since Br == Bc!)
-    if config.causal {
-        writeln!(out, "    mov.u32 %r_i_blk, %r_j_blk;").unwrap();
-    } else {
-        writeln!(out, "    mov.u32 %r_i_blk, 0;").unwrap();
-    }
-    writeln!(out, "I_LOOP:").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_loop, %r_i_blk, %r_num_i_blks;").unwrap();
-    writeln!(out, "    @!%p_loop bra I_LOOP_END;").unwrap();
-    writeln!(out, "    mul.lo.u32 %r_i_start, %r_i_blk, {br};").unwrap();
-
-    // Synchronize before overwriting Qs/dOs/Ls/Ds (and ensure initial Ks/Vs are visible on iter 0)
-    writeln!(out, "    bar.sync 0;").unwrap();
-
-    // Load Q_i (with forward RoPE if enabled) and dO_i
-    emit_load_tile_to_smem(
-        &mut out,
-        "%rd_q",
-        "%r_q_rstride",
-        "%r_i_start",
-        off_q,
-        br,
-        q_stride,
-        d_chunks,
-        config.apply_rope,
-        "LD_QI",
-    );
-    emit_load_tile_to_smem(
-        &mut out,
-        "%rd_do",
-        "%r_o_rstride",
-        "%r_i_start",
-        off_do,
-        br,
-        q_stride,
-        d_chunks,
-        false,
-        "LD_DOI",
-    );
-
-    // Load L_i and D_i into SMEM (first BR threads)
-    writeln!(out, "    setp.lt.u32 %p_tmp, %r_tid, {br};").unwrap();
-    writeln!(out, "    @!%p_tmp bra SKIP_LD_LD;").unwrap();
-    writeln!(out, "    add.u32 %r_gr, %r_i_start, %r_tid;").unwrap();
-    writeln!(out, "    shl.b32 %r_soff, %r_tid, 2;").unwrap();
-    writeln!(out, "    add.u32 %r_soff, %r_smem, %r_soff;").unwrap();
-    writeln!(out, "    mov.f32 %f_lval, 0f00000000;").unwrap();
-    writeln!(out, "    mov.f32 %f_dval, 0f00000000;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_in, %r_gr, %r_seq_len;").unwrap();
-    writeln!(out, "    @!%p_in bra ST_LD_SMEM;").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_addr, %r_gr, 4, %rd_lse;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %f_lval, [%rd_addr];").unwrap();
-    writeln!(out, "    mad.wide.u32 %rd_addr, %r_gr, 4, %rd_dvec;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %f_dval, [%rd_addr];").unwrap();
-    writeln!(out, "ST_LD_SMEM:").unwrap();
-    writeln!(out, "    st.shared.f32 [%r_soff+{off_l}], %f_lval;").unwrap();
-    writeln!(out, "    st.shared.f32 [%r_soff+{off_d}], %f_dval;").unwrap();
-    writeln!(out, "SKIP_LD_LD:").unwrap();
-
-    writeln!(out, "    bar.sync 0;").unwrap();
-
-    // 1. S_ij = Q_i @ K_j^T
-    for r in 0..mr {
-        for m in 0..mc {
-            writeln!(out, "    mov.f32 %f_s_{r}_{m}, 0f00000000;").unwrap();
-        }
-    }
-    writeln!(out, "    mov.u32 %r_k, 0;").unwrap();
-    writeln!(out, "BWD_S_LOOP:").unwrap();
-    writeln!(out, "    add.u32 %r_tmp0, %r_ks_c0, %r_k;").unwrap();
-    writeln!(out, "    ld.shared.v4.f32 {{%f_b0_0, %f_b0_1, %f_b0_2, %f_b0_3}}, [%r_tmp0];").unwrap();
-    if mc == 2 {
-        writeln!(out, "    add.u32 %r_tmp1, %r_ks_c1, %r_k;").unwrap();
-        writeln!(out, "    ld.shared.v4.f32 {{%f_b1_0, %f_b1_1, %f_b1_2, %f_b1_3}}, [%r_tmp1];").unwrap();
-    }
-    writeln!(out, "    add.u32 %r_soff, %r_qs_row, %r_k;").unwrap();
-    for r in 0..mr {
-        let roff = r * q_row_bytes;
-        if roff == 0 {
-            writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff];").unwrap();
-        } else {
-            writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff+{roff}];").unwrap();
-        }
-        for u in 0..4 {
-            writeln!(out, "    fma.rn.f32 %f_s_{r}_0, %f_a{u}, %f_b0_{u}, %f_s_{r}_0;").unwrap();
-            if mc == 2 {
-                writeln!(out, "    fma.rn.f32 %f_s_{r}_1, %f_a{u}, %f_b1_{u}, %f_s_{r}_1;").unwrap();
-            }
-        }
-    }
-    writeln!(out, "    add.u32 %r_k, %r_k, 16;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_tmp, %r_k, {};", d * 4).unwrap();
-    writeln!(out, "    @%p_tmp bra BWD_S_LOOP;").unwrap();
-
-    // Compute P_ij = masked ? 0.0 : exp(S_ij * scale - L_i) -> keep in %f_s_{r}_{m} & store to Ps
-    for r in 0..mr {
-        writeln!(out, "    mad.lo.u32 %r_lr, %r_ty, {mr}, {r};").unwrap();
-        writeln!(out, "    add.u32 %r_row, %r_i_start, %r_lr;").unwrap();
-        writeln!(out, "    shl.b32 %r_tmp0, %r_lr, 2;").unwrap();
-        writeln!(out, "    add.u32 %r_tmp0, %r_smem, %r_tmp0;").unwrap();
-        writeln!(out, "    ld.shared.f32 %f_lval, [%r_tmp0+{off_l}];").unwrap();
-
-        writeln!(out, "    mad.lo.u32 %r_soff, %r_lr, {p_row_bytes}, %r_smem;").unwrap();
-        writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 2;").unwrap();
-        writeln!(out, "    add.u32 %r_soff, %r_soff, %r_tmp0;").unwrap();
-
-        for m in 0..mc {
-            let col_off = m * 16;
-            writeln!(out, "    add.u32 %r_col, %r_j_start, %r_tx;").unwrap();
-            if col_off > 0 {
-                writeln!(out, "    add.u32 %r_col, %r_col, {col_off};").unwrap();
-            }
-            writeln!(out, "    setp.ge.u32 %p_mask, %r_row, %r_seq_len;").unwrap();
-            writeln!(out, "    setp.ge.u32 %p_tmp, %r_col, %r_seq_len;").unwrap();
-            writeln!(out, "    or.pred %p_mask, %p_mask, %p_tmp;").unwrap();
-            if config.causal {
-                writeln!(out, "    setp.gt.u32 %p_tmp, %r_col, %r_row;").unwrap();
-                writeln!(out, "    or.pred %p_mask, %p_mask, %p_tmp;").unwrap();
-            }
-            writeln!(out, "    mul.rn.f32 %f_tmp0, %f_s_{r}_{m}, %f_scale;").unwrap();
-            writeln!(out, "    sub.rn.f32 %f_tmp0, %f_tmp0, %f_lval;").unwrap();
-            writeln!(out, "    mul.rn.f32 %f_tmp0, %f_tmp0, {log2e_hex};").unwrap();
-            writeln!(out, "    ex2.approx.f32 %f_s_{r}_{m}, %f_tmp0;").unwrap();
-            writeln!(out, "    selp.f32 %f_s_{r}_{m}, 0f00000000, %f_s_{r}_{m}, %p_mask;").unwrap();
-            writeln!(
-                out,
-                "    st.shared.f32 [%r_soff+{}], %f_s_{r}_{m};",
-                off_p + col_off * 4
-            )
-            .unwrap();
-        }
-    }
-
-    // 2. dP_ij = dO_i @ V_j^T
-    for r in 0..mr {
-        for m in 0..mc {
-            writeln!(out, "    mov.f32 %f_dp_{r}_{m}, 0f00000000;").unwrap();
-        }
-    }
-    writeln!(out, "    mov.u32 %r_k, 0;").unwrap();
-    writeln!(out, "BWD_DP_LOOP:").unwrap();
-    writeln!(out, "    add.u32 %r_tmp0, %r_vs_c0, %r_k;").unwrap();
-    writeln!(out, "    ld.shared.v4.f32 {{%f_b0_0, %f_b0_1, %f_b0_2, %f_b0_3}}, [%r_tmp0];").unwrap();
-    if mc == 2 {
-        writeln!(out, "    add.u32 %r_tmp1, %r_vs_c1, %r_k;").unwrap();
-        writeln!(out, "    ld.shared.v4.f32 {{%f_b1_0, %f_b1_1, %f_b1_2, %f_b1_3}}, [%r_tmp1];").unwrap();
-    }
-    writeln!(out, "    add.u32 %r_soff, %r_dos_row, %r_k;").unwrap();
-    for r in 0..mr {
-        let roff = r * q_row_bytes;
-        if roff == 0 {
-            writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff];").unwrap();
-        } else {
-            writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff+{roff}];").unwrap();
-        }
-        for u in 0..4 {
-            writeln!(out, "    fma.rn.f32 %f_dp_{r}_0, %f_a{u}, %f_b0_{u}, %f_dp_{r}_0;").unwrap();
-            if mc == 2 {
-                writeln!(out, "    fma.rn.f32 %f_dp_{r}_1, %f_a{u}, %f_b1_{u}, %f_dp_{r}_1;").unwrap();
-            }
-        }
-    }
-    writeln!(out, "    add.u32 %r_k, %r_k, 16;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_tmp, %r_k, {};", d * 4).unwrap();
-    writeln!(out, "    @%p_tmp bra BWD_DP_LOOP;").unwrap();
-
-    // Compute dS_ij = P_ij * (dP_ij - D_i) * scale -> store to dSs
-    for r in 0..mr {
-        writeln!(out, "    mad.lo.u32 %r_lr, %r_ty, {mr}, {r};").unwrap();
-        writeln!(out, "    shl.b32 %r_tmp0, %r_lr, 2;").unwrap();
-        writeln!(out, "    add.u32 %r_tmp0, %r_smem, %r_tmp0;").unwrap();
-        writeln!(out, "    ld.shared.f32 %f_dval, [%r_tmp0+{off_d}];").unwrap();
-
-        writeln!(out, "    mad.lo.u32 %r_soff, %r_lr, {p_row_bytes}, %r_smem;").unwrap();
-        writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 2;").unwrap();
-        writeln!(out, "    add.u32 %r_soff, %r_soff, %r_tmp0;").unwrap();
-
-        for m in 0..mc {
-            let col_off = m * 16;
-            writeln!(out, "    sub.rn.f32 %f_tmp0, %f_dp_{r}_{m}, %f_dval;").unwrap();
-            writeln!(out, "    mul.rn.f32 %f_tmp0, %f_s_{r}_{m}, %f_tmp0;").unwrap();
-            writeln!(out, "    mul.rn.f32 %f_dsval, %f_tmp0, %f_scale;").unwrap();
-            writeln!(
-                out,
-                "    st.shared.f32 [%r_soff+{}], %f_dsval;",
-                off_ds + col_off * 4
-            )
-            .unwrap();
-        }
-    }
-
-    writeln!(out, "    bar.sync 0;").unwrap();
-
-    // 3. dV_j += P_ij^T @ dO_i  (thread owns rows ty*MC + m, cols c*64 + tx*4..+3)
-    writeln!(out, "    mov.u32 %r_k, 0;").unwrap();
-    writeln!(out, "BWD_DV_LOOP:").unwrap();
-    // Load P[r_k][ty*MC .. +MC]
-    writeln!(out, "    mad.lo.u32 %r_tmp0, %r_k, {p_row_bytes}, %r_smem;").unwrap();
-    writeln!(out, "    mad.lo.u32 %r_tmp0, %r_ty, {}, %r_tmp0;", mc * 4).unwrap();
-    if mc == 2 {
-        writeln!(out, "    ld.shared.v2.f32 {{%f_pval, %f_pval1}}, [%r_tmp0+{off_p}];").unwrap();
-    } else {
-        writeln!(out, "    ld.shared.f32 %f_pval, [%r_tmp0+{off_p}];").unwrap();
-    }
-    writeln!(out, "    mad.lo.u32 %r_soff, %r_k, {q_row_bytes}, %r_smem;").unwrap();
-    writeln!(out, "    add.u32 %r_soff, %r_soff, %r_tx16;").unwrap();
-    for c in 0..d_chunks {
-        let off = off_do + c * 256;
-        writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff+{off}];").unwrap();
-        for u in 0..4 {
-            writeln!(out, "    fma.rn.f32 %f_dv_0_{c}_{u}, %f_pval, %f_a{u}, %f_dv_0_{c}_{u};").unwrap();
-            if mc == 2 {
-                writeln!(out, "    fma.rn.f32 %f_dv_1_{c}_{u}, %f_pval1, %f_a{u}, %f_dv_1_{c}_{u};").unwrap();
-            }
-        }
-    }
-    writeln!(out, "    add.u32 %r_k, %r_k, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_tmp, %r_k, {br};").unwrap();
-    writeln!(out, "    @%p_tmp bra BWD_DV_LOOP;").unwrap();
-
-    // 4. dK_j += dS_ij^T @ Q_i
-    writeln!(out, "    mov.u32 %r_k, 0;").unwrap();
-    writeln!(out, "BWD_DK_LOOP:").unwrap();
-    writeln!(out, "    mad.lo.u32 %r_tmp0, %r_k, {p_row_bytes}, %r_smem;").unwrap();
-    writeln!(out, "    mad.lo.u32 %r_tmp0, %r_ty, {}, %r_tmp0;", mc * 4).unwrap();
-    if mc == 2 {
-        writeln!(out, "    ld.shared.v2.f32 {{%f_pval, %f_pval1}}, [%r_tmp0+{off_ds}];").unwrap();
-    } else {
-        writeln!(out, "    ld.shared.f32 %f_pval, [%r_tmp0+{off_ds}];").unwrap();
-    }
-    writeln!(out, "    mad.lo.u32 %r_soff, %r_k, {q_row_bytes}, %r_smem;").unwrap();
-    writeln!(out, "    add.u32 %r_soff, %r_soff, %r_tx16;").unwrap();
-    for c in 0..d_chunks {
-        let off = off_q + c * 256;
-        writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff+{off}];").unwrap();
-        for u in 0..4 {
-            writeln!(out, "    fma.rn.f32 %f_dk_0_{c}_{u}, %f_pval, %f_a{u}, %f_dk_0_{c}_{u};").unwrap();
-            if mc == 2 {
-                writeln!(out, "    fma.rn.f32 %f_dk_1_{c}_{u}, %f_pval1, %f_a{u}, %f_dk_1_{c}_{u};").unwrap();
-            }
-        }
-    }
-    writeln!(out, "    add.u32 %r_k, %r_k, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_tmp, %r_k, {br};").unwrap();
-    writeln!(out, "    @%p_tmp bra BWD_DK_LOOP;").unwrap();
-
-    // 5. dQ_part = dS_ij @ K_j (with inverse RoPE if enabled) -> red.global.add.f32 into dQ
-    for r in 0..mr {
-        for c in 0..d_chunks {
-            for j in 0..4 {
-                writeln!(out, "    mov.f32 %f_dq_{r}_{c}_{j}, 0f00000000;").unwrap();
-            }
-        }
-    }
-    writeln!(out, "    mov.u32 %r_k, 0;").unwrap();
-    writeln!(out, "BWD_DQ_LOOP:").unwrap();
-    writeln!(out, "    mul.lo.u32 %r_tmp0, %r_ty, {};", mr * p_row_bytes).unwrap();
-    writeln!(out, "    add.u32 %r_tmp0, %r_smem, %r_tmp0;").unwrap();
-    writeln!(out, "    shl.b32 %r_tmp1, %r_k, 2;").unwrap();
-    writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, %r_tmp1;").unwrap();
-    writeln!(out, "    ld.shared.f32 %f_pval, [%r_tmp0+{off_ds}];").unwrap();
-    if mr == 2 {
+    writeln!(
+        out,
+        "    .reg .u32 %r_ty, %r_tx, %r_smem, %r_hq, %r_i_blk, %r_i_nxt, %r_step, %r_num_i;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_q_str, %r_o_str, %r_v_str, %r_stride;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_gr, %r_row, %r_col, %r_pos, %r_k, %r_a_base, %r_b_base, %r_aptr, %r_bptr, %r_tmp0, %r_tmp1;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_q, %rd_v, %rd_do, %rd_dq, %rd_ld_off, %rd_base, %rd_addr, %rd_tmp0, %rd_tmp1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .f32 %f_pos, %f_tmp0, %f_tmp1;").unwrap();
+    writeln!(out, "    .reg .f32 %f_qa0, %f_qa1, %f_qa2, %f_qa3;").unwrap();
+    writeln!(out, "    .reg .f32 %f_qb0, %f_qb1, %f_qb2, %f_qb3;").unwrap();
+    for c in 0..4u32 {
         writeln!(
             out,
-            "    ld.shared.f32 %f_pval1, [%r_tmp0+{}];",
-            off_ds + p_row_bytes
+            "    .reg .f32 %f_b_{c}_0, %f_b_{c}_1, %f_b_{c}_2, %f_b_{c}_3;"
         )
         .unwrap();
     }
-    writeln!(out, "    mad.lo.u32 %r_soff, %r_k, {kv_row_bytes}, %r_smem;").unwrap();
-    writeln!(out, "    add.u32 %r_soff, %r_soff, %r_tx16;").unwrap();
-    for c in 0..d_chunks {
-        let off = off_k + c * 256;
-        if off == 0 {
-            writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff];").unwrap();
-        } else {
-            writeln!(out, "    ld.shared.v4.f32 {{%f_a0, %f_a1, %f_a2, %f_a3}}, [%r_soff+{off}];").unwrap();
-        }
-        for u in 0..4 {
-            writeln!(out, "    fma.rn.f32 %f_dq_0_{c}_{u}, %f_pval, %f_a{u}, %f_dq_0_{c}_{u};").unwrap();
-            if mr == 2 {
-                writeln!(out, "    fma.rn.f32 %f_dq_1_{c}_{u}, %f_pval1, %f_a{u}, %f_dq_1_{c}_{u};").unwrap();
-            }
-        }
+    if config.apply_rope {
+        writeln!(
+            out,
+            "    .reg .f32 %f_ang, %f_t, %f_nt, %f_sin, %f_cos, %f_r0, %f_r1, %f_nsin, %f_freq_0, %f_freq_1;"
+        )
+        .unwrap();
     }
-    writeln!(out, "    add.u32 %r_k, %r_k, 1;").unwrap();
-    writeln!(out, "    setp.lt.u32 %p_tmp, %r_k, {bc};").unwrap();
-    writeln!(out, "    @%p_tmp bra BWD_DQ_LOOP;").unwrap();
-
-    // Inverse RoPE on dQ_part (if apply_rope) + atomic add into global dQ
-    for r in 0..mr {
-        writeln!(out, "    mad.lo.u32 %r_row, %r_ty, {mr}, %r_i_start;").unwrap();
-        if r > 0 {
-            writeln!(out, "    add.u32 %r_row, %r_row, {r};").unwrap();
-        }
-        writeln!(out, "    setp.lt.u32 %p_in, %r_row, %r_seq_len;").unwrap();
-        writeln!(out, "    @!%p_in bra SKIP_DQ_{r};").unwrap();
-
-        if config.apply_rope {
-            writeln!(out, "    add.u32 %r_pos, %r_row, %r_pos_off;").unwrap();
-            writeln!(out, "    cvt.rn.f32.u32 %f_pos, %r_pos;").unwrap();
-            for c in 0..d_chunks {
-                emit_rope_pair(
-                    &mut out,
-                    &format!("%f_dq_{r}_{c}_0"),
-                    &format!("%f_dq_{r}_{c}_1"),
-                    "%f_pos",
-                    &format!("%f_freq_{c}_0"),
-                    true,
-                );
-                emit_rope_pair(
-                    &mut out,
-                    &format!("%f_dq_{r}_{c}_2"),
-                    &format!("%f_dq_{r}_{c}_3"),
-                    "%f_pos",
-                    &format!("%f_freq_{c}_1"),
-                    true,
-                );
-            }
-        }
-
-        writeln!(out, "    mad.wide.u32 %rd_addr, %r_row, %r_q_rstride, %rd_dq;").unwrap();
-        writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tx16;").unwrap();
-        for c in 0..d_chunks {
-            for u in 0..4u32 {
-                let off = c * 256 + u * 4;
-                if off == 0 {
-                    writeln!(out, "    red.global.add.f32 [%rd_addr], %f_dq_{r}_{c}_{u};").unwrap();
-                } else {
-                    writeln!(out, "    red.global.add.f32 [%rd_addr+{off}], %f_dq_{r}_{c}_{u};").unwrap();
-                }
-            }
-        }
-        writeln!(out, "SKIP_DQ_{r}:").unwrap();
+    for r in 0..4u32 {
+        writeln!(out, "    .reg .f32 %f_dk_{r}_0, %f_dk_{r}_1, %f_dk_{r}_2, %f_dk_{r}_3;").unwrap();
+        writeln!(out, "    .reg .f32 %f_dv_{r}_0, %f_dv_{r}_1, %f_dv_{r}_2, %f_dv_{r}_3;").unwrap();
+        writeln!(out, "    .reg .f32 %f_p_{r}_0, %f_p_{r}_1, %f_p_{r}_2, %f_p_{r}_3;").unwrap();
+        writeln!(out, "    .reg .f32 %f_ds_{r}_0, %f_ds_{r}_1, %f_ds_{r}_2, %f_ds_{r}_3;").unwrap();
     }
 
-    writeln!(out, "    add.u32 %r_i_blk, %r_i_blk, 1;").unwrap();
+    writeln!(out, "    mov.u32 %r_tmp0, %tid.x;").unwrap();
+    writeln!(out, "    shr.u32 %r_ty, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    and.b32 %r_tx, %r_tmp0, 15;").unwrap();
+    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp0, [p_seq_len];").unwrap();
+    writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, 63;").unwrap();
+    writeln!(out, "    shr.u32 %r_num_i, %r_tmp0, 6;").unwrap();
+
+    if config.apply_rope {
+        emit_bwd_rope_freqs(&mut out, None);
+    }
+
+    // Load K_j (with RoPE + pre-scale by scale*LOG2E) ONCE into Slot0 (0..16KB)
+    emit_bwd_load_64x64_to_regs(
+        &mut out,
+        config.layout,
+        64,
+        "p_k",
+        Some("p_k_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%ctaid.x",
+        None,
+        "%f_b",
+        "LD_KJ",
+    );
+    emit_bwd_store_64x64_from_regs(
+        &mut out,
+        "%f_b",
+        BWD_SLOT0,
+        config.apply_rope,
+        false,
+        "%ctaid.x",
+        None,
+        true,
+    );
+
+    // Hoist %rd_v (already + tx*16) and %r_v_str; prefetch V_j into %f_p[4][4]
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        64,
+        "p_v",
+        Some("p_v_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%rd_v",
+        "%r_v_str",
+    );
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp1;").unwrap();
+    emit_bwd_load_64x64_from_ptr(&mut out, "%rd_v", "%r_v_str", "%ctaid.x", "%f_p", "PREF_VJ0");
+
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_dk_{r}_{c}, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %f_dv_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+
+    writeln!(out, "    mov.u32 %r_tmp0, %ctaid.y;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_gqa_ratio];").unwrap();
+    writeln!(out, "    mul.lo.u32 %r_hq, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "HQ_LOOP:").unwrap();
+    writeln!(out, "    mov.u32 %r_tmp0, %ctaid.y;").unwrap();
+    writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, 1;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_gqa_ratio];").unwrap();
+    writeln!(out, "    mul.lo.u32 %r_tmp0, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_hq_loop, %r_hq, %r_tmp0;").unwrap();
+    writeln!(out, "    @!%p_hq_loop bra HQ_LOOP_END;").unwrap();
+
+    // Hoist per-hq pointers (%rd_q, %rd_do, %rd_dq already + tx*16) and %rd_ld_off
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        64,
+        "p_q",
+        Some("p_q_rstride_bytes"),
+        "%r_hq",
+        "p_num_q_heads",
+        "%rd_q",
+        "%r_q_str",
+    );
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        64,
+        "p_do",
+        None,
+        "%r_hq",
+        "p_num_q_heads",
+        "%rd_do",
+        "%r_o_str",
+    );
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        64,
+        "p_dq",
+        Some("p_q_rstride_bytes"),
+        "%r_hq",
+        "p_num_q_heads",
+        "%rd_dq",
+        "%r_stride",
+    );
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_q, %rd_q, %rd_tmp1;").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_tmp1;").unwrap();
+    writeln!(out, "    add.u64 %rd_dq, %rd_dq, %rd_tmp1;").unwrap();
+    writeln!(out, "    mov.u32 %r_tmp0, %ctaid.z;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_num_q_heads];").unwrap();
+    writeln!(out, "    mad.lo.u32 %r_tmp0, %r_tmp0, %r_tmp1, %r_hq;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_ld_off, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "    shl.b64 %rd_ld_off, %rd_ld_off, 2;").unwrap();
+
+    // Prefetch first dO_{j_blk} into %f_ds before entering I_LOOP!
+    writeln!(out, "    mov.u32 %r_i_blk, %ctaid.x;").unwrap();
+    emit_bwd_load_64x64_from_ptr(&mut out, "%rd_do", "%r_o_str", "%r_i_blk", "%f_ds", "PREF_DO0");
+    if !config.causal {
+        writeln!(out, "    mov.u32 %r_step, 0;").unwrap();
+    }
+    writeln!(out, "I_LOOP:").unwrap();
+    if config.causal {
+        writeln!(out, "    setp.lt.u32 %p_loop, %r_i_blk, %r_num_i;").unwrap();
+    } else {
+        writeln!(out, "    setp.lt.u32 %p_loop, %r_step, %r_num_i;").unwrap();
+    }
+    writeln!(out, "    @!%p_loop bra I_LOOP_END;").unwrap();
+
+    // Step 1: Commit prefetched V_j (%f_p) -> Slot1 AND prefetched dO_i (%f_ds) -> Slot2 (0 global loads!)
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_p", BWD_SLOT1, false, false, "%ctaid.x", None, false);
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_ds", BWD_SLOT2, false, false, "%r_i_blk", None, false);
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Step 2: Prefetch Q_i into dead %f_p overlapped behind M2: dP = dO_i @ V_j^T
+    emit_bwd_load_64x64_from_ptr(&mut out, "%rd_q", "%r_q_str", "%r_i_blk", "%f_p", "PREF_QI");
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_ds_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    emit_bwd_inner_4x4(&mut out, BWD_SLOT2, BWD_SLOT1, "%f_ds", "BWD64_M2");
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Step 3: Commit prefetched Q_i (%f_p, with RoPE) -> Slot1
+    emit_bwd_store_64x64_from_regs(
+        &mut out,
+        "%f_p",
+        BWD_SLOT1,
+        config.apply_rope,
+        false,
+        "%r_i_blk",
+        None,
+        false,
+    );
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Step 4: M1: S_log2 = Q_i @ K_scaled^T -> %f_p[4][4]
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_p_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    emit_bwd_inner_4x4(&mut out, BWD_SLOT1, BWD_SLOT0, "%f_p", "BWD64_M1");
+
+    // Step 5: P = ex2(S_log2 - L*LOG2E), dS_raw = P * (dP - D)
+    emit_bwd_s_to_p(&mut out, "%f_p", Some("%rd_ld_off"), config.causal, "BWD64_P");
+    emit_bwd_load_d_vec(&mut out, Some("%rd_ld_off"), "%f_qa", "BWD64_D");
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    sub.rn.f32 %f_tmp0, %f_ds_{r}_{c}, %f_qa{r};").unwrap();
+            writeln!(out, "    mul.rn.f32 %f_ds_{r}_{c}, %f_p_{r}_{c}, %f_tmp0;").unwrap();
+        }
+    }
+
+    // Step 6: Store dS_raw -> Slot2 and run M4: dK_raw += dS_raw^T @ Q_i
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_ds", BWD_SLOT2, false, false, "%r_i_blk", None, false);
+    writeln!(out, "    bar.sync 0;").unwrap();
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT2, BWD_SLOT1, "%f_dk", "BWD64_M4");
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Step 7: Store dS_T -> Slot1 and P -> Slot2
+    emit_bwd_store_64x64_transposed_from_regs(&mut out, "%f_ds", BWD_SLOT1);
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_p", BWD_SLOT2, false, false, "%r_i_blk", None, false);
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Step 8: Prefetch dO_i into dead %f_ds overlapped behind M5: dQ_scaled = dS_T^T @ K_scaled
+    emit_bwd_load_64x64_from_ptr(&mut out, "%rd_do", "%r_o_str", "%r_i_blk", "%f_ds", "PREF_DOI2");
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_p_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT1, BWD_SLOT0, "%f_p", "BWD64_M5");
+    emit_bwd_flush_dq_4x4(
+        &mut out,
+        Some(("%rd_dq", "%r_q_str")),
+        config.layout,
+        64,
+        "%f_p",
+        None,
+        config.apply_rope,
+        false,
+        "BWD64_DQ",
+    );
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Step 9: Commit prefetched dO_i (%f_ds) -> Slot1
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_ds", BWD_SLOT1, false, false, "%r_i_blk", None, false);
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Step 10: Prefetch BOTH V_j (%f_p) AND next dO_{i_nxt} (%f_ds) overlapped behind M3!
+    emit_bwd_load_64x64_from_ptr(&mut out, "%rd_v", "%r_v_str", "%ctaid.x", "%f_p", "PREF_VJ_NXT");
+    writeln!(out, "    add.u32 %r_i_nxt, %r_i_blk, 1;").unwrap();
+    if config.causal {
+        writeln!(out, "    setp.lt.u32 %p_tmp, %r_i_nxt, %r_num_i;").unwrap();
+    } else {
+        writeln!(out, "    setp.ge.u32 %p_tmp, %r_i_nxt, %r_num_i;").unwrap();
+        writeln!(out, "    selp.u32 %r_i_nxt, 0, %r_i_nxt, %p_tmp;").unwrap();
+        writeln!(out, "    add.u32 %r_tmp0, %r_step, 1;").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_tmp, %r_tmp0, %r_num_i;").unwrap();
+    }
+    writeln!(out, "    @!%p_tmp bra SKIP_PREF_DO_NXT;").unwrap();
+    emit_bwd_load_64x64_from_ptr(&mut out, "%rd_do", "%r_o_str", "%r_i_nxt", "%f_ds", "PREF_DO_NXT");
+    writeln!(out, "SKIP_PREF_DO_NXT:").unwrap();
+
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT2, BWD_SLOT1, "%f_dv", "BWD64_M3");
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_i_blk, %r_i_nxt;").unwrap();
+    if !config.causal {
+        writeln!(out, "    add.u32 %r_step, %r_step, 1;").unwrap();
+    }
     writeln!(out, "    bra I_LOOP;").unwrap();
     writeln!(out, "I_LOOP_END:").unwrap();
 
@@ -4003,87 +4379,596 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    bra HQ_LOOP;").unwrap();
     writeln!(out, "HQ_LOOP_END:").unwrap();
 
-    // Epilogue: inverse RoPE on dK_j (if apply_rope), then coalesced v4 store of dK_j and dV_j
-    for m in 0..mc {
-        writeln!(out, "    mad.lo.u32 %r_col, %r_ty, {mc}, %r_j_start;").unwrap();
+    // Epilogue
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        64,
+        "p_dk",
+        Some("p_k_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%rd_base",
+        "%r_stride",
+    );
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_base, %rd_base, %rd_tmp1;").unwrap();
+    writeln!(out, "    ld.param.f32 %f_tmp1, [p_scale];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    if config.apply_rope {
+        writeln!(out, "    ld.param.u32 %r_b_base, [p_pos_offset];").unwrap();
+    }
+    writeln!(out, "    mov.u32 %r_col, %ctaid.x;").unwrap();
+    writeln!(out, "    shl.b32 %r_col, %r_col, 6;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_col, %r_col, %r_tmp0;").unwrap();
+    for m in 0..4u32 {
         if m > 0 {
-            writeln!(out, "    add.u32 %r_col, %r_col, {m};").unwrap();
+            writeln!(out, "    add.u32 %r_col, %r_col, 1;").unwrap();
         }
-        writeln!(out, "    setp.lt.u32 %p_in, %r_col, %r_seq_len;").unwrap();
-        writeln!(out, "    @!%p_in bra SKIP_DKV_{m};").unwrap();
-
+        writeln!(out, "    setp.lt.u32 %p_in, %r_col, %r_tmp1;").unwrap();
+        writeln!(out, "    @!%p_in bra SKIP_DK64_{m};").unwrap();
+        for u in 0..4u32 {
+            writeln!(out, "    mul.rn.f32 %f_dk_{m}_{u}, %f_dk_{m}_{u}, %f_tmp1;").unwrap();
+        }
         if config.apply_rope {
-            writeln!(out, "    add.u32 %r_pos, %r_col, %r_pos_off;").unwrap();
+            writeln!(out, "    add.u32 %r_pos, %r_col, %r_b_base;").unwrap();
             writeln!(out, "    cvt.rn.f32.u32 %f_pos, %r_pos;").unwrap();
-            for c in 0..d_chunks {
-                emit_rope_pair(
-                    &mut out,
-                    &format!("%f_dk_{m}_{c}_0"),
-                    &format!("%f_dk_{m}_{c}_1"),
-                    "%f_pos",
-                    &format!("%f_freq_{c}_0"),
-                    true,
-                );
-                emit_rope_pair(
-                    &mut out,
-                    &format!("%f_dk_{m}_{c}_2"),
-                    &format!("%f_dk_{m}_{c}_3"),
-                    "%f_pos",
-                    &format!("%f_freq_{c}_1"),
-                    true,
-                );
-            }
+            emit_rope_pair(
+                &mut out,
+                &format!("%f_dk_{m}_0"),
+                &format!("%f_dk_{m}_1"),
+                "%f_pos",
+                "%f_freq_0",
+                true,
+            );
+            emit_rope_pair(
+                &mut out,
+                &format!("%f_dk_{m}_2"),
+                &format!("%f_dk_{m}_3"),
+                "%f_pos",
+                "%f_freq_1",
+                true,
+            );
         }
+        writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_stride, %rd_base;").unwrap();
+        writeln!(
+            out,
+            "    st.global.v4.f32 [%rd_addr], {{%f_dk_{m}_0, %f_dk_{m}_1, %f_dk_{m}_2, %f_dk_{m}_3}};"
+        )
+        .unwrap();
+        writeln!(out, "SKIP_DK64_{m}:").unwrap();
+    }
 
-        if config.layout == FlashAttnLayout::Bnhd {
-            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        64,
+        "p_dv",
+        Some("p_v_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%rd_base",
+        "%r_stride",
+    );
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_base, %rd_base, %rd_tmp1;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    mov.u32 %r_col, %ctaid.x;").unwrap();
+    writeln!(out, "    shl.b32 %r_col, %r_col, 6;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_col, %r_col, %r_tmp0;").unwrap();
+    for m in 0..4u32 {
+        if m > 0 {
+            writeln!(out, "    add.u32 %r_col, %r_col, 1;").unwrap();
         }
-        writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_kv_rstride, %rd_dk;").unwrap();
-        writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tx16;").unwrap();
-        for c in 0..d_chunks {
-            let off = c * 256;
-            if off == 0 {
-                writeln!(
-                    out,
-                    "    st.global.v4.f32 [%rd_addr], {{%f_dk_{m}_{c}_0, %f_dk_{m}_{c}_1, %f_dk_{m}_{c}_2, %f_dk_{m}_{c}_3}};"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "    st.global.v4.f32 [%rd_addr+{off}], {{%f_dk_{m}_{c}_0, %f_dk_{m}_{c}_1, %f_dk_{m}_{c}_2, %f_dk_{m}_{c}_3}};"
-                )
-                .unwrap();
-            }
-        }
-
-        if config.layout == FlashAttnLayout::Bnhd {
-            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
-        }
-        writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_kv_rstride, %rd_dv;").unwrap();
-        writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tx16;").unwrap();
-        for c in 0..d_chunks {
-            let off = c * 256;
-            if off == 0 {
-                writeln!(
-                    out,
-                    "    st.global.v4.f32 [%rd_addr], {{%f_dv_{m}_{c}_0, %f_dv_{m}_{c}_1, %f_dv_{m}_{c}_2, %f_dv_{m}_{c}_3}};"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "    st.global.v4.f32 [%rd_addr+{off}], {{%f_dv_{m}_{c}_0, %f_dv_{m}_{c}_1, %f_dv_{m}_{c}_2, %f_dv_{m}_{c}_3}};"
-                )
-                .unwrap();
-            }
-        }
-        writeln!(out, "SKIP_DKV_{m}:").unwrap();
+        writeln!(out, "    setp.lt.u32 %p_in, %r_col, %r_tmp1;").unwrap();
+        writeln!(out, "    @!%p_in bra SKIP_DV64_{m};").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_stride, %rd_base;").unwrap();
+        writeln!(
+            out,
+            "    st.global.v4.f32 [%rd_addr], {{%f_dv_{m}_0, %f_dv_{m}_1, %f_dv_{m}_2, %f_dv_{m}_3}};"
+        )
+        .unwrap();
+        writeln!(out, "SKIP_DV64_{m}:").unwrap();
     }
 
     writeln!(out, "    ret;").unwrap();
     writeln!(out, "}}").unwrap();
     Ok(out)
+}
+
+/// Emits the high-FMA-density `D = 128, Br = 64, Bc = 64` FlashAttention-2 Backward PTX kernel
+/// with ILP=8 zero-RAW-stall `inner_4x4`, 4-step `outer_4x4`, rolled `h=0,1` loaders (`<= 127` regs).
+fn emit_flash_attn_bwd_d128_ptx(config: FlashAttnConfig, kernel_name: &str) -> Result<String> {
+    let total_smem = config.bwd_smem_bytes();
+    debug_assert_eq!(total_smem, 49_152);
+
+    let mut out = String::with_capacity(32 * 1024);
+    writeln!(out, ".version 7.8").unwrap();
+    writeln!(out, ".target {}", config.arch.ptx_target()).unwrap();
+    writeln!(out, ".address_size 64").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, ".visible .entry {kernel_name}(").unwrap();
+    writeln!(out, "    .param .u64 p_q,").unwrap();
+    writeln!(out, "    .param .u64 p_k,").unwrap();
+    writeln!(out, "    .param .u64 p_v,").unwrap();
+    writeln!(out, "    .param .u64 p_do,").unwrap();
+    writeln!(out, "    .param .u64 p_lse,").unwrap();
+    writeln!(out, "    .param .u64 p_dvec,").unwrap();
+    writeln!(out, "    .param .u64 p_dq,").unwrap();
+    writeln!(out, "    .param .u64 p_dk,").unwrap();
+    writeln!(out, "    .param .u64 p_dv,").unwrap();
+    writeln!(out, "    .param .u32 p_num_q_heads,").unwrap();
+    writeln!(out, "    .param .u32 p_num_kv_heads,").unwrap();
+    writeln!(out, "    .param .u32 p_gqa_ratio,").unwrap();
+    writeln!(out, "    .param .u32 p_seq_len,").unwrap();
+    writeln!(out, "    .param .f32 p_scale,").unwrap();
+    writeln!(out, "    .param .f32 p_rope_step,").unwrap();
+    writeln!(out, "    .param .u32 p_pos_offset,").unwrap();
+    writeln!(out, "    .param .u32 p_q_rstride_bytes,").unwrap();
+    writeln!(out, "    .param .u32 p_k_rstride_bytes,").unwrap();
+    writeln!(out, "    .param .u32 p_v_rstride_bytes").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(out, "    .shared .align 16 .b8 smem[{total_smem}];").unwrap();
+
+    writeln!(
+        out,
+        "    .reg .pred %p_in, %p_loop, %p_hq_loop, %p_tmp, %p_mask, %p_h0;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_ty, %r_tx, %r_smem, %r_hq, %r_i_blk, %r_step, %r_h;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_gr, %r_row, %r_col, %r_pos, %r_stride, %r_k, %r_a_base, %r_b_base, %r_aptr, %r_bptr, %r_tmp0, %r_tmp1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .u64 %rd_base, %rd_addr, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    .reg .f32 %f_pos, %f_tmp0, %f_tmp1;").unwrap();
+    writeln!(out, "    .reg .f32 %f_qa0, %f_qa1, %f_qa2, %f_qa3;").unwrap();
+    writeln!(out, "    .reg .f32 %f_qb0, %f_qb1, %f_qb2, %f_qb3;").unwrap();
+    for c in 0..4u32 {
+        writeln!(
+            out,
+            "    .reg .f32 %f_b_{c}_0, %f_b_{c}_1, %f_b_{c}_2, %f_b_{c}_3;"
+        )
+        .unwrap();
+    }
+    if config.apply_rope {
+        writeln!(
+            out,
+            "    .reg .f32 %f_ang, %f_t, %f_nt, %f_sin, %f_cos, %f_r0, %f_r1, %f_nsin, %f_freq_0, %f_freq_1;"
+        )
+        .unwrap();
+    }
+    for r in 0..4u32 {
+        writeln!(out, "    .reg .f32 %f_dk0_{r}_0, %f_dk0_{r}_1, %f_dk0_{r}_2, %f_dk0_{r}_3;").unwrap();
+        writeln!(out, "    .reg .f32 %f_dk1_{r}_0, %f_dk1_{r}_1, %f_dk1_{r}_2, %f_dk1_{r}_3;").unwrap();
+        writeln!(out, "    .reg .f32 %f_dv0_{r}_0, %f_dv0_{r}_1, %f_dv0_{r}_2, %f_dv0_{r}_3;").unwrap();
+        writeln!(out, "    .reg .f32 %f_dv1_{r}_0, %f_dv1_{r}_1, %f_dv1_{r}_2, %f_dv1_{r}_3;").unwrap();
+        writeln!(out, "    .reg .f32 %f_t_{r}_0, %f_t_{r}_1, %f_t_{r}_2, %f_t_{r}_3;").unwrap();
+    }
+
+    writeln!(out, "    mov.u32 %r_tmp0, %tid.x;").unwrap();
+    writeln!(out, "    shr.u32 %r_ty, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    and.b32 %r_tx, %r_tmp0, 15;").unwrap();
+    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
+
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_dk0_{r}_{c}, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %f_dk1_{r}_{c}, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %f_dv0_{r}_{c}, 0f00000000;").unwrap();
+            writeln!(out, "    mov.f32 %f_dv1_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+
+    writeln!(out, "    mov.u32 %r_tmp0, %ctaid.y;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_gqa_ratio];").unwrap();
+    writeln!(out, "    mul.lo.u32 %r_hq, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "HQ128_LOOP:").unwrap();
+    writeln!(out, "    mov.u32 %r_tmp0, %ctaid.y;").unwrap();
+    writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, 1;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_gqa_ratio];").unwrap();
+    writeln!(out, "    mul.lo.u32 %r_tmp0, %r_tmp0, %r_tmp1;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_hq_loop, %r_hq, %r_tmp0;").unwrap();
+    writeln!(out, "    @!%p_hq_loop bra HQ128_LOOP_END;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_i_blk, %ctaid.x;").unwrap();
+    if !config.causal {
+        writeln!(out, "    mov.u32 %r_step, 0;").unwrap();
+    }
+    writeln!(out, "I128_LOOP:").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp0, [p_seq_len];").unwrap();
+    writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, 63;").unwrap();
+    writeln!(out, "    shr.u32 %r_tmp0, %r_tmp0, 6;").unwrap();
+    if config.causal {
+        writeln!(out, "    setp.lt.u32 %p_loop, %r_i_blk, %r_tmp0;").unwrap();
+    } else {
+        writeln!(out, "    setp.lt.u32 %p_loop, %r_step, %r_tmp0;").unwrap();
+    }
+    writeln!(out, "    @!%p_loop bra I128_LOOP_END;").unwrap();
+
+    // Stage 1: Rolled M1 (S_log2 = Q_i @ K_scaled^T) -> P -> Slot2
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_t_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    writeln!(out, "    mov.u32 %r_h, 0;").unwrap();
+    writeln!(out, "BWD128_M1_H:").unwrap();
+    emit_bwd_load_64x64_to_regs(
+        &mut out,
+        config.layout,
+        128,
+        "p_q",
+        Some("p_q_rstride_bytes"),
+        "%r_hq",
+        "p_num_q_heads",
+        "%r_i_blk",
+        Some("%r_h"),
+        "%f_b",
+        "LD128_QH",
+    );
+    emit_bwd_store_64x64_from_regs(
+        &mut out,
+        "%f_b",
+        BWD_SLOT0,
+        config.apply_rope,
+        true,
+        "%r_i_blk",
+        Some("%r_h"),
+        false,
+    );
+    emit_bwd_load_64x64_to_regs(
+        &mut out,
+        config.layout,
+        128,
+        "p_k",
+        Some("p_k_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%ctaid.x",
+        Some("%r_h"),
+        "%f_b",
+        "LD128_KH",
+    );
+    emit_bwd_store_64x64_from_regs(
+        &mut out,
+        "%f_b",
+        BWD_SLOT1,
+        config.apply_rope,
+        false, // freqs already computed above for same %r_h!
+        "%ctaid.x",
+        Some("%r_h"),
+        true,
+    );
+    writeln!(out, "    bar.sync 0;").unwrap();
+    emit_bwd_inner_4x4(&mut out, BWD_SLOT0, BWD_SLOT1, "%f_t", "BWD128_M1");
+    writeln!(out, "    bar.sync 0;").unwrap();
+    writeln!(out, "    add.u32 %r_h, %r_h, 1;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_tmp, %r_h, 2;").unwrap();
+    writeln!(out, "    @%p_tmp bra BWD128_M1_H;").unwrap();
+
+    emit_bwd_s_to_p(&mut out, "%f_t", None, config.causal, "BWD128_P");
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_t", BWD_SLOT2, false, false, "%r_i_blk", None, false);
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Stage 2: Rolled M2 (dP = dO @ V^T) + M3 (dV += P^T @ dO), zero dO reload!
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_t_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    writeln!(out, "    mov.u32 %r_h, 0;").unwrap();
+    writeln!(out, "BWD128_M23_H:").unwrap();
+    emit_bwd_load_64x64_to_regs(
+        &mut out,
+        config.layout,
+        128,
+        "p_do",
+        None,
+        "%r_hq",
+        "p_num_q_heads",
+        "%r_i_blk",
+        Some("%r_h"),
+        "%f_b",
+        "LD128_DOH",
+    );
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_b", BWD_SLOT0, false, false, "%r_i_blk", None, false);
+    emit_bwd_load_64x64_to_regs(
+        &mut out,
+        config.layout,
+        128,
+        "p_v",
+        Some("p_v_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%ctaid.x",
+        Some("%r_h"),
+        "%f_b",
+        "LD128_VH",
+    );
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_b", BWD_SLOT1, false, false, "%ctaid.x", None, false);
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    emit_bwd_inner_4x4(&mut out, BWD_SLOT0, BWD_SLOT1, "%f_t", "BWD128_M2");
+
+    writeln!(out, "    setp.eq.u32 %p_h0, %r_h, 0;").unwrap();
+    writeln!(out, "    @!%p_h0 bra BWD128_M3_H1;").unwrap();
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT2, BWD_SLOT0, "%f_dv0", "BWD128_M3_0");
+    writeln!(out, "    bra BWD128_M3_DONE;").unwrap();
+    writeln!(out, "BWD128_M3_H1:").unwrap();
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT2, BWD_SLOT0, "%f_dv1", "BWD128_M3_1");
+    writeln!(out, "BWD128_M3_DONE:").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    writeln!(out, "    add.u32 %r_h, %r_h, 1;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_tmp, %r_h, 2;").unwrap();
+    writeln!(out, "    @%p_tmp bra BWD128_M23_H;").unwrap();
+
+    // Stage 3: dS_raw = P * (dP - D) -> store dS_raw -> Slot1 AND dS_T -> Slot2
+    emit_bwd_load_d_vec(&mut out, None, "%f_qb", "BWD128_D");
+    writeln!(out, "    xor.b32 %r_tmp0, %r_tx, %r_ty;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tmp0, 4;").unwrap();
+    writeln!(out, "    shl.b32 %r_aptr, %r_ty, 10;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_aptr, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u32 %r_aptr, %r_aptr, %r_smem;").unwrap();
+    for r in 0..4u32 {
+        let off = BWD_SLOT2 + r * 256;
+        writeln!(
+            out,
+            "    ld.shared.v4.f32 {{%f_qa0, %f_qa1, %f_qa2, %f_qa3}}, [%r_aptr+{off}];"
+        )
+        .unwrap();
+        for c in 0..4u32 {
+            writeln!(out, "    sub.rn.f32 %f_tmp0, %f_t_{r}_{c}, %f_qb{r};").unwrap();
+            writeln!(out, "    mul.rn.f32 %f_t_{r}_{c}, %f_qa{c}, %f_tmp0;").unwrap();
+        }
+    }
+    writeln!(out, "    bar.sync 0;").unwrap();
+    emit_bwd_store_64x64_from_regs(&mut out, "%f_t", BWD_SLOT1, false, false, "%r_i_blk", None, false);
+    emit_bwd_store_64x64_transposed_from_regs(&mut out, "%f_t", BWD_SLOT2);
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    // Stage 4: Rolled M4 (dK_h += dS^T @ Q_h) + M5 (dQ_h = dS_T^T @ K_h), prefetching K_h behind M4!
+    writeln!(out, "    mov.u32 %r_h, 0;").unwrap();
+    writeln!(out, "BWD128_M45_H:").unwrap();
+    emit_bwd_load_64x64_to_regs(
+        &mut out,
+        config.layout,
+        128,
+        "p_q",
+        Some("p_q_rstride_bytes"),
+        "%r_hq",
+        "p_num_q_heads",
+        "%r_i_blk",
+        Some("%r_h"),
+        "%f_b",
+        "LD128_QH2",
+    );
+    emit_bwd_store_64x64_from_regs(
+        &mut out,
+        "%f_b",
+        BWD_SLOT0,
+        config.apply_rope,
+        true,
+        "%r_i_blk",
+        Some("%r_h"),
+        false,
+    );
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    emit_bwd_load_64x64_to_regs(
+        &mut out,
+        config.layout,
+        128,
+        "p_k",
+        Some("p_k_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%ctaid.x",
+        Some("%r_h"),
+        "%f_t",
+        "PREF128_KH2",
+    );
+
+    writeln!(out, "    setp.eq.u32 %p_h0, %r_h, 0;").unwrap();
+    writeln!(out, "    @!%p_h0 bra BWD128_M4_H1;").unwrap();
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT1, BWD_SLOT0, "%f_dk0", "BWD128_M4_0");
+    writeln!(out, "    bra BWD128_M4_DONE;").unwrap();
+    writeln!(out, "BWD128_M4_H1:").unwrap();
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT1, BWD_SLOT0, "%f_dk1", "BWD128_M4_1");
+    writeln!(out, "BWD128_M4_DONE:").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    emit_bwd_store_64x64_from_regs(
+        &mut out,
+        "%f_t",
+        BWD_SLOT0,
+        config.apply_rope,
+        true,
+        "%ctaid.x",
+        Some("%r_h"),
+        true,
+    );
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    for r in 0..4u32 {
+        for c in 0..4u32 {
+            writeln!(out, "    mov.f32 %f_t_{r}_{c}, 0f00000000;").unwrap();
+        }
+    }
+    emit_bwd_outer_4x4(&mut out, BWD_SLOT2, BWD_SLOT0, "%f_t", "BWD128_M5");
+    emit_bwd_flush_dq_4x4(
+        &mut out,
+        None,
+        config.layout,
+        128,
+        "%f_t",
+        Some("%r_h"),
+        config.apply_rope,
+        true,
+        "BWD128_DQ",
+    );
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    writeln!(out, "    add.u32 %r_h, %r_h, 1;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p_tmp, %r_h, 2;").unwrap();
+    writeln!(out, "    @%p_tmp bra BWD128_M45_H;").unwrap();
+
+    writeln!(out, "    add.u32 %r_i_blk, %r_i_blk, 1;").unwrap();
+    if !config.causal {
+        writeln!(out, "    ld.param.u32 %r_tmp0, [p_seq_len];").unwrap();
+        writeln!(out, "    add.u32 %r_tmp0, %r_tmp0, 63;").unwrap();
+        writeln!(out, "    shr.u32 %r_tmp0, %r_tmp0, 6;").unwrap();
+        writeln!(out, "    setp.ge.u32 %p_tmp, %r_i_blk, %r_tmp0;").unwrap();
+        writeln!(out, "    selp.u32 %r_i_blk, 0, %r_i_blk, %p_tmp;").unwrap();
+        writeln!(out, "    add.u32 %r_step, %r_step, 1;").unwrap();
+    }
+    writeln!(out, "    bra I128_LOOP;").unwrap();
+    writeln!(out, "I128_LOOP_END:").unwrap();
+
+    writeln!(out, "    add.u32 %r_hq, %r_hq, 1;").unwrap();
+    writeln!(out, "    bra HQ128_LOOP;").unwrap();
+    writeln!(out, "HQ128_LOOP_END:").unwrap();
+
+    // Epilogue
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        128,
+        "p_dk",
+        Some("p_k_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%rd_base",
+        "%r_stride",
+    );
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_base, %rd_base, %rd_tmp1;").unwrap();
+    for (h_idx, dk_pref, byte_off) in [(0u32, "%f_dk0", 0u32), (1u32, "%f_dk1", 256u32)] {
+        if config.apply_rope {
+            writeln!(out, "    mov.u32 %r_h, {h_idx};").unwrap();
+            emit_bwd_rope_freqs(&mut out, Some("%r_h"));
+            writeln!(out, "    ld.param.u32 %r_b_base, [p_pos_offset];").unwrap();
+        }
+        writeln!(out, "    ld.param.f32 %f_tmp1, [p_scale];").unwrap();
+        writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+        writeln!(out, "    mov.u32 %r_col, %ctaid.x;").unwrap();
+        writeln!(out, "    shl.b32 %r_col, %r_col, 6;").unwrap();
+        writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+        writeln!(out, "    add.u32 %r_col, %r_col, %r_tmp0;").unwrap();
+        for m in 0..4u32 {
+            if m > 0 {
+                writeln!(out, "    add.u32 %r_col, %r_col, 1;").unwrap();
+            }
+            writeln!(out, "    setp.lt.u32 %p_in, %r_col, %r_tmp1;").unwrap();
+            writeln!(out, "    @!%p_in bra SKIP_DK128_{h_idx}_{m};").unwrap();
+            for u in 0..4u32 {
+                writeln!(
+                    out,
+                    "    mul.rn.f32 {dk_pref}_{m}_{u}, {dk_pref}_{m}_{u}, %f_tmp1;"
+                )
+                .unwrap();
+            }
+            if config.apply_rope {
+                writeln!(out, "    add.u32 %r_pos, %r_col, %r_b_base;").unwrap();
+                writeln!(out, "    cvt.rn.f32.u32 %f_pos, %r_pos;").unwrap();
+                emit_rope_pair(
+                    &mut out,
+                    &format!("{dk_pref}_{m}_0"),
+                    &format!("{dk_pref}_{m}_1"),
+                    "%f_pos",
+                    "%f_freq_0",
+                    true,
+                );
+                emit_rope_pair(
+                    &mut out,
+                    &format!("{dk_pref}_{m}_2"),
+                    &format!("{dk_pref}_{m}_3"),
+                    "%f_pos",
+                    "%f_freq_1",
+                    true,
+                );
+            }
+            writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_stride, %rd_base;").unwrap();
+            if byte_off == 0 {
+                writeln!(
+                    out,
+                    "    st.global.v4.f32 [%rd_addr], {{{dk_pref}_{m}_0, {dk_pref}_{m}_1, {dk_pref}_{m}_2, {dk_pref}_{m}_3}};"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "    st.global.v4.f32 [%rd_addr+{byte_off}], {{{dk_pref}_{m}_0, {dk_pref}_{m}_1, {dk_pref}_{m}_2, {dk_pref}_{m}_3}};"
+                )
+                .unwrap();
+            }
+            writeln!(out, "SKIP_DK128_{h_idx}_{m}:").unwrap();
+        }
+    }
+
+    emit_bwd_tensor_ptr(
+        &mut out,
+        config.layout,
+        128,
+        "p_dv",
+        Some("p_v_rstride_bytes"),
+        "%ctaid.y",
+        "p_num_kv_heads",
+        "%rd_base",
+        "%r_stride",
+    );
+    writeln!(out, "    shl.b32 %r_tmp0, %r_tx, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_base, %rd_base, %rd_tmp1;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp1, [p_seq_len];").unwrap();
+    writeln!(out, "    mov.u32 %r_col, %ctaid.x;").unwrap();
+    writeln!(out, "    shl.b32 %r_col, %r_col, 6;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_ty, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_col, %r_col, %r_tmp0;").unwrap();
+    for m in 0..4u32 {
+        if m > 0 {
+            writeln!(out, "    add.u32 %r_col, %r_col, 1;").unwrap();
+        }
+        writeln!(out, "    setp.lt.u32 %p_in, %r_col, %r_tmp1;").unwrap();
+        writeln!(out, "    @!%p_in bra SKIP_DV128_{m};").unwrap();
+        writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_stride, %rd_base;").unwrap();
+        writeln!(
+            out,
+            "    st.global.v4.f32 [%rd_addr], {{%f_dv0_{m}_0, %f_dv0_{m}_1, %f_dv0_{m}_2, %f_dv0_{m}_3}};"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    st.global.v4.f32 [%rd_addr+256], {{%f_dv1_{m}_0, %f_dv1_{m}_1, %f_dv1_{m}_2, %f_dv1_{m}_3}};"
+        )
+        .unwrap();
+        writeln!(out, "SKIP_DV128_{m}:").unwrap();
+    }
+
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    Ok(out)
+}
+
+/// Emits PTX `.version 7.8` source for the FlashAttention-2 Backward main kernel.
+pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Result<String> {
+    config.validate()?;
+    if config.head_dim == 64 {
+        emit_flash_attn_bwd_d64_ptx(config, kernel_name)
+    } else {
+        emit_flash_attn_bwd_d128_ptx(config, kernel_name)
+    }
 }
 
 /// Compiled FlashAttention-2 Backward kernel pair (`preprocess_d` + main `bwd`).
