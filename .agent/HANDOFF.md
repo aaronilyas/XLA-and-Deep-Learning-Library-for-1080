@@ -1,44 +1,44 @@
-# Handoff: Phase 5 COMPLETE & VERIFIED -> Begin Phase 6 (Static Memory Planner & Auto-Rematerialization)
+# Handoff: Phase 6 COMPLETE & VERIFIED -> Begin Phase 7a (SIMT FlashAttention, Fused 4-Bit AdamW & 100M Transformer Benchmark)
 
 ## 1. Current Phase & Git SHA
-- **Completed:** Phases 1 (`xla-runtime`), 2 (`xla-ir`, `xla-cpu-ref`), 3 (`gemm_f32` & `gemm_q4_f32` — CLOSED at peak GTX 1080 roofline), 4 (`xla-codegen` graph fusion & warp-shuffle reductions), and **Phase 5 (`xla-ir` DCE, `Op::Pad`, decoupled `backward_input`/`backward_weight` autograd for QLoRA & 4-bit Pretrain STE, fused GPU verification)**.
-- **Active Git SHA:** `8b4df6b` (Phase 5 commit; `.agent/*` handoff commit immediately follows).
-- **Thread Rotation Trigger:** Full architectural phase (Phase 5) completed, independently verified, and profiled (per `MASTER_PROMPT.md` Section 2.D).
-- **User Schedule Directive (`MASTER_PROMPT.md` Section 4):** Complete Phases 4 → 7 within 6–8h at full GTX 1080 quality/accuracy/efficiency; ALWAYS run heavy verification suites with **`cargo test --release`** + `cargo clippy --workspace --all-targets -- -D warnings`; do NOT edit `gemm_f32.rs` or `gemm_q4_f32.rs`.
+- **Completed:** Phases 1 (`xla-runtime`), 2 (`xla-ir`, `xla-cpu-ref`), 3 (`gemm_f32` & `gemm_q4_f32` — CLOSED at peak GTX 1080 roofline), 4 (`xla-codegen` graph fusion & warp-shuffle reductions), 5 (decoupled `dX`/`dW` autograd, QLoRA & 4-bit STE), and **Phase 6 (`bc2ea1b`: static `[first_write, last_read]` interval packing, single-alloc 3-region `K`-slot `ThreeRegionArena`, CSE-preserving budget-driven auto-remat, immutable-arena `CompiledGraph::execute_planned` with verified in-place `grad_acc` aliasing, consumer-first LIFO stage scheduling, and `PlannedTrainingStep`)**.
+- **Active Git SHA:** `bc2ea1b` (Phase 6 commit; `.agent/*` handoff commit immediately follows).
+- **Thread Rotation Trigger:** Full architectural phase (Phase 6) completed, independently verified (`112/112` cold-JIT `--release` tests), and profiled.
+- **Schedule & Safety Rules (`MASTER_PROMPT.md` Section 4):** Complete Phase 7a & 7b at full GTX 1080 quality/accuracy/efficiency; ALWAYS run heavy suites with **`cargo test --release`** + `cargo clippy --workspace --all-targets -- -D warnings`; **NEVER modify `gemm_f32.rs` or `gemm_q4_f32.rs`**.
 
 ## 2. Environment & Verified Workspace Status (Do Not Re-Probe)
 - **GPU:** GTX 1080 (`sm_61`, 8192 MiB VRAM, 20 SMs, 8.87 TF FP32 base / ~10.3 boost, 320 GB/s peak / ~238 GB/s P2 or ~255 GB/s P0 sustained STREAM, 96 KB SMEM/SM, 48 KB/block, 64K regs/SM). Driver 580.196.11 (NO nvcc/ptxas/cuBLAS/PyTorch). Rust 1.99.1.
-- **Gates:** `89/89` cold-JIT (`CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`) PASS, `550+` OOB VRAM canary checks 0 corrupted, `sm_61` & `sm_52` JIT PASS across ALL kernels, `0` spills / `0` stack, `clippy --workspace --all-targets -- -D warnings` CLEAN.
+- **Gates:** `112/112` cold-JIT (`CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`) PASS, OOB canaries 0 corrupted, `sm_61` & `sm_52` JIT PASS (`206` Phase 6 kernels, `0B` spills / `0B` stack), `clippy -D warnings` CLEAN.
 
-## 3. Verified Roofline Metrics (Phases 3–5)
-- **Phase 3 GEMM (`8a91932`):** `gemm_f32` `4096^3` NN **8.68 TF** (97.7%) / NT **8.63 TF** (96.4%); `gemm_q4_f32` `4096^3` NT g32 **8.29 TF** (93.5%) / NN **8.10 TF** (91.3%), `M=1` decode **95–99.2% sustained STREAM BW**.
-- **Phase 4 Fusion (`6bdc48b`):** `FusedElementwise v4` **239.0 GB/s** (100.4% P2), `FusedRmsNorm` **233.3 GB/s** (98.0%), `FusedSoftmax` **235.0 GB/s** (98.7%), 1-pass `FusedCrossEntropy` **244.2 GB/s** (102.6%), `GeneralReduction` **245.2 GB/s** (103.0%).
-- **Phase 5 Decoupled Autograd (`8b4df6b`, `xla-bench --filter phase5`, 83 kernels, 0 spills, 0 `Q4Dequantize` in `dX`):**
-  - **4-bit Pretrain STE FFN (`[1024, 2048->5504->2048]`, Q4 g32, `ZeroBubbleBridged`, `grad_acc=true`)**: `fwd` 9.66 ms (`7.17 TF`), `dX` 10.17 ms (`6.81 TF`), `dW` 10.31 ms (`6.72 TF`), **`F+B+W` 97 IR -> 26 K, `30.23 ms` (`6.873 TF`, 77.5% peak)**, `712.7 MB` linear arena VRAM (before Phase 6 interval packing / remat!).
-  - **QLoRA r=16 FFN**: `dW` **`0.754 ms`** (**13.66x vs STE**), `F+B+W` `23.33 ms`, `463.1 MB` VRAM (-35%).
-  - **Pipeline Stage (`RMSNorm+Q4+BoundaryExport(I8)`, `[1024, 4096^2]`)**: `F+B+W` **`6.903 TF` (77.8% peak)**, `bnd_fused=1`.
-  - **Key Phase 5 Bottleneck for Phase 6:** Currently `CompiledGraph::execute` bump-allocates every intermediate buffer linearly (`arena.alloc_aligned`) and saves 11–14 activations (splitting 1-pass `RmsNorm` into 4 kernels when `inv_rms`/`normed` are exported!). Phase 6's static lifetime packing + budget-driven rematerialization directly attacks BOTH peak VRAM and saved-activation overhead!
+## 3. Verified Phase 6 Metrics (`bc2ea1b`, `xla-bench --filter phase6`)
+- **O(1) Transient Scratchpad:** `11.0–18.5 MiB` across `L=6..12`, `K=1..4` (down from 396 MiB via LIFO scheduling).
+- **Cheap-Remat (`0.25`):** Restores 100% 1-pass `RmsNorm` (`RmsK==L`, Fwd K `-43%`), cuts VRAM **-42.3%..-43.4%** (`1552->878.5 MiB` on `L=12`) at **+0.5% latency** (`0.17%` recmp FLOPs).
+- **Tight Budget `L=6, K=4` 1F1B Pipeline:** `1827.1 -> 839.5 MiB` (**-54.1% vs naive / -48.8% vs packed**, `-800.5 MiB`) at `+9.7% ms` (`5.014 TF`); bit-exact `0.0` multi-slot isolation across 5 interleaved microbatches; `100%` in-place `grad_acc` aliasing.
 
-## 4. Concrete Next Action (Phase 6 — Static Memory Planner & Auto-Rematerialization)
-Start **Phase 6** immediately across `crates/xla-ir`, `crates/xla-runtime`, and `crates/xla-codegen`:
-1. **Exact Liveness Analysis & Greedy Interval Packing (`crates/xla-ir/src/memory_plan.rs` + `crates/xla-runtime` region/layout support):**
-   - Compute exact `[first_write, last_read]` intervals over execution order (supporting both IR-level `Graph` analysis AND `FusedPlan`-level stage execution in `xla-codegen`!).
-   - Greedy interval packer (sorted by size-descending or start-time with best-fit hole reuse, 256-byte aligned offsets matching `VramArena::DEFAULT_ALIGN`) producing a static `MemoryPlan { total_bytes, peak_live_bytes, naive_bytes, assignments: HashMap<NodeId, BufferOffset>, ... }` with a formal non-overlap invariant checker (`verify_no_overlap()`).
-2. **3-Region `VramArena` Layout (`crates/xla-runtime/src/arena.rs` or `crates/xla-runtime/src/layout.rs`):**
-   - Partition a single upfront `VramArena` into 3 cleanly separated, aligned regions (zero `cudaMalloc`/`cudaFree` during training):
-     1. **`Weights & Optimizer`** region (persistent across steps: `Q4Block` weights, FP32 LoRA/norm params, gradient accumulators, Phase 7 AdamW `m`/`v` states).
-     2. **`Saved Activations`** region — structured as **`num_slots: usize` identically sized, indexable activation slots (`slot(slot_idx)`)** so future Pipeline Parallelism (`1F1B` / Zero-Bubble) scales transparently from `num_slots = 1` (single-GPU) to `num_slots = K` (K in-flight microbatches) with `O(1)` slot lookup!
-     3. **`Transient Scratchpad`** region — statically interval-packed scratch memory reused across stages within `forward`, `backward_input`, and `backward_weight` (including GEMM Split-K/Stream-K workspaces if needed!).
-3. **Budget-Driven Automatic Activation Checkpointing / Rematerialization (`crates/xla-ir/src/remat.rs`):**
-   - Given `(forward: &Graph, autograd: &AutogradGraphs, vram_budget_bytes: usize, num_activation_slots: usize)`:
-   - Estimate/compute exact total peak VRAM across all 3 regions (`weights + num_slots * saved_slot_bytes + max(transient_fwd, transient_dx, transient_dw)`).
-   - While `peak_vram > vram_budget_bytes` (or under an explicit remat policy):
-     - Score every rematerializable saved activation by **remat benefit-to-cost ratio (`saved_bytes / recompute_flops`)**: cheap elementwise/norm/SiLU/Softmax/cast/view intermediates (very high `bytes / flops` — e.g. `inv_rms`, `normed`, `SiLU(z)`, `exp`, `x^2`) are discarded FIRST, followed by larger block intermediates (`Gemm` outputs if budget is ultra-tight), NEVER discarding graph `Input`s, `Parameter`s, or irreducible roots!
-     - **Rematerialization graph rewrite**: remove the chosen saved node from `saved_tensors` / `forward_with_saved` outputs (which ALSO restores 1-pass `RmsNorm` fusion in `forward` when `inv_rms`/`normed` are no longer forced outputs!!), clone its minimal ancestor recompute subgraph cleanly into `backward_input` and/or `backward_weight` (using remaining saved checkpoints as roots), re-run `DCE`, and recompute exact 3-region peak VRAM until `<= vram_budget_bytes` (or return a clear `BudgetExceeded` diagnostic with minimum achievable VRAM)!
-4. **Static Planned Execution in `xla-codegen` (`CompiledGraph::execute_planned` / `PlannedTrainingStep`):**
-   - Execute `CompiledGraph` using pre-computed static `Transient Scratchpad` offsets inside `VramArena` (zero bump growth, zero `cudaMalloc`, reusable across infinite training steps!) + indexable `Saved Activations` slots (`slot_idx: 0..K`).
-   - Support safe in-place buffer aliasing (e.g. `grad_acc_{p}` input aliased with `dW_{p}` output in `Weights & Optimizer` region when safe!).
-5. **Verify-SubAgent & Profile-SubAgent Gates:**
-   - Verify exact non-overlap of all packed intervals, multi-slot (`K=4`) pipeline isolation (4 distinct microbatches in flight in slots `0..4`, executed in `1F1B` order `F0, F1, F2, F3, B0, W0, B1, W1, ...`, matching single-slot reference bit-exact!), and auto-rematerialization accuracy (0 accuracy loss vs un-rematerialized `dX`/`dW` on BOTH `xla-cpu-ref` and GTX 1080 GPU across deep multi-layer 4-bit Transformer stacks!).
-   - Benchmark in `xla-bench --filter phase6`: peak VRAM reduction (naive bump vs static interval packing vs budget-driven remat under tight VRAM budgets like 256 MB / 512 MB / 1 GB on deep 12-layer / 24-layer Transformer blocks) + throughput impact, append to `.agent/BENCHMARKS.csv`, pass `CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`, `sm_52` JIT, 0 spills, and `clippy -D warnings`.
-   - Commit Phase 6 cleanly and spawn the fresh **Phase 7a (SIMT FlashAttention + Fused 4-Bit AdamW + 100M Transformer Benchmark)** thread!
+## 4. Concrete Next Action (Phase 7a — SIMT FlashAttention, Fused 4-Bit AdamW & 100M Transformer Benchmark)
+Implement, verify, and benchmark **Phase 7a** with roofline-first GTX 1080 PTX design (so Phase 7b can jump straight into Tier 2/3 full-stack optimization):
+
+1. **SIMT FlashAttention Forward & Backward (`crates/xla-codegen/src/flash_attention.rs`):**
+   - Pure PTX (`.version 7.8`, `sm_61` + `sm_52`), tiled strictly inside `<= 48 KB` SMEM (`<= 64` or `<= 128` regs, `0B` spills, `0B` stack, coalesced `v4` global loads, bank-conflict-free SMEM).
+   - **Forward:** Online softmax (`m`, `l` running stats), writes `O` `[B, H_q, N, D]` + compact logsumexp `L = m + log(l)` `[B, H_q, N]` (`O(N)` VRAM — NEVER materializes `[B, H, N, N]`!).
+     - **Causal masking with block skip** (`if causal && k_start > q_end { break; }` -> ~2x FLOP/BW savings!).
+     - **Fused in-register RoPE** (optional `apply_rope: bool`, `rope_theta: f32`, `pos_offset: u32`, rotating `(x_{2i}, x_{2i+1})` pairs in registers on `Q`/`K` tiles right after load!).
+     - Support `head_dim = 64` and `128`, MHA & GQA (`H_q % H_kv == 0`), and arbitrary/non-power-of-two `N` (e.g. `N = 37, 131, 512, 1024, 2048, 4096`).
+   - **Backward:** Computes `dQ`, `dK`, `dV` in `O(N)` VRAM by recomputing `P = exp(S - L)` on the fly from `Q, K, V, O, dO, L` (with precomputed `D_i = sum_d(dO_id * O_id)` row-wise, causal block skip, and inverse RoPE rotation on `dQ`/`dK` when `apply_rope` is enabled!).
+
+2. **Single-Pass Fused `AdamW` + `Q4StochasticUpdate` (`crates/xla-codegen/src/optimizer.rs`):**
+   - **`AdamWF32Kernel`:** Single-pass fused FP32 AdamW updating `(w, m, v)` in-place with decoupled weight decay, bias correction (`1 - beta1^t`, `1 - beta2^t`), `v4` vectorized loads/stores (`<= 32` regs, 100% occ, targeting `>= 90%` sustained STREAM BW).
+   - **`AdamWQ4StochasticKernel`:** Single-pass fused `AdamW + Q4StochasticUpdate` for `DType::Q4Block { group_size }` (`g=32, 64, 128`, arbitrary odd `numel`):
+     - Reads packed 4-bit nibbles + per-group scale + FP32 `grad` + FP32 `m`/`v` (stored in Region 1 `optimizer_region`), computes the FP32 AdamW updated block weights *inside registers*, recomputes the new group scale `s_new = max(|w_new|) / 7.0` via warp shuffle (`shfl.sync`), applies **hardware-fast xorshift32 PRNG stochastic rounding** (`u in [0, 1)`, `q = clamp(floor(w_new / s_new + u), -7, 7)` or round-to-nearest-stochastic unbiased `E[q * s_new] == w_new`), and writes updated nibbles + `s_new` + `(m, v)` in-place in a single pass — **zero FP32 weight materialization in VRAM**!
+
+3. **End-to-End ~100M-Parameter 4-Bit Transformer Training Benchmark (`crates/xla-bench/src/main.rs --filter phase7`):**
+   - Assemble a full ~100M-param Llama-style 4-bit Transformer (e.g. `12 layers, D=768, H_ffn=2048, n_heads=12, head_dim=64, vocab=32000` ~ 109M params, Q4 g32 linear weights + SIMT FlashAttention w/ RoPE + SwiGLU FFN + 1-pass RMSNorm + 1-pass CrossEntropy + Phase 6 3-region `VramArena` + auto-remat + fused `AdamW` & `Q4StochasticUpdate`).
+   - Benchmark & log to `.agent/BENCHMARKS.csv`:
+     - FlashAttention fwd & bwd standalone TFLOPS / effective GB/s and **O(N) VRAM scaling (`N = 512, 1024, 2048, 4096`)**.
+     - `AdamWF32` & `AdamWQ4Stochastic` standalone sustained GB/s (`% STREAM`).
+     - End-to-end 100M 4-bit Transformer training: **tokens/sec**, **TFLOPS (% peak)**, **peak VRAM breakdown (strictly << 8 GB!)**, and **multi-step decreasing training loss curve** on synthetic next-token task!
+
+4. **Verification & Clean Handoff to Phase 7b:**
+   - `Verify-SubAgent`: exact CPU reference comparison + central finite-difference gradient checks for FlashAttention fwd/bwd (causal + non-causal + RoPE + GQA + odd `N`), O(N) VRAM proof, `AdamWF32` exact match, `Q4StochasticUpdate` statistical unbiasedness (`|E[Q] - x| < tol`) & multi-step loss convergence on 4-bit Transformer, OOB canaries, `sm_52`+`sm_61` JIT, 0 spills, `CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`, `clippy -D warnings`.
+   - `Profile-SubAgent`: run `xla-bench --filter phase7`, append to `.agent/BENCHMARKS.csv`, identify top Phase 7b full-stack bottlenecks (e.g., fused QKV & Gate+Up projections, FlashAttention register tiling, layout propagation, optimal remat budget for max tokens/sec under 8 GB).
+   - Commit Phase 7a cleanly and programmatically spawn the fresh **Phase 7b (Full-Stack Iterative Optimization Loop -> `STATUS: COMPLETE`)** thread via `t3_thread_launch`!
