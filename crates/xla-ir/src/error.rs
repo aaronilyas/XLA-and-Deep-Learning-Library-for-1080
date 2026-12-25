@@ -68,4 +68,18 @@ pub enum IrError {
 
     #[error("graph validation failed: {0}")]
     ValidationError(String),
+
+    #[error(
+        "VRAM budget exceeded: budget {budget_bytes} bytes, minimum achievable {min_achievable_bytes} bytes (weights={weights_bytes}, saved={saved_bytes}, transient={transient_bytes})"
+    )]
+    VramBudgetExceeded {
+        budget_bytes: usize,
+        min_achievable_bytes: usize,
+        weights_bytes: usize,
+        saved_bytes: usize,
+        transient_bytes: usize,
+    },
+
+    #[error("memory planning error: {0}")]
+    MemoryPlanError(String),
 }

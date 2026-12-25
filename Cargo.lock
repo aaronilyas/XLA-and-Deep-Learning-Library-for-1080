@@ -120,6 +120,7 @@ name = "xla-ir"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "xla-cpu-ref",
 ]
 
 [[package]]

@@ -16,6 +16,7 @@ pub mod executor;
 pub mod fusion;
 pub mod gemm_f32;
 pub mod gemm_q4_f32;
+pub mod planner;
 pub mod reduction;
 pub mod splitk;
 
@@ -26,7 +27,7 @@ pub use elementwise::{
 };
 pub use epilogue::EpilogueKind;
 pub use error::{CodegenError, Result};
-pub use executor::{CompiledGraph, CompiledKernelStat};
+pub use executor::{CompiledGraph, CompiledKernelStat, FusedMemoryPlan, FusedMemoryPlanOptions};
 pub use fusion::{
     fuse_graph, CrossEntropyStage, ElementwiseOutput, ExternalInput, FusedElementwiseStage,
     FusedPlan, FusedStage, GemmStage, GeneralReductionStage, LogSoftmaxStage, OutputEpilogue,
@@ -39,6 +40,7 @@ pub use gemm_f32::{
 pub use gemm_q4_f32::{
     emit_gemm_q4_f32_ptx, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant,
 };
+pub use planner::{PlannedTrainingStats, PlannedTrainingStep, TrainingPlanConfig};
 pub use reduction::{
     emit_cross_entropy_ptx, emit_general_reduction_ptx, emit_log_softmax_ptx, emit_rmsnorm_ptx,
     emit_softmax_ptx, CrossEntropyKernel, GeneralReductionKernel, GeneralReductionMode,

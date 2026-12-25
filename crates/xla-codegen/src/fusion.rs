@@ -3014,26 +3014,41 @@ fn topo_sort_stages(stages: Vec<FusedStage>) -> Result<Vec<FusedStage>> {
         }
     }
 
-    // Deterministic tie-breaking by minimum output NodeId
+    // Deterministic consumer-first tie-breaking: schedule ready consumer stages (those with
+    // dependencies on earlier stages) before starting new independent root stages so live
+    // intermediate buffers (such as `raw_dw` before in-place `grad_acc` addition) are freed
+    // immediately, minimizing peak transient scratchpad VRAM.
+    let orig_in_deg = in_deg.clone();
     let stage_priority: Vec<usize> = stages
         .iter()
         .map(|s| s.outputs().iter().map(|n| n.0).min().unwrap_or(usize::MAX))
         .collect();
 
-    let mut ready: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut ready: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
     for i in 0..m {
         if in_deg[i] == 0 {
-            ready.insert((stage_priority[i], i));
+            let group = usize::from(orig_in_deg[i] == 0);
+            ready.insert((group, stage_priority[i], i));
         }
     }
 
     let mut order = Vec::with_capacity(m);
-    while let Some((_, u)) = ready.pop_first() {
+    let mut step_counter = 0usize;
+    while let Some((_, _, u)) = ready.pop_first() {
         order.push(u);
+        step_counter += 1;
         for &v in &adj[u] {
             in_deg[v] -= 1;
             if in_deg[v] == 0 {
-                ready.insert((stage_priority[v], v));
+                let group = usize::from(orig_in_deg[v] == 0);
+                // LIFO for ready consumers so newly unlocked consumers immediately free
+                // their producer's scratchpad buffer.
+                let prio = if group == 0 {
+                    usize::MAX - step_counter
+                } else {
+                    stage_priority[v]
+                };
+                ready.insert((group, prio, v));
             }
         }
     }

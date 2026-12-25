@@ -10,12 +10,14 @@
 pub mod arena;
 pub mod context;
 pub mod error;
+pub mod layout;
 pub mod pinned;
 pub mod ptx;
 
 pub use arena::{BufferSlice, VramArena, DEFAULT_ALIGN};
 pub use context::{DeviceContext, DeviceProps, GpuEvent, GpuStream, StreamKind, TimingEvent};
 pub use error::{Result, RuntimeError};
+pub use layout::{RegionKind, RegionLayout, ThreeRegionArena, ThreeRegionSpec};
 pub use pinned::{
     PinnedBuffer, PinnedBufferPool, PinnedPoolStats, PooledPinnedBuffer, MIN_BUCKET_BYTES,
 };

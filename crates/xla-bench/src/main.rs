@@ -1,8 +1,8 @@
-//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, `phase4`, and `phase5`).
+//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, `phase4`, `phase5`, and `phase6`).
 //!
 //! Uses `xla-runtime::TimingEvent` on `StreamKind::Compute` with warmup iterations and
 //! zero host synchronization inside the timed measurement window, plus a single upfront
-//! `VramArena` allocation (zero hot-loop `cudaMalloc`).
+//! `VramArena` / `ThreeRegionArena` allocation (zero hot-loop `cudaMalloc`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -10,7 +10,8 @@ use std::process;
 
 use xla_codegen::{
     compute_occupancy, CompiledGraph, EpilogueKind, FusedStage, GemmF32Config, GemmF32Kernel,
-    GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, TargetArch,
+    GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, PlannedTrainingStep,
+    TargetArch, TrainingPlanConfig,
 };
 use xla_ir::{
     differentiate, q4_layout, AutogradConfig, DType, DecoupleStrategy, GemmEpilogue, Graph,
@@ -76,7 +77,7 @@ fn parse_args() -> CliArgs {
         match arg.as_str() {
             "--filter" => {
                 cfg.filter = args.next().unwrap_or_else(|| {
-                    eprintln!("--filter requires a value (f32, q4, phase4, phase5, all, or substring)");
+                    eprintln!("--filter requires a value (f32, q4, phase4, phase5, phase6, all, or substring)");
                     process::exit(2);
                 });
             }
@@ -117,7 +118,7 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xla-bench [--filter f32|q4|phase4|phase5|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
+                    "Usage: xla-bench [--filter f32|q4|phase4|phase5|phase6|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
                 );
                 process::exit(0);
             }
@@ -1161,6 +1162,15 @@ fn is_phase5_filter(filter: &str) -> bool {
         || f.contains("pipeline_stage")
 }
 
+fn is_phase6_filter(filter: &str) -> bool {
+    let f = filter.to_ascii_lowercase();
+    f == "phase6"
+        || f.contains("phase6")
+        || f.contains("remat")
+        || f.contains("planned")
+        || f.contains("3region")
+}
+
 // ============================================================================
 // Phase 5: Decoupled Reverse-Mode Autograd Benchmarks (Zero-Bubble F / B / W)
 // ============================================================================
@@ -2051,6 +2061,448 @@ fn print_phase5_table(
     }
 }
 
+// ============================================================================
+// Phase 6: Static 3-Region Memory Planner & Auto-Rematerialization Benchmarks
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct Phase6Row {
+    benchmark: String,
+    layers: usize,
+    slots: usize,
+    naive_mb: f64,
+    packed_mb: f64,
+    weights_mb: f64,
+    saved_mb: f64,
+    transient_mb: f64,
+    save_pct: f64,
+    remat_count: usize,
+    recomp_pct: f64,
+    fwd_k: usize,
+    dx_k: usize,
+    dw_k: usize,
+    rmsnorm_k: usize,
+    fbw_ms: f64,
+    tflops: f64,
+    max_regs: u32,
+    min_occ_pct: f64,
+    spills: u32,
+}
+
+/// Builds an `L`-layer 4-bit Pretrain STE Transformer-FFN stack:
+/// each layer applies `RMSNorm -> SwiGLU Q4 g32 (gate, up, down) + Residual`.
+fn build_phase6_ffn_stack(
+    num_layers: usize,
+    batch_seq: usize,
+    d_model: usize,
+    d_ff: usize,
+) -> Result<(Graph, NodeId), Box<dyn std::error::Error>> {
+    let q4 = DType::q4(32)?;
+    let mut gb = GraphBuilder::new();
+    let mut h = gb.input("x", vec![batch_seq, d_model], DType::F32)?;
+
+    for l in 0..num_layers {
+        // RMSNorm(h) * rms_w
+        let sq = gb.mul(h, h)?;
+        let sum_sq = gb.sum(sq, vec![1], true)?;
+        let c_inv_d = gb.constant(1.0 / (d_model as f32));
+        let mean = gb.mul(sum_sq, c_inv_d)?;
+        let c_eps = gb.constant(1e-5);
+        let var_eps = gb.add(mean, c_eps)?;
+        let inv_rms = gb.rsqrt(var_eps)?;
+        let normed = gb.mul(h, inv_rms)?;
+        let rms_w = gb.parameter(format!("l{l}_rms_w"), vec![d_model], DType::F32, true)?;
+        let xn = gb.mul(normed, rms_w)?;
+
+        // SwiGLU Q4 g32: gate = silu(xn @ W_gate^T), up = xn @ W_up^T, down = (gate * up) @ W_down^T
+        let w_gate = gb.parameter(format!("l{l}_w_gate"), vec![d_ff, d_model], q4, true)?;
+        let w_up = gb.parameter(format!("l{l}_w_up"), vec![d_ff, d_model], q4, true)?;
+        let w_down = gb.parameter(format!("l{l}_w_down"), vec![d_model, d_ff], q4, true)?;
+
+        let gate_pre = gb.gemm(xn, w_gate, false, true, GemmEpilogue::None)?;
+        let neg_g = gb.neg(gate_pre)?;
+        let exp_neg_g = gb.exp(neg_g)?;
+        let one = gb.constant(1.0);
+        let denom = gb.add(one, exp_neg_g)?;
+        let sig = gb.recip(denom)?;
+        let gate = gb.mul(gate_pre, sig)?;
+
+        let up = gb.gemm(xn, w_up, false, true, GemmEpilogue::None)?;
+        let swiglu = gb.mul(gate, up)?;
+        let down = gb.gemm(swiglu, w_down, false, true, GemmEpilogue::None)?;
+
+        // Residual connection
+        h = gb.add(h, down)?;
+    }
+
+    let graph = gb.build(vec![h])?;
+    Ok((graph, h))
+}
+
+fn collect_step_jit_metrics(step: &PlannedTrainingStep) -> (u32, f64, u32, usize) {
+    let mut max_regs = 0u32;
+    let mut min_occ = 100.0f64;
+    let mut total_spills = 0u32;
+    let mut any_kernel = false;
+
+    for cg in [
+        step.forward_graph(),
+        step.backward_input_graph(),
+        step.backward_weight_graph(),
+    ] {
+        for ks in cg.kernel_stats() {
+            any_kernel = true;
+            let (regs, spills, _stack, _smem, occ) =
+                summarize_jit(&ks.jit_stats, ks.threads_per_block, ks.smem_bytes);
+            max_regs = max_regs.max(regs);
+            min_occ = min_occ.min(occ);
+            total_spills += spills;
+        }
+    }
+    if !any_kernel {
+        min_occ = 0.0;
+    }
+
+    let rmsnorm_k = step
+        .forward_graph()
+        .plan()
+        .stages()
+        .iter()
+        .filter(|s| matches!(s, FusedStage::RmsNorm(_)))
+        .count();
+
+    (max_regs, min_occ, total_spills, rmsnorm_k)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn benchmark_phase6_case(
+    ctx: &DeviceContext,
+    forward: &Graph,
+    label: &str,
+    layers: usize,
+    slots: usize,
+    config: TrainingPlanConfig,
+    baseline_naive_bytes_override: Option<usize>,
+    host_x: &[u8],
+    host_dy: &[u8],
+    host_f32_w: &[u8],
+    host_q4_w: &[u8],
+    cli: &CliArgs,
+) -> Result<(Phase6Row, usize, usize), Box<dyn std::error::Error>> {
+    let stream = ctx.stream(StreamKind::Compute);
+    let step = PlannedTrainingStep::compile(ctx, forward, config)?;
+    let stats = step.stats().clone();
+
+    // Initialize parameters once inside Region 1.
+    for pid in forward.parameters() {
+        if let Op::Parameter { name, .. } = &forward.node(pid).op {
+            let sz = forward.meta(pid).checked_byte_size()?;
+            let src = if forward.meta(pid).dtype.is_q4() {
+                &host_q4_w[..sz]
+            } else {
+                &host_f32_w[..sz]
+            };
+            step.upload_parameter(name, src, stream)?;
+        }
+    }
+
+    // Upload per-slot inputs & seed gradients inside Region 2.
+    let mut slot_inputs: Vec<HashMap<String, BufferSlice>> = Vec::with_capacity(slots);
+    for s in 0..slots {
+        let x_slice = step.upload_input_to_slot(s, "x", host_x, stream)?;
+        let _ = step.upload_seed_grad_to_slot(s, host_dy, stream)?;
+        slot_inputs.push(HashMap::from([("x".to_string(), x_slice)]));
+    }
+
+    let used_before = step.arena().arena().used();
+
+    let run_full_step = || -> Result<(), Box<dyn std::error::Error>> {
+        step.zero_weight_grads(stream)?;
+        // Pipeline schedule: F0..F{K-1}, then B0,W0, B1,W1, ...
+        for (s, inp) in slot_inputs.iter().enumerate() {
+            let _ = step.run_forward(stream, s, inp)?;
+        }
+        for s in 0..slots {
+            let _ = step.run_backward_input(stream, s, None)?;
+            let _ = step.run_backward_weight(stream, s, None)?;
+        }
+        Ok(())
+    };
+
+    for _ in 0..cli.warmup {
+        run_full_step()?;
+    }
+    stream.synchronize()?;
+
+    let start_ev = TimingEvent::new(ctx)?;
+    let end_ev = TimingEvent::new(ctx)?;
+    let mut samples_ms = Vec::with_capacity(cli.iters as usize);
+    for _ in 0..cli.iters {
+        start_ev.record(stream)?;
+        run_full_step()?;
+        end_ev.record(stream)?;
+        end_ev.synchronize()?;
+        samples_ms.push(f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?));
+    }
+
+    if step.arena().arena().used() != used_before {
+        return Err(format!(
+            "{label}: VRAM arena grew during execution ({used_before} -> {})",
+            step.arena().arena().used()
+        )
+        .into());
+    }
+
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let median_ms = samples_ms[samples_ms.len() / 2];
+
+    let naive_bytes = baseline_naive_bytes_override.unwrap_or(stats.naive_total_bytes);
+    let packed_bytes = stats.total_vram_bytes;
+    let weights_bytes = stats.weights_bytes + stats.grad_acc_bytes + stats.optimizer_bytes;
+    let saved_bytes = stats.saved_total_bytes;
+    let transient_bytes = stats.transient_peak_bytes;
+
+    let mib = 1024.0 * 1024.0;
+    let save_pct = if naive_bytes > 0 {
+        (1.0 - (packed_bytes as f64) / (naive_bytes as f64)) * 100.0
+    } else {
+        0.0
+    };
+    let recomp_pct = if stats.forward_flops > 0.0 {
+        (stats.recompute_flops / stats.forward_flops) * 100.0
+    } else {
+        0.0
+    };
+    // Useful F+B+W FLOPs = 3x forward FLOPs per microbatch (F + dX + dW).
+    let useful_flops = (slots as f64) * 3.0 * stats.forward_flops;
+    let tflops = useful_flops / (median_ms * 1e-3) / 1e12;
+    let (max_regs, min_occ_pct, spills, rmsnorm_k) = collect_step_jit_metrics(&step);
+
+    // Compute total discardable saved-tensor bytes across all slots for tight-budget targeting.
+    let discardable_saved_bytes: usize = step
+        .autograd()
+        .saved_tensors
+        .iter()
+        .map(|s| {
+            let sz = s.meta.checked_byte_size().unwrap_or(0);
+            ((sz + 255) & !255) * slots
+        })
+        .sum();
+
+    let row = Phase6Row {
+        benchmark: label.to_string(),
+        layers,
+        slots,
+        naive_mb: naive_bytes as f64 / mib,
+        packed_mb: packed_bytes as f64 / mib,
+        weights_mb: weights_bytes as f64 / mib,
+        saved_mb: saved_bytes as f64 / mib,
+        transient_mb: transient_bytes as f64 / mib,
+        save_pct,
+        remat_count: stats.remat_decisions_count,
+        recomp_pct,
+        fwd_k: stats.fwd_kernels,
+        dx_k: stats.dx_kernels,
+        dw_k: stats.dw_kernels,
+        rmsnorm_k,
+        fbw_ms: median_ms,
+        tflops,
+        max_regs,
+        min_occ_pct,
+        spills,
+    };
+
+    Ok((row, stats.naive_total_bytes, discardable_saved_bytes))
+}
+
+fn run_phase6_benchmarks(
+    ctx: &DeviceContext,
+    arch: TargetArch,
+    cli: &CliArgs,
+    rows: &mut Vec<Phase6Row>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const B: usize = 512;
+    const D: usize = 1024;
+    const H: usize = 2816;
+    const UNCONSTRAINED_BUDGET: usize = 6 * 1024 * 1024 * 1024;
+
+    let host_x = fill_f32_bytes(B * D, 0.03125);
+    let host_dy = fill_f32_bytes(B * D, 0.015625);
+    let host_f32_w = fill_f32_bytes(D, 1.0);
+    let host_q4_w = fill_q4_bytes(D * H, 32);
+
+    // (a) L=6, K=1: Unconstrained vs Cheap-Remat vs Tight Budget
+    // (b) L=12, K=1: Unconstrained vs Cheap-Remat vs Tight Budget
+    // (c) L=6, K=4 (4-microbatch 1F1B Pipeline): Unconstrained vs Tight Budget
+    let groups: &[(usize, usize, bool)] = &[(6, 1, true), (12, 1, true), (6, 4, false)];
+
+    for &(layers, slots, include_cheap) in groups {
+        let (forward, out_id) = build_phase6_ffn_stack(layers, B, D, H)?;
+        let ag_cfg = AutogradConfig::pretrain_q4_ste(out_id)
+            .with_decouple(DecoupleStrategy::ZeroBubbleBridged)
+            .with_seed_input("dy")
+            .with_accumulate_weight_grads(true);
+
+        // 1. Unconstrained baseline
+        let label_unc = format!("L{layers}_K{slots}_unconstrained");
+        let cfg_unc = TrainingPlanConfig::new(ag_cfg.clone(), UNCONSTRAINED_BUDGET, arch)
+            .with_num_slots(slots);
+        let (row_unc, base_naive_bytes, discardable_saved) = benchmark_phase6_case(
+            ctx,
+            &forward,
+            &label_unc,
+            layers,
+            slots,
+            cfg_unc,
+            None,
+            &host_x,
+            &host_dy,
+            &host_f32_w,
+            &host_q4_w,
+            cli,
+        )?;
+        let base_packed_bytes = (row_unc.packed_mb * 1024.0 * 1024.0).round() as usize;
+        rows.push(row_unc);
+
+        // 2. Cheap-Remat (threshold = 0.25 bytes/FLOP -> restores 1-pass RmsNorm fusion!)
+        if include_cheap {
+            let label_cheap = format!("L{layers}_K{slots}_cheap_remat");
+            let cfg_cheap = TrainingPlanConfig::new(ag_cfg.clone(), UNCONSTRAINED_BUDGET, arch)
+                .with_num_slots(slots)
+                .with_cheap_remat_threshold(Some(0.25));
+            let (row_cheap, _, _) = benchmark_phase6_case(
+                ctx,
+                &forward,
+                &label_cheap,
+                layers,
+                slots,
+                cfg_cheap,
+                Some(base_naive_bytes),
+                &host_x,
+                &host_dy,
+                &host_f32_w,
+                &host_q4_w,
+                cli,
+            )?;
+            rows.push(row_cheap);
+        }
+
+        // 3. Tight Budget (forces aggressive layer / GEMM checkpointing: ~75% of discardable saved)
+        let target_reduction = (discardable_saved * 3) / 4;
+        let tight_budget = base_packed_bytes.saturating_sub(target_reduction);
+        let tight_mb = tight_budget / (1024 * 1024);
+        let label_tight = format!("L{layers}_K{slots}_tight_{tight_mb}MB");
+        let cfg_tight = TrainingPlanConfig::new(ag_cfg.clone(), tight_budget, arch)
+            .with_num_slots(slots)
+            .with_cheap_remat_threshold(Some(0.25));
+        let (row_tight, _, _) = benchmark_phase6_case(
+            ctx,
+            &forward,
+            &label_tight,
+            layers,
+            slots,
+            cfg_tight,
+            Some(base_naive_bytes),
+            &host_x,
+            &host_dy,
+            &host_f32_w,
+            &host_q4_w,
+            cli,
+        )?;
+        rows.push(row_tight);
+    }
+
+    Ok(())
+}
+
+fn print_phase6_csv(rows: &[Phase6Row]) {
+    println!(
+        "benchmark,layers,slots,naive_mb,packed_mb,weights_mb,saved_mb,transient_mb,save_pct,remat_count,recomp_pct,fwd_k,dx_k,dw_k,rmsnorm_k,fbw_ms,tflops,max_regs,min_occ_pct,spills_bytes"
+    );
+    for r in rows {
+        println!(
+            "{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{},{:.2},{},{},{},{},{:.4},{:.3},{},{:.1},{}",
+            r.benchmark,
+            r.layers,
+            r.slots,
+            r.naive_mb,
+            r.packed_mb,
+            r.weights_mb,
+            r.saved_mb,
+            r.transient_mb,
+            r.save_pct,
+            r.remat_count,
+            r.recomp_pct,
+            r.fwd_k,
+            r.dx_k,
+            r.dw_k,
+            r.rmsnorm_k,
+            r.fbw_ms,
+            r.tflops,
+            r.max_regs,
+            r.min_occ_pct,
+            r.spills
+        );
+    }
+}
+
+fn print_phase6_table(ctx: &DeviceContext, arch: TargetArch, cli: &CliArgs, rows: &[Phase6Row]) {
+    let props = ctx.props();
+    println!(
+        "XLA-for-1080 Phase 6 Static Memory Planner & Remat Benchmark | GPU: {} ({}, {} SMs, {:.1} GB VRAM) | target={} | warmup={} iters={}",
+        props.name,
+        props.target_arch(),
+        props.sm_count,
+        props.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        arch,
+        cli.warmup,
+        cli.iters
+    );
+    println!("Stack: L layers of RMSNorm + SwiGLU Q4(g32) + Residual | B=512 D=1024 H=2816 | ZeroBubbleBridged + in-place grad_acc");
+    println!(
+        "{:<24} {:>8} {:>8} {:>8} {:>8} {:>7} {:>6} {:>5} {:>7} {:>11} {:>4} {:>9} {:>6} {:>4} {:>6} {:>5}",
+        "Benchmark",
+        "NaiveMB",
+        "PackMB",
+        "WgtMB",
+        "SavMB",
+        "TrnMB",
+        "Save%",
+        "Remat",
+        "Recmp%",
+        "Fwd/dX/dW",
+        "RmsK",
+        "F+B+W(ms)",
+        "TFLOPS",
+        "MaxR",
+        "MinOcc",
+        "Spill"
+    );
+    println!("{}", "-".repeat(144));
+    for r in rows {
+        let kernels = format!("{}/{}/{}", r.fwd_k, r.dx_k, r.dw_k);
+        println!(
+            "{:<24} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7.1} {:>5.1}% {:>5} {:>6.1}% {:>11} {:>4} {:>9.3} {:>6.2} {:>4} {:>5.1}% {:>5}",
+            r.benchmark,
+            r.naive_mb,
+            r.packed_mb,
+            r.weights_mb,
+            r.saved_mb,
+            r.transient_mb,
+            r.save_pct,
+            r.remat_count,
+            r.recomp_pct,
+            kernels,
+            r.rmsnorm_k,
+            r.fbw_ms,
+            r.tflops,
+            r.max_regs,
+            r.min_occ_pct,
+            r.spills
+        );
+    }
+}
+
 fn main() {
     let cli = parse_args();
     let ctx = DeviceContext::new(0).unwrap_or_else(|e| {
@@ -2060,6 +2512,20 @@ fn main() {
     let arch = cli
         .arch
         .unwrap_or_else(|| TargetArch::from_device_props(ctx.props()));
+
+    if is_phase6_filter(&cli.filter) {
+        let mut p6_rows = Vec::new();
+        if let Err(e) = run_phase6_benchmarks(&ctx, arch, &cli, &mut p6_rows) {
+            eprintln!("phase6 benchmark failed: {e}");
+            process::exit(1);
+        }
+        if cli.csv {
+            print_phase6_csv(&p6_rows);
+        } else {
+            print_phase6_table(&ctx, arch, &cli, &p6_rows);
+        }
+        return;
+    }
 
     if is_phase5_filter(&cli.filter) {
         // Single upfront 1024 MB VRAM arena (zero hot-loop cudaMalloc across F+B+W steps).

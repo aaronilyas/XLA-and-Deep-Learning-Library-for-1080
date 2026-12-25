@@ -6,7 +6,9 @@ pub mod dce;
 pub mod dtype;
 pub mod error;
 pub mod graph;
+pub mod memory_plan;
 pub mod op;
+pub mod remat;
 pub mod tensor;
 
 pub use autograd::{
@@ -17,7 +19,16 @@ pub use dce::{eliminate_dead_code, DceResult};
 pub use dtype::{align_up, q4_layout, DType, Q4Layout, Q4_SCALES_ALIGN};
 pub use error::{IrError, Result};
 pub use graph::{Graph, GraphBuilder};
+pub use memory_plan::{
+    pack_intervals, plan_graph_memory, plan_graph_memory_with_options, BufferAssignment,
+    BufferRequest, GraphMemoryPlan, GraphMemoryPlanOptions, IntervalPackingPlan,
+    DEFAULT_MEMORY_ALIGN,
+};
 pub use op::{GemmEpilogue, Node, NodeId, Op};
+pub use remat::{
+    estimate_op_flops, estimate_training_vram, rebuild_autograd_with_saved_set,
+    rematerialize_to_budget, RematConfig, RematDecision, RematResult, VramBreakdown,
+};
 pub use tensor::{broadcast_shape, contiguous_strides, TensorMeta};
 
 #[cfg(test)]
