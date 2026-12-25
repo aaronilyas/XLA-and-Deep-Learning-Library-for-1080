@@ -52,10 +52,14 @@ pub const TRANSFORMER_HELPER_THREADS: u32 = 256;
 const WARPS_PER_BLOCK: u32 = TRANSFORMER_HELPER_THREADS / 32;
 
 const EMB_FWD_NAME: &str = "transformer_embedding_fwd";
+const EMB_FWD_F16_NAME: &str = "transformer_embedding_fwd_f16";
 const EMB_BWD_NAME: &str = "transformer_embedding_bwd";
 const RMS_FWD_NAME: &str = "transformer_rmsnorm_fwd_inv";
+const RMS_FWD_F16_NAME: &str = "transformer_rmsnorm_fwd_inv_f16";
 const RESIDUAL_RMS_FWD_NAME: &str = "transformer_residual_rmsnorm_fwd_inv";
+const RESIDUAL_RMS_FWD_F16_NAME: &str = "transformer_residual_rmsnorm_fwd_inv_f16";
 const RMS_BWD_NAME: &str = "transformer_rmsnorm_bwd";
+const RMS_BWD_F16_NAME: &str = "transformer_rmsnorm_bwd_f16";
 const SWIGLU_FWD_NAME: &str = "transformer_swiglu_fwd";
 const SWIGLU_BWD_NAME: &str = "transformer_swiglu_bwd";
 const SWIGLU_FWD_F16_NAME: &str = "transformer_swiglu_fwd_f16";
@@ -391,6 +395,175 @@ impl EmbeddingFwdKernel {
         let mut p_out = arena.device_ptr(out)?;
         let mut d = d_model;
         let mut use_v4: u32 = u32::from(d_model.is_multiple_of(4) && ((p_emb | p_out) & 0xF) == 0);
+
+        let mut params: [*mut c_void; 5] = [
+            &mut p_emb as *mut u64 as *mut c_void,
+            &mut p_tok as *mut u64 as *mut c_void,
+            &mut p_out as *mut u64 as *mut c_void,
+            &mut d as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [num_tokens, 1, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 1b. EmbeddingFwdF16Kernel (Fused FP32 Emb Lookup -> Packed F16 Residual Out)
+// ============================================================================
+
+/// Emit PTX for [`EmbeddingFwdF16Kernel`] (`out_f16[t, d] = f16(emb_f32[tok[t], d])`).
+///
+/// Vectorized path (`D % 4 == 0`, 16 B aligned `emb`, 8 B aligned `out`) reads 4xFP32 via
+/// `ld.global.nc.v4.f32`, converts to IEEE 754 F16 via `cvt.rn.f16.f32` + `mov.b32`, and stores
+/// 4xF16 coalesced via `st.global.v2.u32`. Scalar `.b16` fallback handles arbitrary `D`.
+/// Targets `<= 32` regs, `0 B` SMEM, `100%` occ, `0` spills / `0` stack on `sm_61` & `sm_52`.
+pub fn emit_embedding_fwd_f16_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(2560);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {EMB_FWD_F16_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_emb,").unwrap();
+    writeln!(out, "    .param .u64 p_tok,").unwrap();
+    writeln!(out, "    .param .u64 p_out,").unwrap();
+    writeln!(out, "    .param .u32 p_d_model,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_bid, %r_d, %r_d4, %r_tok, %r_c, %r_v4, %r_p0, %r_p1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .b16 %h0, %h1;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_emb, %rd_tok, %rd_out, %rd_db4, %rd_db2, %rd_tmp, %rd_src, %rd_dst, %rd_off;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .f32 %f0, %f1, %f2, %f3;").unwrap();
+    writeln!(out, "    .reg .pred %p0;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_emb, [p_emb];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tok, [p_tok];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_out, [p_out];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_tok, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.u32 %r_tok, [%rd_tmp];").unwrap();
+
+    writeln!(out, "    mul.wide.u32 %rd_db4, %r_d, 4;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_db2, %r_d, 2;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_tok;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_off, %rd_tmp, %rd_db4;").unwrap();
+    writeln!(out, "    add.u64 %rd_emb, %rd_emb, %rd_off;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_off, %rd_tmp, %rd_db2;").unwrap();
+    writeln!(out, "    add.u64 %rd_out, %rd_out, %rd_off;").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_d4, %r_d, 2;").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "LOOP_V4:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_src, %rd_emb, %rd_off;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_out, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd_src];"
+    )
+    .unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %f0;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h1, %f1;").unwrap();
+    writeln!(out, "    mov.b32 %r_p0, {{%h0, %h1}};").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %f2;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h1, %f3;").unwrap();
+    writeln!(out, "    mov.b32 %r_p1, {{%h0, %h1}};").unwrap();
+    writeln!(out, "    st.global.v2.u32 [%rd_dst], {{%r_p0, %r_p1}};").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra LOOP_V4;").unwrap();
+
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "LOOP_S:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_src, %rd_emb, %rd_off;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_out, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f0, [%rd_src];").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %f0;").unwrap();
+    writeln!(out, "    st.global.b16 [%rd_dst], %h0;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra LOOP_S;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled `EmbeddingFwdF16Kernel` (`out_f16[t, d] = f16(emb_f32[tok[t], d])`).
+#[derive(Debug, Clone)]
+pub struct EmbeddingFwdF16Kernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+}
+
+impl EmbeddingFwdF16Kernel {
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_embedding_fwd_f16_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(EMB_FWD_F16_NAME)?;
+        Ok(Self { kernel, target })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(self.target, TRANSFORMER_HELPER_THREADS, self.jit_stats(), 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        emb_f32: BufferSlice,
+        tokens: BufferSlice,
+        out_f16: BufferSlice,
+        num_tokens: u32,
+        d_model: u32,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_model == 0 {
+            return Ok(());
+        }
+        let mut p_emb = arena.device_ptr(emb_f32)?;
+        let mut p_tok = arena.device_ptr(tokens)?;
+        let mut p_out = arena.device_ptr(out_f16)?;
+        let mut d = d_model;
+        let mut use_v4: u32 =
+            u32::from(d_model.is_multiple_of(4) && (p_emb & 0xF) == 0 && (p_out & 0x7) == 0);
 
         let mut params: [*mut c_void; 5] = [
             &mut p_emb as *mut u64 as *mut c_void,
@@ -873,6 +1046,321 @@ impl RmsNormFwdInvKernel {
 }
 
 // ============================================================================
+// 3a. RmsNormFwdInvF16Kernel (Packed F16 x -> FP32 y & inv_rms)
+// ============================================================================
+
+/// Emit PTX for [`RmsNormFwdInvF16Kernel`]:
+/// reads IEEE 754 `F16` `x [T, D]` via coalesced `ld.global.nc.v2.u32` (or scalar `.b16`),
+/// computes `inv_rms[t] = 1 / sqrt(mean(x[t]^2) + eps)` and `y[t, d] = x[t, d] * inv_rms[t] * gamma[d]`
+/// in pure FP32, and writes FP32 `y` (`v4.f32`) & FP32 `inv_rms`.
+/// `32 B` SMEM, `<= 32` regs, `100%` occ, `0` spills / `0` stack on `sm_61` & `sm_52`.
+pub fn emit_rmsnorm_fwd_inv_f16_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(4608);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {RMS_FWD_F16_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_x,").unwrap();
+    writeln!(out, "    .param .u64 p_gamma,").unwrap();
+    writeln!(out, "    .param .u64 p_y,").unwrap();
+    writeln!(out, "    .param .u64 p_inv_rms,").unwrap();
+    writeln!(out, "    .param .u32 p_d_model,").unwrap();
+    writeln!(out, "    .param .f32 p_inv_d,").unwrap();
+    writeln!(out, "    .param .f32 p_eps,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(out, "    .shared .align 16 .b8 smem[32];").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_bid, %r_lane, %r_warp, %r_shfl, %r_smem, %r_soff, %r_d, %r_d4, %r_c, %r_v4, %r_p0, %r_p1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .b16 %h0, %h1;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_x, %rd_g, %rd_y, %rd_inv, %rd_off, %rd_tmp, %rd_a, %rd_b;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %fx0, %fx1, %fx2, %fx3, %fg0, %fg1, %fg2, %fg3, %f_sum, %f_peer, %f_inv, %f_t;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .pred %p0, %p_red;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_x, [p_x];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_g, [p_gamma];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_y, [p_y];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_inv, [p_inv_rms];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    // Row base pointers (64-bit safe): y is FP32 (bid*d*4), x is F16 (bid*d*2)
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_off, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_off, %rd_off, %rd_tmp;").unwrap();
+    writeln!(out, "    add.u64 %rd_y, %rd_y, %rd_off;").unwrap();
+    writeln!(out, "    shr.u64 %rd_off, %rd_off, 1;").unwrap();
+    writeln!(out, "    add.u64 %rd_x, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_inv, %rd_inv, %rd_off;").unwrap();
+
+    writeln!(out, "    mov.f32 %f_sum, 0f00000000;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_d4, %r_d, 2;").unwrap();
+    writeln!(out, "    setp.gt.u32 %p0, %r_d4, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    @%p0 bra STREAM_V4;").unwrap();
+
+    // ---- 1-Pass Register-Cached Fast Path (D <= 1024, D % 4 == 0) ----
+    writeln!(out, "    setp.lt.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_REDUCE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx0, %fx0, %f_sum;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx1, %fx1, %f_sum;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx2, %fx2, %f_sum;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx3, %fx3, %f_sum;").unwrap();
+
+    writeln!(out, "FAST_REDUCE:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RF16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @%p0 st.global.f32 [%rd_inv], %f_inv;").unwrap();
+
+    writeln!(out, "    setp.ge.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_y, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %f_inv;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    writeln!(out, "    bra DONE;").unwrap();
+
+    // ---- Streaming V4 Path (D > 1024, D % 4 == 0) ----
+    writeln!(out, "STREAM_V4:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "SV4_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra SV4_RED;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx0, %fx0, %f_sum;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx1, %fx1, %f_sum;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx2, %fx2, %f_sum;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx3, %fx3, %f_sum;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra SV4_P1;").unwrap();
+
+    writeln!(out, "SV4_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RSV16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @%p0 st.global.f32 [%rd_inv], %f_inv;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "SV4_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %f_inv;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    add.u64 %rd_b, %rd_y, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra SV4_P2;").unwrap();
+
+    // ---- Scalar Fallback ----
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "SC_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra SC_RED;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h0, [%rd_a];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx0, %fx0, %f_sum;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra SC_P1;").unwrap();
+
+    writeln!(out, "SC_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RSC16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @%p0 st.global.f32 [%rd_inv], %f_inv;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "SC_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h0, [%rd_a];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    mul.rn.f32 %fx0, %fx0, %f_inv;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fx0, %fx0, %fg0;").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_y, %rd_off;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_b], %fx0;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra SC_P2;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled `RmsNormFwdInvF16Kernel` reading F16 `x` and writing FP32 `y` & `inv_rms`.
+#[derive(Debug, Clone)]
+pub struct RmsNormFwdInvF16Kernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+}
+
+impl RmsNormFwdInvF16Kernel {
+    pub const SMEM_BYTES: u32 = 32;
+
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_rmsnorm_fwd_inv_f16_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(RMS_FWD_F16_NAME)?;
+        Ok(Self { kernel, target })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(
+            self.target,
+            TRANSFORMER_HELPER_THREADS,
+            self.jit_stats(),
+            Self::SMEM_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        x_f16: BufferSlice,
+        gamma_f32: BufferSlice,
+        y_f32: BufferSlice,
+        inv_rms_f32: BufferSlice,
+        num_tokens: u32,
+        d_model: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_model == 0 {
+            return Ok(());
+        }
+        let mut p_x = arena.device_ptr(x_f16)?;
+        let mut p_g = arena.device_ptr(gamma_f32)?;
+        let mut p_y = arena.device_ptr(y_f32)?;
+        let mut p_inv = arena.device_ptr(inv_rms_f32)?;
+        let mut d = d_model;
+        let mut inv_d = 1.0f32 / (d_model as f32);
+        let mut eps_val = eps;
+        let mut use_v4: u32 = u32::from(
+            d_model.is_multiple_of(4) && (p_x & 0x7) == 0 && ((p_g | p_y) & 0xF) == 0,
+        );
+
+        let mut params: [*mut c_void; 8] = [
+            &mut p_x as *mut u64 as *mut c_void,
+            &mut p_g as *mut u64 as *mut c_void,
+            &mut p_y as *mut u64 as *mut c_void,
+            &mut p_inv as *mut u64 as *mut c_void,
+            &mut d as *mut u32 as *mut c_void,
+            &mut inv_d as *mut f32 as *mut c_void,
+            &mut eps_val as *mut f32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [num_tokens, 1, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
 // 3b. ResidualRmsNormFwdInvKernel (Fused y = x_res + delta; y_norm = rmsnorm(y))
 // ============================================================================
 
@@ -1223,6 +1711,428 @@ impl ResidualRmsNormFwdInvKernel {
         let mut eps_val = eps;
         let mut use_v4: u32 = u32::from(
             d_model.is_multiple_of(4) && ((p_x_res | p_delta | p_g | p_y | p_yn) & 0xF) == 0,
+        );
+
+        let mut params: [*mut c_void; 10] = [
+            &mut p_x_res as *mut u64 as *mut c_void,
+            &mut p_delta as *mut u64 as *mut c_void,
+            &mut p_g as *mut u64 as *mut c_void,
+            &mut p_y as *mut u64 as *mut c_void,
+            &mut p_yn as *mut u64 as *mut c_void,
+            &mut p_inv as *mut u64 as *mut c_void,
+            &mut d as *mut u32 as *mut c_void,
+            &mut inv_d as *mut f32 as *mut c_void,
+            &mut eps_val as *mut f32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [num_tokens, 1, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 3c. ResidualRmsNormFwdInvF16Kernel (F16 x_res + F32 delta -> F16 y_out + F32 y_norm & inv_rms)
+// ============================================================================
+
+/// Emit PTX for [`ResidualRmsNormFwdInvF16Kernel`]:
+/// - Reads F16 `x_res [T, D]` (`ld.global.v2.u32`) and FP32 `delta [T, D]` (`ld.global.nc.v4.f32`)
+/// - Computes `y_f16 = f16(f32(x_res) + delta)` in FP32 and stores packed F16 `y_out` (`st.global.v2.u32`)
+///   (supports `y_out == x_res` in-place or distinct; `delta` is FP32 and never aliases `y_out`)
+/// - Computes `inv_rms[t]` and `y_norm[t, d]` in pure FP32 from the exact stored F16 `y_out`
+///   values so `RematPolicy::{None, CheapRemat, EveryK, Full}` and `RmsNormBwdF16Kernel` are
+///   100% consistent.
+///
+/// `32 B` SMEM, `<= 32` regs, `100%` occ, `0` spills / `0` stack on `sm_61` & `sm_52`.
+pub fn emit_residual_rmsnorm_fwd_inv_f16_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(6144);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {RESIDUAL_RMS_FWD_F16_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_x_res,").unwrap();
+    writeln!(out, "    .param .u64 p_delta,").unwrap();
+    writeln!(out, "    .param .u64 p_gamma,").unwrap();
+    writeln!(out, "    .param .u64 p_y,").unwrap();
+    writeln!(out, "    .param .u64 p_y_norm,").unwrap();
+    writeln!(out, "    .param .u64 p_inv_rms,").unwrap();
+    writeln!(out, "    .param .u32 p_d_model,").unwrap();
+    writeln!(out, "    .param .f32 p_inv_d,").unwrap();
+    writeln!(out, "    .param .f32 p_eps,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(out, "    .shared .align 16 .b8 smem[32];").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_bid, %r_lane, %r_warp, %r_shfl, %r_smem, %r_soff, %r_d, %r_d4, %r_c, %r_v4, %r_p0, %r_p1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .b16 %h0, %h1;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_roff, %rd_off, %rd_tmp, %rd_a, %rd_b;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %fx0, %fx1, %fx2, %fx3, %fg0, %fg1, %fg2, %fg3, %f_sum, %f_peer, %f_inv, %f_t;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .pred %p0, %p_red;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
+
+    writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    // FP32 row byte offset (64-bit safe): bid * d * 4 (F16 row byte offset is %rd_roff >> 1)
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+
+    writeln!(out, "    mov.f32 %f_sum, 0f00000000;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_d4, %r_d, 2;").unwrap();
+    writeln!(out, "    setp.gt.u32 %p0, %r_d4, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    @%p0 bra STREAM_V4;").unwrap();
+
+    // ---- 1-Pass Register-Cached Fast Path (D <= 1024, D % 4 == 0) ----
+    writeln!(out, "    setp.lt.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_REDUCE;").unwrap();
+    // Load F16 x_res
+    writeln!(out, "    shr.u64 %rd_b, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x_res];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    ld.global.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    // Load FP32 delta
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_delta];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    add.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    // Quantize residual sum to IEEE 754 F16, store packed v2.u32, and keep exact F16 value in FP32
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %fx0;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h1, %fx1;").unwrap();
+    writeln!(out, "    mov.b32 %r_p0, {{%h0, %h1}};").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %fx2;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h1, %fx3;").unwrap();
+    writeln!(out, "    mov.b32 %r_p1, {{%h0, %h1}};").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    st.global.v2.u32 [%rd_b], {{%r_p0, %r_p1}};").unwrap();
+    for i in 0..4 {
+        writeln!(out, "    fma.rn.f32 %f_sum, %fx{i}, %fx{i}, %f_sum;").unwrap();
+    }
+
+    writeln!(out, "FAST_REDUCE:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RRF16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_NORM;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %f_inv;").unwrap();
+
+    writeln!(out, "FAST_NORM:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %f_inv;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y_norm];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    writeln!(out, "    bra DONE;").unwrap();
+
+    // ---- Streaming V4 Path (D > 1024, D % 4 == 0) ----
+    writeln!(out, "STREAM_V4:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSV4_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra RRSV4_RED;").unwrap();
+    writeln!(out, "    shr.u64 %rd_b, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x_res];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    ld.global.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_delta];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    add.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %fx0;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h1, %fx1;").unwrap();
+    writeln!(out, "    mov.b32 %r_p0, {{%h0, %h1}};").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %fx2;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h1, %fx3;").unwrap();
+    writeln!(out, "    mov.b32 %r_p1, {{%h0, %h1}};").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    st.global.v2.u32 [%rd_b], {{%r_p0, %r_p1}};").unwrap();
+    for i in 0..4 {
+        writeln!(out, "    fma.rn.f32 %f_sum, %fx{i}, %fx{i}, %f_sum;").unwrap();
+    }
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSV4_P1;").unwrap();
+
+    writeln!(out, "RRSV4_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RRSV16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra RRSV4_P2_INIT;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %f_inv;").unwrap();
+
+    writeln!(out, "RRSV4_P2_INIT:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSV4_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    shr.u64 %rd_b, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    ld.global.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %f_inv;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y_norm];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSV4_P2;").unwrap();
+
+    // ---- Scalar Fallback ----
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSC_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra RRSC_RED;").unwrap();
+    writeln!(out, "    shr.u64 %rd_b, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x_res];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    ld.global.b16 %h0, [%rd_a];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_delta];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    add.rn.f32 %fx0, %fx0, %fg0;").unwrap();
+    writeln!(out, "    cvt.rn.f16.f32 %h0, %fx0;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    st.global.b16 [%rd_b], %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx0, %fx0, %f_sum;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSC_P1;").unwrap();
+
+    writeln!(out, "RRSC_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RRSC16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra RRSC_P2_INIT;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %f_inv;").unwrap();
+
+    writeln!(out, "RRSC_P2_INIT:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSC_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    shr.u64 %rd_b, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_b;").unwrap();
+    writeln!(out, "    ld.global.b16 %h0, [%rd_a];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    mul.rn.f32 %fx0, %fx0, %f_inv;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fx0, %fx0, %fg0;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y_norm];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_b], %fx0;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSC_P2;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled `ResidualRmsNormFwdInvF16Kernel` fusing F16 residual storage with FP32 addition &
+/// RMSNorm (`y_f16 = f16(x_res_f16 + delta_f32); y_norm_f32 = rmsnorm(y_f16)`).
+#[derive(Debug, Clone)]
+pub struct ResidualRmsNormFwdInvF16Kernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+}
+
+impl ResidualRmsNormFwdInvF16Kernel {
+    pub const SMEM_BYTES: u32 = 32;
+
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_residual_rmsnorm_fwd_inv_f16_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(RESIDUAL_RMS_FWD_F16_NAME)?;
+        Ok(Self { kernel, target })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(
+            self.target,
+            TRANSFORMER_HELPER_THREADS,
+            self.jit_stats(),
+            Self::SMEM_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        x_res_f16: BufferSlice,
+        delta_f32: BufferSlice,
+        gamma_f32: BufferSlice,
+        y_out_f16: BufferSlice,
+        y_norm_out_f32: BufferSlice,
+        inv_rms_out_f32: BufferSlice,
+        num_tokens: u32,
+        d_model: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_model == 0 {
+            return Ok(());
+        }
+        let mut p_x_res = arena.device_ptr(x_res_f16)?;
+        let mut p_delta = arena.device_ptr(delta_f32)?;
+        let mut p_g = arena.device_ptr(gamma_f32)?;
+        let mut p_y = arena.device_ptr(y_out_f16)?;
+        let mut p_yn = arena.device_ptr(y_norm_out_f32)?;
+        let mut p_inv = arena.device_ptr(inv_rms_out_f32)?;
+        let mut d = d_model;
+        let mut inv_d = 1.0f32 / (d_model as f32);
+        let mut eps_val = eps;
+        let mut use_v4: u32 = u32::from(
+            d_model.is_multiple_of(4)
+                && ((p_x_res | p_y) & 0x7) == 0
+                && ((p_delta | p_g | p_yn) & 0xF) == 0,
         );
 
         let mut params: [*mut c_void; 10] = [
@@ -1734,6 +2644,547 @@ impl RmsNormBwdKernel {
         let mut acc: u32 = u32::from(accumulate_dx);
         let mut use_v4: u32 =
             u32::from(d_model.is_multiple_of(4) && ((p_x | p_g | p_dy | p_dx | p_dg) & 0xF) == 0);
+
+        let grid_x = if use_v4 != 0 && d_model <= TRANSFORMER_HELPER_THREADS * 4 {
+            num_tokens
+                .min(self.sm_count.saturating_mul(self.blocks_per_sm))
+                .max(1)
+        } else {
+            num_tokens
+        };
+
+        let mut params: [*mut c_void; 11] = [
+            &mut p_x as *mut u64 as *mut c_void,
+            &mut p_g as *mut u64 as *mut c_void,
+            &mut p_inv as *mut u64 as *mut c_void,
+            &mut p_dy as *mut u64 as *mut c_void,
+            &mut p_dx as *mut u64 as *mut c_void,
+            &mut p_dg as *mut u64 as *mut c_void,
+            &mut t as *mut u32 as *mut c_void,
+            &mut d as *mut u32 as *mut c_void,
+            &mut inv_d as *mut f32 as *mut c_void,
+            &mut acc as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [grid_x, 1, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 4b. RmsNormBwdF16Kernel (Packed F16 x + Pure FP32 Gradients & SMEM d_gamma)
+// ============================================================================
+
+/// Emit PTX for [`RmsNormBwdF16Kernel`]:
+/// exact same persistent grid-stride bank-conflict-free SMEM `d_gamma` (`4128 B`) + `accumulate_dx`
+/// design as [`RmsNormBwdKernel`], reading `x [T, D]` as packed IEEE 754 `F16`
+/// (`ld.global.nc.v2.u32` + `cvt.f32.f16`, or scalar `.b16` fallback) while keeping `gamma`,
+/// `inv_rms`, `d_y`, `d_x`, and `d_gamma` in pure FP32.
+/// Targets `<= 32` regs, `100%` occ, `0` spills / `0` stack on `sm_61` & `sm_52`.
+pub fn emit_rmsnorm_bwd_f16_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(8704);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {RMS_BWD_F16_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_x,").unwrap();
+    writeln!(out, "    .param .u64 p_gamma,").unwrap();
+    writeln!(out, "    .param .u64 p_inv_rms,").unwrap();
+    writeln!(out, "    .param .u64 p_dy,").unwrap();
+    writeln!(out, "    .param .u64 p_dx,").unwrap();
+    writeln!(out, "    .param .u64 p_dgamma,").unwrap();
+    writeln!(out, "    .param .u32 p_num_tokens,").unwrap();
+    writeln!(out, "    .param .u32 p_d_model,").unwrap();
+    writeln!(out, "    .param .f32 p_inv_d,").unwrap();
+    writeln!(out, "    .param .u32 p_accum_dx,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(out, "    .shared .align 16 .b8 smem[4128];").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_bid, %r_lane, %r_warp, %r_shfl, %r_smem, %r_soff, %r_dg_soff, %r_t, %r_row, %r_step, %r_d, %r_d4, %r_c, %r_acc, %r_v4, %r_p0, %r_p1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .b16 %h0, %h1;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_roff, %rd_off, %rd_tmp, %rd_a;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %fx0, %fx1, %fx2, %fx3, %fd0, %fd1, %fd2, %fd3, %fg0, %fg1, %fg2, %fg3;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %f_inv, %f_dot, %f_peer, %f_coeff, %f_t;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .pred %p0, %p_acc, %p_red;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
+
+    writeln!(out, "    ld.param.u32 %r_t, [p_num_tokens];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_acc, [p_accum_dx];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+    writeln!(out, "    setp.ne.u32 %p_acc, %r_acc, 0;").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_d4, %r_d, 2;").unwrap();
+    writeln!(out, "    setp.gt.u32 %p0, %r_d4, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    @%p0 bra STREAM_V4;").unwrap();
+
+    // ---- Persistent Grid-Stride 1-Pass Fast Path (D <= 1024, D % 4 == 0) ----
+    writeln!(out, "    shl.b32 %r_dg_soff, %r_tid, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_dg_soff, %r_dg_soff, %r_smem;").unwrap();
+    writeln!(out, "    add.u32 %r_dg_soff, %r_dg_soff, 32;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_LOOP_INIT;").unwrap();
+    for i in 0..4 {
+        let off = i * 1024;
+        if off == 0 {
+            writeln!(out, "    st.shared.f32 [%r_dg_soff], 0f00000000;").unwrap();
+        } else {
+            writeln!(out, "    st.shared.f32 [%r_dg_soff+{off}], 0f00000000;").unwrap();
+        }
+    }
+
+    writeln!(out, "FAST_LOOP_INIT:").unwrap();
+    writeln!(out, "    mov.u32 %r_row, %r_bid;").unwrap();
+    writeln!(out, "    mov.u32 %r_step, %nctaid.x;").unwrap();
+
+    writeln!(out, "FAST_ROW_LOOP:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_row, %r_t;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_DG_FLUSH;").unwrap();
+
+    // FP32 row byte offset & inv_rms[row]
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_row;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_row, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f_inv, [%rd_a];").unwrap();
+
+    writeln!(out, "    mov.f32 %f_dot, 0f00000000;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_REDUCE;").unwrap();
+
+    // Load packed F16 x FIRST so %r_p0/%r_p1/%h0/%h1 die before %fd/%fg become live
+    writeln!(out, "    shr.u64 %rd_a, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+
+    for i in 0..4 {
+        let off = i * 1024;
+        writeln!(out, "    mul.rn.f32 %f_t, %fd{i}, %fx{i};").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_t, %f_t, %f_inv;").unwrap();
+        if off == 0 {
+            writeln!(out, "    ld.shared.f32 %f_peer, [%r_dg_soff];").unwrap();
+            writeln!(out, "    add.rn.f32 %f_peer, %f_peer, %f_t;").unwrap();
+            writeln!(out, "    st.shared.f32 [%r_dg_soff], %f_peer;").unwrap();
+        } else {
+            writeln!(out, "    ld.shared.f32 %f_peer, [%r_dg_soff+{off}];").unwrap();
+            writeln!(out, "    add.rn.f32 %f_peer, %f_peer, %f_t;").unwrap();
+            writeln!(out, "    st.shared.f32 [%r_dg_soff+{off}], %f_peer;").unwrap();
+        }
+        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_dot, %fd{i}, %fx{i}, %f_dot;").unwrap();
+    }
+
+    writeln!(out, "FAST_REDUCE:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_dot", "RBF16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_inv, %f_inv;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_coeff, %f_t;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_coeff, %f_dot;").unwrap();
+    writeln!(out, "    neg.f32 %f_coeff, %f_coeff;").unwrap();
+
+    writeln!(out, "    setp.ge.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_ROW_NEXT;").unwrap();
+    for i in 0..4 {
+        writeln!(out, "    fma.rn.f32 %fd{i}, %fx{i}, %f_coeff, %fd{i};").unwrap();
+        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %f_inv;").unwrap();
+    }
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dx];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    @!%p_acc bra FAST_ST;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    add.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "FAST_ST:").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_a], {{%fd0, %fd1, %fd2, %fd3}};"
+    )
+    .unwrap();
+
+    writeln!(out, "FAST_ROW_NEXT:").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_step;").unwrap();
+    writeln!(out, "    bra FAST_ROW_LOOP;").unwrap();
+
+    writeln!(out, "FAST_DG_FLUSH:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dgamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    for i in 0..4 {
+        let soff = i * 1024;
+        let goff = i * 4;
+        if soff == 0 {
+            writeln!(out, "    ld.shared.f32 %f_t, [%r_dg_soff];").unwrap();
+        } else {
+            writeln!(out, "    ld.shared.f32 %f_t, [%r_dg_soff+{soff}];").unwrap();
+        }
+        if goff == 0 {
+            writeln!(out, "    red.global.add.f32 [%rd_a], %f_t;").unwrap();
+        } else {
+            writeln!(out, "    red.global.add.f32 [%rd_a+{goff}], %f_t;").unwrap();
+        }
+    }
+    writeln!(out, "    bra DONE;").unwrap();
+
+    // ---- Streaming V4 Path (D > 1024, D % 4 == 0; 1 CTA per row) ----
+    writeln!(out, "STREAM_V4:").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f_inv, [%rd_a];").unwrap();
+    writeln!(out, "    mov.f32 %f_dot, 0f00000000;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "BSV4_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra BSV4_RED;").unwrap();
+    writeln!(out, "    shr.u64 %rd_a, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dgamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    for i in 0..4 {
+        let off = i * 4;
+        writeln!(out, "    mul.rn.f32 %f_t, %fd{i}, %fx{i};").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_t, %f_t, %f_inv;").unwrap();
+        if off == 0 {
+            writeln!(out, "    red.global.add.f32 [%rd_a], %f_t;").unwrap();
+        } else {
+            writeln!(out, "    red.global.add.f32 [%rd_a+{off}], %f_t;").unwrap();
+        }
+        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_dot, %fd{i}, %fx{i}, %f_dot;").unwrap();
+    }
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra BSV4_P1;").unwrap();
+
+    writeln!(out, "BSV4_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_dot", "RBSV16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_inv, %f_inv;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_coeff, %f_t;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_coeff, %f_dot;").unwrap();
+    writeln!(out, "    neg.f32 %f_coeff, %f_coeff;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "BSV4_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    shr.u64 %rd_a, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_a];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx3, %h1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
+        writeln!(out, "    fma.rn.f32 %fd{i}, %fx{i}, %f_coeff, %fd{i};").unwrap();
+        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %f_inv;").unwrap();
+    }
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dx];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    @!%p_acc bra BSV4_ST;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    add.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "BSV4_ST:").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_a], {{%fd0, %fd1, %fd2, %fd3}};"
+    )
+    .unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra BSV4_P2;").unwrap();
+
+    // ---- Scalar Fallback (1 CTA per row) ----
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f_inv, [%rd_a];").unwrap();
+    writeln!(out, "    mov.f32 %f_dot, 0f00000000;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "BSC_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra BSC_RED;").unwrap();
+    writeln!(out, "    shr.u64 %rd_a, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h0, [%rd_a];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fd0, [%rd_a];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_t, %fd0, %fx0;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_t, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dgamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    red.global.add.f32 [%rd_a], %f_t;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fd0, %fd0, %fg0;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_dot, %fd0, %fx0, %f_dot;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra BSC_P1;").unwrap();
+
+    writeln!(out, "BSC_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_dot", "RBSC16");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_inv, %f_inv;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_coeff, %f_t;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_coeff, %f_coeff, %f_dot;").unwrap();
+    writeln!(out, "    neg.f32 %f_coeff, %f_coeff;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "BSC_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    shr.u64 %rd_a, %rd_roff, 1;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_tmp, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h0, [%rd_a];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fx0, %h0;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fd0, [%rd_a];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    mul.rn.f32 %fd0, %fd0, %fg0;").unwrap();
+    writeln!(out, "    fma.rn.f32 %fd0, %fx0, %f_coeff, %fd0;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fd0, %fd0, %f_inv;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dx];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    @!%p_acc bra BSC_ST;").unwrap();
+    writeln!(out, "    ld.global.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    add.rn.f32 %fd0, %fd0, %fg0;").unwrap();
+    writeln!(out, "BSC_ST:").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %fd0;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra BSC_P2;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled `RmsNormBwdF16Kernel` reading F16 `x` and computing FP32 `d_x` & `d_gamma` in 1 pass.
+#[derive(Debug, Clone)]
+pub struct RmsNormBwdF16Kernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+    sm_count: u32,
+    blocks_per_sm: u32,
+}
+
+impl RmsNormBwdF16Kernel {
+    pub const SMEM_BYTES: u32 = 4128;
+
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_rmsnorm_bwd_f16_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(RMS_BWD_F16_NAME)?;
+        let sm_count = ctx.props().sm_count.max(1) as u32;
+        let blocks_per_sm = occupancy_from_jit_stats(
+            target,
+            TRANSFORMER_HELPER_THREADS,
+            kernel.jit_stats(),
+            Self::SMEM_BYTES,
+        )
+        .map(|o| o.active_blocks_per_sm.max(1))
+        .unwrap_or(6);
+        Ok(Self {
+            kernel,
+            target,
+            sm_count,
+            blocks_per_sm,
+        })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(
+            self.target,
+            TRANSFORMER_HELPER_THREADS,
+            self.jit_stats(),
+            Self::SMEM_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        x_f16: BufferSlice,
+        gamma_f32: BufferSlice,
+        inv_rms_f32: BufferSlice,
+        d_y_f32: BufferSlice,
+        d_x_f32: BufferSlice,
+        d_gamma_f32: BufferSlice,
+        num_tokens: u32,
+        d_model: u32,
+        accumulate_dx: bool,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_model == 0 {
+            return Ok(());
+        }
+        let mut p_x = arena.device_ptr(x_f16)?;
+        let mut p_g = arena.device_ptr(gamma_f32)?;
+        let mut p_inv = arena.device_ptr(inv_rms_f32)?;
+        let mut p_dy = arena.device_ptr(d_y_f32)?;
+        let mut p_dx = arena.device_ptr(d_x_f32)?;
+        let mut p_dg = arena.device_ptr(d_gamma_f32)?;
+        let mut t = num_tokens;
+        let mut d = d_model;
+        let mut inv_d = 1.0f32 / (d_model as f32);
+        let mut acc: u32 = u32::from(accumulate_dx);
+        let mut use_v4: u32 = u32::from(
+            d_model.is_multiple_of(4)
+                && (p_x & 0x7) == 0
+                && ((p_g | p_dy | p_dx | p_dg) & 0xF) == 0,
+        );
 
         let grid_x = if use_v4 != 0 && d_model <= TRANSFORMER_HELPER_THREADS * 4 {
             num_tokens
@@ -3210,6 +4661,12 @@ pub struct Transformer4BitConfig {
     /// halving `gate_up` VRAM in both Region 2 and Region 3 `ckpt_work` while computing SwiGLU
     /// forward/backward in FP32 via [`SwiGluFwdF16Kernel`] / [`SwiGluBwdF16Kernel`].
     pub f16_gate_up: bool,
+    /// When `true`, stores residual stream buffers (`layer_x_in[0..L]`, `x_mid`, `x_final_in`) in
+    /// IEEE 754 `F16` (2 B/elem instead of 4 B/elem) while keeping all residual additions,
+    /// RMSNorm outputs (`x_norm1`/`x_norm2`), `inv_rms`, and gradients (`d_x`, `d_branch`,
+    /// `d_gamma`) in pure FP32 via [`EmbeddingFwdF16Kernel`], [`RmsNormFwdInvF16Kernel`],
+    /// [`ResidualRmsNormFwdInvF16Kernel`], and [`RmsNormBwdF16Kernel`].
+    pub f16_residual: bool,
     pub lm_head_chunk_tokens: usize,
     pub num_slots: usize,
     pub arch: TargetArch,
@@ -3241,6 +4698,7 @@ impl Transformer4BitConfig {
             remat_policy: None,
             streaming_optimizer: false,
             f16_gate_up: true,
+            f16_residual: true,
             lm_head_chunk_tokens: 2048,
             num_slots: 1,
             arch,
@@ -3275,6 +4733,14 @@ impl Transformer4BitConfig {
     #[inline]
     pub const fn with_f16_gate_up(mut self, enabled: bool) -> Self {
         self.f16_gate_up = enabled;
+        self
+    }
+
+    /// Enables or disables fused F16 storage for residual stream buffers (`layer_x_in`, `x_mid`,
+    /// `x_final_in`).
+    #[inline]
+    pub const fn with_f16_residual(mut self, enabled: bool) -> Self {
+        self.f16_residual = enabled;
         self
     }
 
@@ -3548,6 +5014,8 @@ impl LayerWorkOffsets {
     fn plan(p: &mut BumpPlanner, cfg: &Transformer4BitConfig, save_cheap_acts: bool) -> Self {
         let t = cfg.num_tokens();
         let td = t * cfg.d_model * 4;
+        let resid_elem_bytes = if cfg.f16_residual { 2 } else { 4 };
+        let td_resid = t * cfg.d_model * resid_elem_bytes;
         let tqkv = t * cfg.d_qkv() * 4;
         let tf = t * cfg.d_ffn * 4;
         let gate_up_elem_bytes = if cfg.f16_gate_up { 2 } else { 4 };
@@ -3568,7 +5036,7 @@ impl LayerWorkOffsets {
             qkv: p.alloc(tqkv),
             attn_o: p.alloc(td),
             attn_lse: p.alloc(lse_b),
-            x_mid: p.alloc(td),
+            x_mid: p.alloc(td_resid),
             inv_rms2: p.alloc(t_f32),
             x_norm2: if save_cheap_acts {
                 Some(p.alloc(td))
@@ -3676,12 +5144,13 @@ impl ActivationPlan {
         let v = cfg.vocab_size;
 
         // Region 2: Saved Activations per slot
+        let resid_elem_bytes = if cfg.f16_residual { 2 } else { 4 };
         let mut r2 = BumpPlanner::new();
         let token_ids_r = r2.alloc(t * 4);
         let target_ids_r = r2.alloc(t * 4);
         let mut layer_x_in_r = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
-            layer_x_in_r.push(r2.alloc(t * d * 4));
+            layer_x_in_r.push(r2.alloc(t * d * resid_elem_bytes));
         }
         let save_cheap = policy.saves_cheap_acts();
         let mut layer_work_r = Vec::with_capacity(cfg.n_layers);
@@ -3694,7 +5163,7 @@ impl ActivationPlan {
                 layer_work_r.push(None);
             }
         }
-        let x_final_in_r = r2.alloc(t * d * 4);
+        let x_final_in_r = r2.alloc(t * d * resid_elem_bytes);
         let inv_rms_final_r = r2.alloc(t * 4);
         let slot_bytes = r2.total_aligned();
         let slot_offsets = SlotOffsets {
@@ -4043,10 +5512,14 @@ pub struct Transformer4BitEngine {
     adamw_f32: AdamWF32Kernel,
     adamw_q4: AdamWQ4StochasticKernel,
     emb_fwd: EmbeddingFwdKernel,
+    emb_fwd_f16: Option<EmbeddingFwdF16Kernel>,
     emb_bwd: EmbeddingBwdKernel,
     rmsnorm_fwd: RmsNormFwdInvKernel,
+    rmsnorm_fwd_f16: Option<RmsNormFwdInvF16Kernel>,
     residual_rmsnorm_fwd: ResidualRmsNormFwdInvKernel,
+    residual_rmsnorm_fwd_f16: Option<ResidualRmsNormFwdInvF16Kernel>,
     rmsnorm_bwd: RmsNormBwdKernel,
+    rmsnorm_bwd_f16: Option<RmsNormBwdF16Kernel>,
     swiglu_fwd: SwiGluFwdKernel,
     swiglu_bwd: SwiGluBwdKernel,
     swiglu_fwd_f16: Option<SwiGluFwdF16Kernel>,
@@ -4114,6 +5587,17 @@ impl Transformer4BitEngine {
         let rmsnorm_fwd = RmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
         let residual_rmsnorm_fwd = ResidualRmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
         let rmsnorm_bwd = RmsNormBwdKernel::compile(ctx, cfg.arch)?;
+        let (emb_fwd_f16, rmsnorm_fwd_f16, residual_rmsnorm_fwd_f16, rmsnorm_bwd_f16) =
+            if cfg.f16_residual {
+                (
+                    Some(EmbeddingFwdF16Kernel::compile(ctx, cfg.arch)?),
+                    Some(RmsNormFwdInvF16Kernel::compile(ctx, cfg.arch)?),
+                    Some(ResidualRmsNormFwdInvF16Kernel::compile(ctx, cfg.arch)?),
+                    Some(RmsNormBwdF16Kernel::compile(ctx, cfg.arch)?),
+                )
+            } else {
+                (None, None, None, None)
+            };
         let swiglu_fwd = SwiGluFwdKernel::compile(ctx, cfg.arch)?;
         let swiglu_bwd = SwiGluBwdKernel::compile(ctx, cfg.arch)?;
         let (swiglu_fwd_f16, swiglu_bwd_f16) = if cfg.f16_gate_up {
@@ -4334,10 +5818,14 @@ impl Transformer4BitEngine {
             adamw_f32,
             adamw_q4,
             emb_fwd,
+            emb_fwd_f16,
             emb_bwd,
             rmsnorm_fwd,
+            rmsnorm_fwd_f16,
             residual_rmsnorm_fwd,
+            residual_rmsnorm_fwd_f16,
             rmsnorm_bwd,
+            rmsnorm_bwd_f16,
             swiglu_fwd,
             swiglu_bwd,
             swiglu_fwd_f16,
@@ -4433,7 +5921,7 @@ impl Transformer4BitEngine {
 
     /// Returns JIT & occupancy resource statistics for all compiled kernels in this engine.
     pub fn jit_kernel_stats(&self) -> Vec<TransformerKernelStat> {
-        let mut stats = Vec::with_capacity(21);
+        let mut stats = Vec::with_capacity(25);
         let mut push = |name: &'static str,
                         jit_stats: &JitStats,
                         occupancy: Option<OccupancyInfo>,
@@ -4454,6 +5942,15 @@ impl Transformer4BitEngine {
             TRANSFORMER_HELPER_THREADS,
             0,
         );
+        if let Some(ref k) = self.emb_fwd_f16 {
+            push(
+                EMB_FWD_F16_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                0,
+            );
+        }
         push(
             EMB_BWD_NAME,
             self.emb_bwd.jit_stats(),
@@ -4468,6 +5965,15 @@ impl Transformer4BitEngine {
             TRANSFORMER_HELPER_THREADS,
             RmsNormFwdInvKernel::SMEM_BYTES,
         );
+        if let Some(ref k) = self.rmsnorm_fwd_f16 {
+            push(
+                RMS_FWD_F16_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                RmsNormFwdInvF16Kernel::SMEM_BYTES,
+            );
+        }
         push(
             RESIDUAL_RMS_FWD_NAME,
             self.residual_rmsnorm_fwd.jit_stats(),
@@ -4475,6 +5981,15 @@ impl Transformer4BitEngine {
             TRANSFORMER_HELPER_THREADS,
             ResidualRmsNormFwdInvKernel::SMEM_BYTES,
         );
+        if let Some(ref k) = self.residual_rmsnorm_fwd_f16 {
+            push(
+                RESIDUAL_RMS_FWD_F16_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                ResidualRmsNormFwdInvF16Kernel::SMEM_BYTES,
+            );
+        }
         push(
             RMS_BWD_NAME,
             self.rmsnorm_bwd.jit_stats(),
@@ -4482,6 +5997,15 @@ impl Transformer4BitEngine {
             TRANSFORMER_HELPER_THREADS,
             RmsNormBwdKernel::SMEM_BYTES,
         );
+        if let Some(ref k) = self.rmsnorm_bwd_f16 {
+            push(
+                RMS_BWD_F16_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                RmsNormBwdF16Kernel::SMEM_BYTES,
+            );
+        }
         push(
             SWIGLU_FWD_NAME,
             self.swiglu_fwd.jit_stats(),
@@ -4676,26 +6200,44 @@ impl Transformer4BitEngine {
         let f = self.cfg.d_ffn as u32;
         let two_f = 2 * f;
 
-        // Embedding Forward -> layer 0 x_in
+        // Embedding Forward -> layer 0 x_in (FP32 or F16)
         let x0 = self.resolve_layer_x_in(slot_idx, 0)?;
-        self.emb_fwd
-            .launch(a, stream, self.w_emb.w, tok_slice, x0, t, d)?;
+        if let Some(ref k) = self.emb_fwd_f16 {
+            k.launch(a, stream, self.w_emb.w, tok_slice, x0, t, d)?;
+        } else {
+            self.emb_fwd
+                .launch(a, stream, self.w_emb.w, tok_slice, x0, t, d)?;
+        }
 
         // Initial RMSNorm 1 for layer 0 (layers 1..n_layers + final norm are fused into the
         // preceding layer's ResidualRmsNormFwdInvKernel!)
         let work0 = self.resolve_layer_work(slot_idx, 0)?;
         let x_norm1_0 = work0.x_norm1.unwrap_or(self.tmp.x_norm);
-        self.rmsnorm_fwd.launch(
-            a,
-            stream,
-            x0,
-            self.layers[0].gamma1.w,
-            x_norm1_0,
-            work0.inv_rms1,
-            t,
-            d,
-            self.cfg.rms_eps,
-        )?;
+        if let Some(ref k) = self.rmsnorm_fwd_f16 {
+            k.launch(
+                a,
+                stream,
+                x0,
+                self.layers[0].gamma1.w,
+                x_norm1_0,
+                work0.inv_rms1,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+        } else {
+            self.rmsnorm_fwd.launch(
+                a,
+                stream,
+                x0,
+                self.layers[0].gamma1.w,
+                x_norm1_0,
+                work0.inv_rms1,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+        }
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
@@ -4742,31 +6284,55 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::FwdAttn)?;
             }
 
-            // 3. O projection (Q4 NT) -> work.x_mid (holds attn_proj before fused residual add)
+            // 3. O projection (Q4 NT) -> tmp.d_branch ([T, D] FP32, never live during forward)
             self.gemm_q4_nt.launch(
                 a,
                 stream,
-                &GemmQ4LaunchArgs::gemm_2d(work.attn_o, lp.w_o.w, work.x_mid, None, t, d, d),
+                &GemmQ4LaunchArgs::gemm_2d(
+                    work.attn_o,
+                    lp.w_o.w,
+                    self.tmp.d_branch,
+                    None,
+                    t,
+                    d,
+                    d,
+                ),
             )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::FwdGemm)?;
             }
 
-            // 4. Fused Residual 1 + RMSNorm 2: work.x_mid = x_in + attn_proj; x_norm2 = rmsnorm(x_mid)
+            // 4. Fused Residual 1 + RMSNorm 2: work.x_mid = x_in + tmp.d_branch; x_norm2 = rmsnorm(x_mid)
             let x_norm2 = work.x_norm2.unwrap_or(self.tmp.x_norm);
-            self.residual_rmsnorm_fwd.launch(
-                a,
-                stream,
-                x_in,
-                work.x_mid,
-                lp.gamma2.w,
-                work.x_mid,
-                x_norm2,
-                work.inv_rms2,
-                t,
-                d,
-                self.cfg.rms_eps,
-            )?;
+            if let Some(ref k) = self.residual_rmsnorm_fwd_f16 {
+                k.launch(
+                    a,
+                    stream,
+                    x_in,
+                    self.tmp.d_branch,
+                    lp.gamma2.w,
+                    work.x_mid,
+                    x_norm2,
+                    work.inv_rms2,
+                    t,
+                    d,
+                    self.cfg.rms_eps,
+                )?;
+            } else {
+                self.residual_rmsnorm_fwd.launch(
+                    a,
+                    stream,
+                    x_in,
+                    self.tmp.d_branch,
+                    lp.gamma2.w,
+                    work.x_mid,
+                    x_norm2,
+                    work.inv_rms2,
+                    t,
+                    d,
+                    self.cfg.rms_eps,
+                )?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
@@ -4795,7 +6361,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
 
-            // 7. Down projection -> x_next (holds ffn_down before fused residual+norm)
+            // 7. Down projection (Q4 NT) -> tmp.d_branch ([T, D] FP32)
             let x_next = if l + 1 < self.cfg.n_layers {
                 self.resolve_layer_x_in(slot_idx, l + 1)?
             } else {
@@ -4804,7 +6370,15 @@ impl Transformer4BitEngine {
             self.gemm_q4_nt.launch(
                 a,
                 stream,
-                &GemmQ4LaunchArgs::gemm_2d(swiglu_dst, lp.w_down.w, x_next, None, t, d, f),
+                &GemmQ4LaunchArgs::gemm_2d(
+                    swiglu_dst,
+                    lp.w_down.w,
+                    self.tmp.d_branch,
+                    None,
+                    t,
+                    d,
+                    f,
+                ),
             )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::FwdGemm)?;
@@ -4821,19 +6395,35 @@ impl Transformer4BitEngine {
             } else {
                 (self.gamma_final.w, self.tmp.x_norm, inv_rms_final)
             };
-            self.residual_rmsnorm_fwd.launch(
-                a,
-                stream,
-                work.x_mid,
-                x_next,
-                next_gamma,
-                x_next,
-                next_y_norm,
-                next_inv_rms,
-                t,
-                d,
-                self.cfg.rms_eps,
-            )?;
+            if let Some(ref k) = self.residual_rmsnorm_fwd_f16 {
+                k.launch(
+                    a,
+                    stream,
+                    work.x_mid,
+                    self.tmp.d_branch,
+                    next_gamma,
+                    x_next,
+                    next_y_norm,
+                    next_inv_rms,
+                    t,
+                    d,
+                    self.cfg.rms_eps,
+                )?;
+            } else {
+                self.residual_rmsnorm_fwd.launch(
+                    a,
+                    stream,
+                    work.x_mid,
+                    self.tmp.d_branch,
+                    next_gamma,
+                    x_next,
+                    next_y_norm,
+                    next_inv_rms,
+                    t,
+                    d,
+                    self.cfg.rms_eps,
+                )?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
@@ -4862,17 +6452,31 @@ impl Transformer4BitEngine {
         let two_f = 2 * f;
 
         // 1. RMSNorm 1 -> tmp.x_norm
-        self.rmsnorm_fwd.launch(
-            a,
-            stream,
-            x_in,
-            lp.gamma1.w,
-            self.tmp.x_norm,
-            work.inv_rms1,
-            t,
-            d,
-            self.cfg.rms_eps,
-        )?;
+        if let Some(ref k) = self.rmsnorm_fwd_f16 {
+            k.launch(
+                a,
+                stream,
+                x_in,
+                lp.gamma1.w,
+                self.tmp.x_norm,
+                work.inv_rms1,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+        } else {
+            self.rmsnorm_fwd.launch(
+                a,
+                stream,
+                x_in,
+                lp.gamma1.w,
+                self.tmp.x_norm,
+                work.inv_rms1,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+        }
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
@@ -4913,30 +6517,54 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdAttn)?;
         }
 
-        // 4. O projection -> work.x_mid
+        // 4. O projection -> tmp.d_branch ([T, D] FP32, never live at layer backward entry)
         self.gemm_q4_nt.launch(
             a,
             stream,
-            &GemmQ4LaunchArgs::gemm_2d(work.attn_o, lp.w_o.w, work.x_mid, None, t, d, d),
+            &GemmQ4LaunchArgs::gemm_2d(
+                work.attn_o,
+                lp.w_o.w,
+                self.tmp.d_branch,
+                None,
+                t,
+                d,
+                d,
+            ),
         )?;
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
-        // 5. Fused Residual 1 + RMSNorm 2 -> work.x_mid & tmp.x_norm
-        self.residual_rmsnorm_fwd.launch(
-            a,
-            stream,
-            x_in,
-            work.x_mid,
-            lp.gamma2.w,
-            work.x_mid,
-            self.tmp.x_norm,
-            work.inv_rms2,
-            t,
-            d,
-            self.cfg.rms_eps,
-        )?;
+        // 5. Fused Residual 1 + RMSNorm 2 -> work.x_mid (FP32 or F16) & tmp.x_norm (FP32)
+        if let Some(ref k) = self.residual_rmsnorm_fwd_f16 {
+            k.launch(
+                a,
+                stream,
+                x_in,
+                self.tmp.d_branch,
+                lp.gamma2.w,
+                work.x_mid,
+                self.tmp.x_norm,
+                work.inv_rms2,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+        } else {
+            self.residual_rmsnorm_fwd.launch(
+                a,
+                stream,
+                x_in,
+                self.tmp.d_branch,
+                lp.gamma2.w,
+                work.x_mid,
+                self.tmp.x_norm,
+                work.inv_rms2,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+        }
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
@@ -5339,19 +6967,35 @@ impl Transformer4BitEngine {
         } else {
             self.gamma_final.grad.expect("R1 gamma_final grad")
         };
-        self.rmsnorm_bwd.launch(
-            a,
-            stream,
-            x_final_in,
-            self.gamma_final.w,
-            inv_rms_final,
-            self.tmp.d_branch,
-            self.tmp.d_x,
-            d_gamma_final_buf,
-            t as u32,
-            d as u32,
-            false,
-        )?;
+        if let Some(ref k) = self.rmsnorm_bwd_f16 {
+            k.launch(
+                a,
+                stream,
+                x_final_in,
+                self.gamma_final.w,
+                inv_rms_final,
+                self.tmp.d_branch,
+                self.tmp.d_x,
+                d_gamma_final_buf,
+                t as u32,
+                d as u32,
+                false,
+            )?;
+        } else {
+            self.rmsnorm_bwd.launch(
+                a,
+                stream,
+                x_final_in,
+                self.gamma_final.w,
+                inv_rms_final,
+                self.tmp.d_branch,
+                self.tmp.d_x,
+                d_gamma_final_buf,
+                t as u32,
+                d as u32,
+                false,
+            )?;
+        }
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
@@ -5403,17 +7047,31 @@ impl Transformer4BitEngine {
                         f_u32,
                     )?;
                 }
-                self.rmsnorm_fwd.launch(
-                    a,
-                    stream,
-                    work.x_mid,
-                    lp.gamma2.w,
-                    self.tmp.x_norm,
-                    work.inv_rms2,
-                    t_u32,
-                    d_u32,
-                    self.cfg.rms_eps,
-                )?;
+                if let Some(ref k) = self.rmsnorm_fwd_f16 {
+                    k.launch(
+                        a,
+                        stream,
+                        work.x_mid,
+                        lp.gamma2.w,
+                        self.tmp.x_norm,
+                        work.inv_rms2,
+                        t_u32,
+                        d_u32,
+                        self.cfg.rms_eps,
+                    )?;
+                } else {
+                    self.rmsnorm_fwd.launch(
+                        a,
+                        stream,
+                        work.x_mid,
+                        lp.gamma2.w,
+                        self.tmp.x_norm,
+                        work.inv_rms2,
+                        t_u32,
+                        d_u32,
+                        self.cfg.rms_eps,
+                    )?;
+                }
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::NormsSwiglu)?;
                 }
@@ -5546,19 +7204,35 @@ impl Transformer4BitEngine {
             } else {
                 lp.gamma2.grad.expect("R1 gamma2 grad")
             };
-            self.rmsnorm_bwd.launch(
-                a,
-                stream,
-                work.x_mid,
-                lp.gamma2.w,
-                work.inv_rms2,
-                self.tmp.d_branch,
-                self.tmp.d_x,
-                dg2_buf,
-                t_u32,
-                d_u32,
-                true,
-            )?;
+            if let Some(ref k) = self.rmsnorm_bwd_f16 {
+                k.launch(
+                    a,
+                    stream,
+                    work.x_mid,
+                    lp.gamma2.w,
+                    work.inv_rms2,
+                    self.tmp.d_branch,
+                    self.tmp.d_x,
+                    dg2_buf,
+                    t_u32,
+                    d_u32,
+                    true,
+                )?;
+            } else {
+                self.rmsnorm_bwd.launch(
+                    a,
+                    stream,
+                    work.x_mid,
+                    lp.gamma2.w,
+                    work.inv_rms2,
+                    self.tmp.d_branch,
+                    self.tmp.d_x,
+                    dg2_buf,
+                    t_u32,
+                    d_u32,
+                    true,
+                )?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
@@ -5655,17 +7329,31 @@ impl Transformer4BitEngine {
             let x_norm1_src = if let Some(xn1) = work.x_norm1 {
                 xn1
             } else {
-                self.rmsnorm_fwd.launch(
-                    a,
-                    stream,
-                    x_in,
-                    lp.gamma1.w,
-                    self.tmp.x_norm,
-                    work.inv_rms1,
-                    t_u32,
-                    d_u32,
-                    self.cfg.rms_eps,
-                )?;
+                if let Some(ref k) = self.rmsnorm_fwd_f16 {
+                    k.launch(
+                        a,
+                        stream,
+                        x_in,
+                        lp.gamma1.w,
+                        self.tmp.x_norm,
+                        work.inv_rms1,
+                        t_u32,
+                        d_u32,
+                        self.cfg.rms_eps,
+                    )?;
+                } else {
+                    self.rmsnorm_fwd.launch(
+                        a,
+                        stream,
+                        x_in,
+                        lp.gamma1.w,
+                        self.tmp.x_norm,
+                        work.inv_rms1,
+                        t_u32,
+                        d_u32,
+                        self.cfg.rms_eps,
+                    )?;
+                }
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::NormsSwiglu)?;
                 }
@@ -5722,19 +7410,35 @@ impl Transformer4BitEngine {
             } else {
                 lp.gamma1.grad.expect("R1 gamma1 grad")
             };
-            self.rmsnorm_bwd.launch(
-                a,
-                stream,
-                x_in,
-                lp.gamma1.w,
-                work.inv_rms1,
-                self.tmp.d_branch,
-                self.tmp.d_x,
-                dg1_buf,
-                t_u32,
-                d_u32,
-                true,
-            )?;
+            if let Some(ref k) = self.rmsnorm_bwd_f16 {
+                k.launch(
+                    a,
+                    stream,
+                    x_in,
+                    lp.gamma1.w,
+                    work.inv_rms1,
+                    self.tmp.d_branch,
+                    self.tmp.d_x,
+                    dg1_buf,
+                    t_u32,
+                    d_u32,
+                    true,
+                )?;
+            } else {
+                self.rmsnorm_bwd.launch(
+                    a,
+                    stream,
+                    x_in,
+                    lp.gamma1.w,
+                    work.inv_rms1,
+                    self.tmp.d_branch,
+                    self.tmp.d_x,
+                    dg1_buf,
+                    t_u32,
+                    d_u32,
+                    true,
+                )?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
@@ -5972,6 +7676,7 @@ mod tests {
             remat_policy: None,
             streaming_optimizer: false,
             f16_gate_up: false,
+            f16_residual: false,
             lm_head_chunk_tokens: 32,
             num_slots: 1,
             arch: TargetArch::Sm61,
@@ -6009,10 +7714,15 @@ mod tests {
 
         for arch in [TargetArch::Sm61, TargetArch::Sm52] {
             let k_emb_f = EmbeddingFwdKernel::compile(&ctx, arch).expect("emb_fwd");
+            let k_emb_f16 = EmbeddingFwdF16Kernel::compile(&ctx, arch).expect("emb_fwd_f16");
             let k_emb_b = EmbeddingBwdKernel::compile(&ctx, arch).expect("emb_bwd");
             let k_rms_f = RmsNormFwdInvKernel::compile(&ctx, arch).expect("rms_fwd");
+            let k_rms_f16 = RmsNormFwdInvF16Kernel::compile(&ctx, arch).expect("rms_fwd_f16");
             let k_rrms_f = ResidualRmsNormFwdInvKernel::compile(&ctx, arch).expect("res_rms_fwd");
+            let k_rrms_f16 =
+                ResidualRmsNormFwdInvF16Kernel::compile(&ctx, arch).expect("res_rms_fwd_f16");
             let k_rms_b = RmsNormBwdKernel::compile(&ctx, arch).expect("rms_bwd");
+            let k_rms_b16 = RmsNormBwdF16Kernel::compile(&ctx, arch).expect("rms_bwd_f16");
             let k_swi_f = SwiGluFwdKernel::compile(&ctx, arch).expect("swiglu_fwd");
             let k_swi_b = SwiGluBwdKernel::compile(&ctx, arch).expect("swiglu_bwd");
             let k_swi_f16 = SwiGluFwdF16Kernel::compile(&ctx, arch).expect("swiglu_fwd_f16");
@@ -6020,12 +7730,16 @@ mod tests {
             let k_add = AddInplaceKernel::compile(&ctx, arch).expect("add_inplace");
             let k_ce = SparseCrossEntropyFwdBwdKernel::compile(&ctx, arch).expect("sparse_ce");
 
-            let entries: [(&str, &JitStats, Option<OccupancyInfo>); 11] = [
+            let entries: [(&str, &JitStats, Option<OccupancyInfo>); 15] = [
                 ("emb_fwd", k_emb_f.jit_stats(), k_emb_f.occupancy()),
+                ("emb_fwd_f16", k_emb_f16.jit_stats(), k_emb_f16.occupancy()),
                 ("emb_bwd", k_emb_b.jit_stats(), k_emb_b.occupancy()),
                 ("rms_fwd", k_rms_f.jit_stats(), k_rms_f.occupancy()),
+                ("rms_fwd_f16", k_rms_f16.jit_stats(), k_rms_f16.occupancy()),
                 ("res_rms_fwd", k_rrms_f.jit_stats(), k_rrms_f.occupancy()),
+                ("res_rms_f16", k_rrms_f16.jit_stats(), k_rrms_f16.occupancy()),
                 ("rms_bwd", k_rms_b.jit_stats(), k_rms_b.occupancy()),
+                ("rms_bwd_f16", k_rms_b16.jit_stats(), k_rms_b16.occupancy()),
                 ("swiglu_fwd", k_swi_f.jit_stats(), k_swi_f.occupancy()),
                 ("swiglu_bwd", k_swi_b.jit_stats(), k_swi_b.occupancy()),
                 ("swiglu_f16_f", k_swi_f16.jit_stats(), k_swi_f16.occupancy()),
@@ -7483,5 +9197,523 @@ mod tests {
             r2_saved_mib, 768,
             "134M B16_N512 None must save exactly 768 MiB in Region 2"
         );
+    }
+
+    #[test]
+    fn f16_residual_kernels_match_cpu_ref() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("arena");
+        let s = ctx.compute_stream();
+
+        let emb_f16 = EmbeddingFwdF16Kernel::compile(&ctx, TargetArch::Sm61).expect("emb_fwd_f16");
+        let rms_f16 = RmsNormFwdInvF16Kernel::compile(&ctx, TargetArch::Sm61).expect("rms_fwd_f16");
+        let rrms_f16 =
+            ResidualRmsNormFwdInvF16Kernel::compile(&ctx, TargetArch::Sm61).expect("res_rms_f16");
+        let bwd_f16 = RmsNormBwdF16Kernel::compile(&ctx, TargetArch::Sm61).expect("rms_bwd_f16");
+        let eps = 1e-5f32;
+
+        // Exercise:
+        // - D=768, T=300 (1-pass v2.u32 fast path + persistent multi-row RmsNormBwdF16)
+        // - D=768, T=37 (in-place y_out == x_res)
+        // - D=1536, T=19 (streaming v2.u32 path, D > 1024)
+        // - D=131, T=23 (odd scalar .b16 fallback)
+        // - D=130, T=11 (even non-div-4 scalar .b16 fallback)
+        for &(t, d, in_place) in &[
+            (300usize, 768usize, false),
+            (37usize, 768usize, true),
+            (19usize, 1536usize, false),
+            (23usize, 131usize, false),
+            (11usize, 130usize, true),
+        ] {
+            let vocab = 64usize;
+            let mut rng = SplitMix64::new(0xF16E_51D0_0000_0001 ^ ((t * d) as u64));
+            let emb_table = rng.fill_vec(vocab * d, 1.5);
+            let tok_ids: Vec<u32> = (0..t).map(|i| ((i * 13 + 7) % vocab) as u32).collect();
+            let delta = rng.fill_vec(t * d, 1.5);
+            let gamma = rng.fill_vec(d, 1.2);
+            let d_y = rng.fill_vec(t * d, 1.0);
+            let d_res_init = rng.fill_vec(t * d, 0.8);
+
+            // 1. CPU reference for EmbeddingFwdF16
+            let mut x_emb_f16_ref = vec![0u16; t * d];
+            let mut x_emb_f32_ref = vec![0.0f32; t * d];
+            for row in 0..t {
+                let tok = tok_ids[row] as usize;
+                for c in 0..d {
+                    let bits = xla_cpu_ref::f32_to_f16(emb_table[tok * d + c]);
+                    x_emb_f16_ref[row * d + c] = bits;
+                    x_emb_f32_ref[row * d + c] = xla_cpu_ref::f16_to_f32(bits);
+                }
+            }
+
+            // 2. CPU reference for RmsNormFwdInvF16(x_emb_f16)
+            let mut rms_y_ref = vec![0.0f32; t * d];
+            let mut rms_inv_ref = vec![0.0f32; t];
+            for row in 0..t {
+                let mut sum_sq = 0.0f64;
+                for c in 0..d {
+                    let xv = x_emb_f32_ref[row * d + c] as f64;
+                    sum_sq += xv * xv;
+                }
+                let inv = 1.0 / (sum_sq / (d as f64) + (eps as f64)).sqrt();
+                rms_inv_ref[row] = inv as f32;
+                for c in 0..d {
+                    rms_y_ref[row * d + c] =
+                        ((x_emb_f32_ref[row * d + c] as f64) * inv * (gamma[c] as f64)) as f32;
+                }
+            }
+
+            // 3. CPU reference for ResidualRmsNormFwdInvF16 + RmsNormBwdF16
+            let mut y_f16_ref = vec![0u16; t * d];
+            let mut y_f32_ref = vec![0.0f32; t * d];
+            let mut y_norm_ref = vec![0.0f32; t * d];
+            let mut rrms_inv_ref = vec![0.0f32; t];
+            let mut dx_ow_ref = vec![0.0f32; t * d];
+            let mut dx_acc_ref = vec![0.0f32; t * d];
+            let mut dg_ref = vec![0.0f64; d];
+            for row in 0..t {
+                let mut sum_sq = 0.0f64;
+                for c in 0..d {
+                    let sum_f32 = x_emb_f32_ref[row * d + c] + delta[row * d + c];
+                    let bits = xla_cpu_ref::f32_to_f16(sum_f32);
+                    y_f16_ref[row * d + c] = bits;
+                    let yq = xla_cpu_ref::f16_to_f32(bits);
+                    y_f32_ref[row * d + c] = yq;
+                    sum_sq += (yq as f64) * (yq as f64);
+                }
+                let inv = 1.0 / (sum_sq / (d as f64) + (eps as f64)).sqrt();
+                rrms_inv_ref[row] = inv as f32;
+
+                let mut dot = 0.0f64;
+                for c in 0..d {
+                    let y = y_f32_ref[row * d + c] as f64;
+                    let g = gamma[c] as f64;
+                    let dy = d_y[row * d + c] as f64;
+                    y_norm_ref[row * d + c] = (y * inv * g) as f32;
+                    dg_ref[c] += dy * y * inv;
+                    dot += dy * g * y;
+                }
+                let coeff = -(inv * inv / (d as f64)) * dot;
+                for c in 0..d {
+                    let y = y_f32_ref[row * d + c] as f64;
+                    let g = gamma[c] as f64;
+                    let dy = d_y[row * d + c] as f64;
+                    let dx = inv * (dy * g + y * coeff);
+                    dx_ow_ref[row * d + c] = dx as f32;
+                    dx_acc_ref[row * d + c] = (d_res_init[row * d + c] as f64 + dx) as f32;
+                }
+            }
+            let dg_ref_f32: Vec<f32> = dg_ref.into_iter().map(|v| v as f32).collect();
+
+            arena.reset();
+            let emb_dev = arena.alloc_aligned(emb_table.len() * 4).unwrap();
+            let tok_dev = arena.alloc_aligned(tok_ids.len() * 4).unwrap();
+            let x_f16_dev = arena.alloc_aligned(t * d * 2).unwrap();
+            let y_f16_dev = if in_place {
+                x_f16_dev
+            } else {
+                arena.alloc_aligned(t * d * 2).unwrap()
+            };
+            let delta_dev = arena.alloc_aligned(delta.len() * 4).unwrap();
+            let gamma_dev = arena.alloc_aligned(gamma.len() * 4).unwrap();
+            let rms_y_dev = arena.alloc_aligned(t * d * 4).unwrap();
+            let rms_inv_dev = arena.alloc_aligned(t * 4).unwrap();
+            let y_norm_dev = arena.alloc_aligned(t * d * 4).unwrap();
+            let rrms_inv_dev = arena.alloc_aligned(t * 4).unwrap();
+            let dy_dev = arena.alloc_aligned(d_y.len() * 4).unwrap();
+            let dx_ow_dev = arena.alloc_aligned(t * d * 4).unwrap();
+            let dx_acc_dev = arena.alloc_aligned(t * d * 4).unwrap();
+            let dg_ow_dev = arena.alloc_aligned(d * 4).unwrap();
+            let dg_acc_dev = arena.alloc_aligned(d * 4).unwrap();
+
+            write_f32_slice(&arena, s, emb_dev, &emb_table);
+            write_bytes_slice(&arena, s, tok_dev, u32_as_bytes(&tok_ids));
+            write_f32_slice(&arena, s, delta_dev, &delta);
+            write_f32_slice(&arena, s, gamma_dev, &gamma);
+            write_f32_slice(&arena, s, dy_dev, &d_y);
+            write_f32_slice(&arena, s, dx_acc_dev, &d_res_init);
+            arena.memset_zero_async(dg_ow_dev, s).unwrap();
+            arena.memset_zero_async(dg_acc_dev, s).unwrap();
+
+            // Launch 1: EmbeddingFwdF16
+            emb_f16
+                .launch(&arena, s, emb_dev, tok_dev, x_f16_dev, t as u32, d as u32)
+                .unwrap();
+            let x_emb_gpu_bytes = read_bytes_slice(&arena, s, x_f16_dev);
+            let x_emb_gpu_u16: Vec<u16> = x_emb_gpu_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            assert_eq!(
+                x_emb_gpu_u16, x_emb_f16_ref,
+                "EmbeddingFwdF16 bit-exact mismatch (T={t}, D={d})"
+            );
+
+            // Launch 2: RmsNormFwdInvF16
+            rms_f16
+                .launch(
+                    &arena,
+                    s,
+                    x_f16_dev,
+                    gamma_dev,
+                    rms_y_dev,
+                    rms_inv_dev,
+                    t as u32,
+                    d as u32,
+                    eps,
+                )
+                .unwrap();
+
+            // Launch 3: ResidualRmsNormFwdInvF16
+            rrms_f16
+                .launch(
+                    &arena,
+                    s,
+                    x_f16_dev,
+                    delta_dev,
+                    gamma_dev,
+                    y_f16_dev,
+                    y_norm_dev,
+                    rrms_inv_dev,
+                    t as u32,
+                    d as u32,
+                    eps,
+                )
+                .unwrap();
+
+            // Launch 4: RmsNormBwdF16 (overwrite + accumulate)
+            bwd_f16
+                .launch(
+                    &arena,
+                    s,
+                    y_f16_dev,
+                    gamma_dev,
+                    rrms_inv_dev,
+                    dy_dev,
+                    dx_ow_dev,
+                    dg_ow_dev,
+                    t as u32,
+                    d as u32,
+                    false,
+                )
+                .unwrap();
+            bwd_f16
+                .launch(
+                    &arena,
+                    s,
+                    y_f16_dev,
+                    gamma_dev,
+                    rrms_inv_dev,
+                    dy_dev,
+                    dx_acc_dev,
+                    dg_acc_dev,
+                    t as u32,
+                    d as u32,
+                    true,
+                )
+                .unwrap();
+
+            let max_abs = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let y_gpu_bytes = read_bytes_slice(&arena, s, y_f16_dev);
+            let y_gpu_u16: Vec<u16> = y_gpu_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            assert_eq!(
+                y_gpu_u16, y_f16_ref,
+                "ResidualRmsNormFwdInvF16 F16 residual bit-exact mismatch (T={t}, D={d}, in_place={in_place})"
+            );
+
+            let rms_y_err = max_abs(&read_f32_slice(&arena, s, rms_y_dev), &rms_y_ref);
+            let rms_inv_err = max_abs(&read_f32_slice(&arena, s, rms_inv_dev), &rms_inv_ref);
+            let yn_err = max_abs(&read_f32_slice(&arena, s, y_norm_dev), &y_norm_ref);
+            let rrms_inv_err = max_abs(&read_f32_slice(&arena, s, rrms_inv_dev), &rrms_inv_ref);
+            let dx_ow_err = max_abs(&read_f32_slice(&arena, s, dx_ow_dev), &dx_ow_ref);
+            let dx_acc_err = max_abs(&read_f32_slice(&arena, s, dx_acc_dev), &dx_acc_ref);
+            let dg_ow_err = max_abs(&read_f32_slice(&arena, s, dg_ow_dev), &dg_ref_f32);
+            let dg_acc_err = max_abs(&read_f32_slice(&arena, s, dg_acc_dev), &dg_ref_f32);
+            let dg_tol = if t > 100 { 1e-4 } else { 1e-5 };
+
+            assert!(rms_y_err < 1e-5, "T={t} D={d}: rms_y_err={rms_y_err}");
+            assert!(rms_inv_err < 1e-5, "T={t} D={d}: rms_inv_err={rms_inv_err}");
+            assert!(yn_err < 1e-5, "T={t} D={d} in_place={in_place}: yn_err={yn_err}");
+            assert!(rrms_inv_err < 1e-5, "T={t} D={d} in_place={in_place}: rrms_inv_err={rrms_inv_err}");
+            assert!(dx_ow_err < 1e-5, "T={t} D={d} in_place={in_place}: dx_ow_err={dx_ow_err}");
+            assert!(dx_acc_err < 1e-5, "T={t} D={d} in_place={in_place}: dx_acc_err={dx_acc_err}");
+            assert!(dg_ow_err < dg_tol, "T={t} D={d} in_place={in_place}: dg_ow_err={dg_ow_err}");
+            assert!(dg_acc_err < dg_tol, "T={t} D={d} in_place={in_place}: dg_acc_err={dg_acc_err}");
+        }
+    }
+
+    #[test]
+    fn f16_residual_end_to_end_accuracy_vram_and_streaming_parity() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let stream = ctx.compute_stream();
+        let (tokens, targets) = make_structured_batch(2, 32, 64);
+
+        // 1. Accuracy & R2/R3 VRAM reduction:
+        //    Compare pure FP32 (f16_residual=false, f16_gate_up=false) vs
+        //    full F16 activations (f16_residual=true, f16_gate_up=true) AND
+        //    f16_residual-only (f16_residual=true, f16_gate_up=false) across None/CheapRemat/Full.
+        for &(label, f16_gu) in &[("f16_res_only", false), ("f16_res+gu", true)] {
+            let mut loss_by_policy = Vec::new();
+            for policy in [RematPolicy::None, RematPolicy::CheapRemat, RematPolicy::Full] {
+                let cfg_fp32 = tiny_cfg_with_policy(policy)
+                    .with_f16_gate_up(false)
+                    .with_f16_residual(false);
+                let cfg_f16 = tiny_cfg_with_policy(policy)
+                    .with_f16_gate_up(f16_gu)
+                    .with_f16_residual(true);
+                let mut eng_fp32 = Transformer4BitEngine::new(&ctx, cfg_fp32).expect("fp32 eng");
+                let mut eng_f16 = Transformer4BitEngine::new(&ctx, cfg_f16).expect("f16 eng");
+
+                // Confirm all 4 active F16 residual kernels are reported in jit_kernel_stats()
+                let k_names: Vec<&str> =
+                    eng_f16.jit_kernel_stats().iter().map(|k| k.name).collect();
+                assert!(k_names.contains(&EMB_FWD_F16_NAME));
+                assert!(k_names.contains(&RMS_FWD_F16_NAME));
+                assert!(k_names.contains(&RESIDUAL_RMS_FWD_F16_NAME));
+                assert!(k_names.contains(&RMS_BWD_F16_NAME));
+
+                // Verify exact residual VRAM savings on R2 & R3 ckpt_work.x_mid
+                let t = cfg_f16.num_tokens();
+                let d = cfg_f16.d_model;
+                let per_res_saving = t * d * 2;
+                let gu_saving = if f16_gu { t * (2 * cfg_f16.d_ffn) * 2 } else { 0 };
+                match policy {
+                    RematPolicy::None | RematPolicy::CheapRemat => {
+                        let expected_r2_saving = (2 * cfg_f16.n_layers + 1) * per_res_saving
+                            + cfg_f16.n_layers * gu_saving;
+                        let r2_diff = eng_fp32.vram_stats().region2_saved_bytes
+                            - eng_f16.vram_stats().region2_saved_bytes;
+                        assert_eq!(
+                            r2_diff, expected_r2_saving,
+                            "{label} {policy:?}: expected exact R2 halving"
+                        );
+                    }
+                    RematPolicy::Full => {
+                        let expected_r2_saving = (cfg_f16.n_layers + 1) * per_res_saving;
+                        let r2_diff = eng_fp32.vram_stats().region2_saved_bytes
+                            - eng_f16.vram_stats().region2_saved_bytes;
+                        assert_eq!(
+                            r2_diff, expected_r2_saving,
+                            "{label} Full: expected exact R2 layer_x_in + x_final_in halving"
+                        );
+                        assert_eq!(
+                            eng_f16.tmp.ckpt_work.unwrap().x_mid.len,
+                            t * d * 2,
+                            "Full ckpt: expected R3 ckpt_work.x_mid halved to F16"
+                        );
+                        assert_eq!(eng_fp32.tmp.ckpt_work.unwrap().x_mid.len, t * d * 4);
+                    }
+                    _ => unreachable!(),
+                }
+
+                let loss_fp32 = eng_fp32.forward_backward(&ctx, &tokens, &targets).unwrap();
+                let loss_f16 = eng_f16.forward_backward(&ctx, &tokens, &targets).unwrap();
+                loss_by_policy.push((policy, loss_f16));
+                let loss_delta = (loss_fp32 - loss_f16).abs();
+                assert!(
+                    loss_delta < 2e-3,
+                    "{label} {policy:?}: loss delta too large: fp32={loss_fp32} f16={loss_f16} delta={loss_delta}"
+                );
+
+                let check_grad_acc = |name: &str, a: BufferSlice, b: BufferSlice| -> (f64, f64) {
+                    let ga = read_f32_slice(eng_fp32.arena.arena(), stream, a);
+                    let gb = read_f32_slice(eng_f16.arena.arena(), stream, b);
+                    let mut dot = 0.0f64;
+                    let mut na = 0.0f64;
+                    let mut nb = 0.0f64;
+                    let mut diff_sq = 0.0f64;
+                    for (&x, &y) in ga.iter().zip(gb.iter()) {
+                        let xf = x as f64;
+                        let yf = y as f64;
+                        dot += xf * yf;
+                        na += xf * xf;
+                        nb += yf * yf;
+                        let diff = xf - yf;
+                        diff_sq += diff * diff;
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                    let rel_l2 = diff_sq.sqrt() / na.sqrt().max(1e-12);
+                    assert!(
+                        cos > 0.999 && rel_l2 < 1e-2,
+                        "{label} {policy:?} {name}: grad accuracy too loose: cos={cos:.7} rel_l2={rel_l2:.5}"
+                    );
+                    (cos, rel_l2)
+                };
+
+                let mut min_cos = 1.0f64;
+                let mut max_rel = 0.0f64;
+                for (name, a, b) in [
+                    ("w_emb", eng_fp32.w_emb.grad.unwrap(), eng_f16.w_emb.grad.unwrap()),
+                    (
+                        "gamma_final",
+                        eng_fp32.gamma_final.grad.unwrap(),
+                        eng_f16.gamma_final.grad.unwrap(),
+                    ),
+                    ("w_lm", eng_fp32.w_lm.grad.unwrap(), eng_f16.w_lm.grad.unwrap()),
+                    (
+                        "l0.gamma1",
+                        eng_fp32.layers[0].gamma1.grad.unwrap(),
+                        eng_f16.layers[0].gamma1.grad.unwrap(),
+                    ),
+                    (
+                        "l0.w_qkv",
+                        eng_fp32.layers[0].w_qkv.grad.unwrap(),
+                        eng_f16.layers[0].w_qkv.grad.unwrap(),
+                    ),
+                    (
+                        "l0.w_o",
+                        eng_fp32.layers[0].w_o.grad.unwrap(),
+                        eng_f16.layers[0].w_o.grad.unwrap(),
+                    ),
+                    (
+                        "l0.gamma2",
+                        eng_fp32.layers[0].gamma2.grad.unwrap(),
+                        eng_f16.layers[0].gamma2.grad.unwrap(),
+                    ),
+                    (
+                        "l0.w_gate_up",
+                        eng_fp32.layers[0].w_gate_up.grad.unwrap(),
+                        eng_f16.layers[0].w_gate_up.grad.unwrap(),
+                    ),
+                    (
+                        "l0.w_down",
+                        eng_fp32.layers[0].w_down.grad.unwrap(),
+                        eng_f16.layers[0].w_down.grad.unwrap(),
+                    ),
+                    (
+                        "l1.w_qkv",
+                        eng_fp32.layers[1].w_qkv.grad.unwrap(),
+                        eng_f16.layers[1].w_qkv.grad.unwrap(),
+                    ),
+                    (
+                        "l1.w_gate_up",
+                        eng_fp32.layers[1].w_gate_up.grad.unwrap(),
+                        eng_f16.layers[1].w_gate_up.grad.unwrap(),
+                    ),
+                    (
+                        "l1.w_down",
+                        eng_fp32.layers[1].w_down.grad.unwrap(),
+                        eng_f16.layers[1].w_down.grad.unwrap(),
+                    ),
+                ] {
+                    let (c, r) = check_grad_acc(name, a, b);
+                    min_cos = min_cos.min(c);
+                    max_rel = max_rel.max(r);
+                }
+                eprintln!(
+                    "[{label} {policy:?}] loss_delta={loss_delta:.3e}, min_grad_cos={min_cos:.7}, max_rel_l2={max_rel:.3e}"
+                );
+            }
+
+            // Confirm None, CheapRemat, and Full produce identical loss with f16_residual=true
+            let l0 = loss_by_policy[0].1;
+            for (pol, l) in &loss_by_policy[1..] {
+                assert!(
+                    (l0 - l).abs() < 1e-6,
+                    "{label}: policy mismatch None={l0} vs {pol:?}={l}"
+                );
+            }
+        }
+
+        // 2. Streaming vs non-streaming parity with f16_residual=true + f16_gate_up=true
+        for policy in [RematPolicy::None, RematPolicy::CheapRemat, RematPolicy::Full] {
+            let base = tiny_cfg_with_policy(policy)
+                .with_f16_gate_up(true)
+                .with_f16_residual(true);
+            let mut eng_ref = Transformer4BitEngine::new(&ctx, base).unwrap();
+            let mut eng_str =
+                Transformer4BitEngine::new(&ctx, base.with_streaming_optimizer(true)).unwrap();
+            let mut max_step_loss_diff = 0.0f32;
+            for step in 1..=5u32 {
+                let opt = AdamWParams {
+                    lr: 2e-3,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    eps: 1e-8,
+                    weight_decay: 0.01,
+                    step,
+                    grad_scale: 1.0,
+                    rng_seed: step.wrapping_mul(0x9E37_79B9),
+                };
+                let l_ref = eng_ref.train_step(&ctx, &tokens, &targets, opt).unwrap();
+                let l_str = eng_str.train_step(&ctx, &tokens, &targets, opt).unwrap();
+                let diff = (l_ref - l_str).abs();
+                max_step_loss_diff = max_step_loss_diff.max(diff);
+                if step == 1 {
+                    assert!(
+                        diff <= 1e-6,
+                        "f16_residual streaming parity {policy:?} step 1 loss mismatch: ref={l_ref} str={l_str} diff={diff:.3e}"
+                    );
+                    for (name, a, b) in [
+                        ("w_lm", eng_ref.w_lm.w, eng_str.w_lm.w),
+                        ("l1.w_down", eng_ref.layers[1].w_down.w, eng_str.layers[1].w_down.w),
+                        (
+                            "l1.w_gate_up",
+                            eng_ref.layers[1].w_gate_up.w,
+                            eng_str.layers[1].w_gate_up.w,
+                        ),
+                        ("l1.w_o", eng_ref.layers[1].w_o.w, eng_str.layers[1].w_o.w),
+                    ] {
+                        let ba = read_bytes_slice(eng_ref.arena.arena(), stream, a);
+                        let bb = read_bytes_slice(eng_str.arena.arena(), stream, b);
+                        assert_eq!(
+                            ba, bb,
+                            "f16_residual streaming parity {policy:?} step 1 {name} must be 100% bit-exact"
+                        );
+                    }
+                } else {
+                    assert!(
+                        diff <= 1e-3,
+                        "f16_residual streaming parity {policy:?} step {step}: ref={l_ref} str={l_str} diff={diff:.3e}"
+                    );
+                }
+            }
+            eprintln!(
+                "[F16 res+gu Streaming {policy:?}] step1_bit_exact=OK, 5-step max_loss_diff={max_step_loss_diff:.3e}"
+            );
+        }
+
+        // 3. Verify exact 134M Region 2 VRAM savings from f16_residual across all configs
+        for &(label, b, n, policy, expected_mib) in &[
+            ("B16_N512_none", 16usize, 512usize, RematPolicy::None, 300usize),
+            ("B8_N512_none", 8, 512, RematPolicy::None, 150),
+            ("B4_N1024_none", 4, 1024, RematPolicy::None, 150),
+            ("B4_N512_none", 4, 512, RematPolicy::None, 75),
+            ("B8_N512_full", 8, 512, RematPolicy::Full, 78),
+            ("B4_N1024_full", 4, 1024, RematPolicy::Full, 78),
+            ("B4_N512_full", 4, 512, RematPolicy::Full, 39),
+        ] {
+            let cfg_f16 = Transformer4BitConfig::preset_100m_with_policy(
+                b,
+                n,
+                policy,
+                TargetArch::Sm61,
+            )
+            .with_streaming_optimizer(true);
+            assert!(
+                cfg_f16.f16_residual,
+                "preset_100m must default f16_residual=true"
+            );
+            let plan_f16 = ActivationPlan::build(&cfg_f16, policy, 2048);
+            let plan_fp32 =
+                ActivationPlan::build(&cfg_f16.with_f16_residual(false), policy, 2048);
+            let saved_mib = (plan_fp32.slot_bytes - plan_f16.slot_bytes) / (1024 * 1024);
+            assert_eq!(
+                saved_mib, expected_mib,
+                "{label}: expected {expected_mib} MiB R2 saving, got {saved_mib} MiB"
+            );
+        }
     }
 }

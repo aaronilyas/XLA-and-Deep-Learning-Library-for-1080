@@ -64,15 +64,17 @@ pub use reduction::{
 };
 pub use splitk::{emit_splitk_reduce_ptx, splitk_reduce_kernel_name, splitk_workspace_bytes};
 pub use transformer::{
-    emit_add_inplace_ptx, emit_embedding_bwd_ptx, emit_embedding_fwd_ptx,
-    emit_residual_rmsnorm_fwd_inv_ptx, emit_rmsnorm_bwd_ptx, emit_rmsnorm_fwd_inv_ptx,
-    emit_sparse_ce_fwd_bwd_ptx, emit_swiglu_bwd_f16_ptx, emit_swiglu_bwd_ptx,
-    emit_swiglu_fwd_f16_ptx, emit_swiglu_fwd_ptx, quantize_q4_host, AddInplaceKernel,
-    EmbeddingBwdKernel, EmbeddingFwdKernel, RematPolicy, ResidualRmsNormFwdInvKernel,
-    RmsNormBwdKernel, RmsNormFwdInvKernel, SparseCrossEntropyFwdBwdKernel, StepProfile,
-    SwiGluBwdF16Kernel, SwiGluBwdKernel, SwiGluFwdF16Kernel, SwiGluFwdKernel,
-    Transformer4BitConfig, Transformer4BitEngine, TransformerKernelStat, TransformerVramStats,
-    TRANSFORMER_HELPER_THREADS,
+    emit_add_inplace_ptx, emit_embedding_bwd_ptx, emit_embedding_fwd_f16_ptx,
+    emit_embedding_fwd_ptx, emit_residual_rmsnorm_fwd_inv_f16_ptx,
+    emit_residual_rmsnorm_fwd_inv_ptx, emit_rmsnorm_bwd_f16_ptx, emit_rmsnorm_bwd_ptx,
+    emit_rmsnorm_fwd_inv_f16_ptx, emit_rmsnorm_fwd_inv_ptx, emit_sparse_ce_fwd_bwd_ptx,
+    emit_swiglu_bwd_f16_ptx, emit_swiglu_bwd_ptx, emit_swiglu_fwd_f16_ptx, emit_swiglu_fwd_ptx,
+    quantize_q4_host, AddInplaceKernel, EmbeddingBwdKernel, EmbeddingFwdF16Kernel,
+    EmbeddingFwdKernel, RematPolicy, ResidualRmsNormFwdInvF16Kernel, ResidualRmsNormFwdInvKernel,
+    RmsNormBwdF16Kernel, RmsNormBwdKernel, RmsNormFwdInvF16Kernel, RmsNormFwdInvKernel,
+    SparseCrossEntropyFwdBwdKernel, StepProfile, SwiGluBwdF16Kernel, SwiGluBwdKernel,
+    SwiGluFwdF16Kernel, SwiGluFwdKernel, Transformer4BitConfig, Transformer4BitEngine,
+    TransformerKernelStat, TransformerVramStats, TRANSFORMER_HELPER_THREADS,
 };
 
 #[cfg(test)]
