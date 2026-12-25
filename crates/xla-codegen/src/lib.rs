@@ -18,9 +18,11 @@ pub mod flash_attention;
 pub mod fusion;
 pub mod gemm_f32;
 pub mod gemm_q4_f32;
+pub mod gguf;
 pub mod optimizer;
 pub mod planner;
 pub mod reduction;
+pub mod safetensors;
 pub mod splitk;
 pub mod transformer;
 
@@ -58,6 +60,13 @@ pub use gemm_f32::{
 pub use gemm_q4_f32::{
     emit_gemm_q4_f32_ptx, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant,
 };
+pub use gguf::{
+    dequantize_gguf_q4_0_to_f32, quantize_f32_to_gguf_q4_0, read_gguf_info,
+    repack_gguf_q4_0_to_q4, repack_q4_to_gguf_q4_0, GgufExportDType, GgufExportOptions,
+    GgufFileInfo, GgufMetadataValue, GgufTensorInfo, GgufTokenizerMeta, GGML_TYPE_F16,
+    GGML_TYPE_F32, GGML_TYPE_Q4_0, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_Q4_0_BLOCK_BYTES,
+    GGUF_Q4_0_BLOCK_SIZE, GGUF_QUANTIZATION_VERSION, GGUF_VERSION,
+};
 pub use optimizer::{
     adamw_f32_cpu_ref, adamw_q4_expected_fp32_cpu_ref, emit_adamw_f32_ptx,
     emit_adamw_q4_stochastic_ptx, AdamWF32Kernel, AdamWF32LaunchArgs, AdamWParams, AdamWQ4Config,
@@ -68,6 +77,11 @@ pub use reduction::{
     emit_cross_entropy_ptx, emit_general_reduction_ptx, emit_log_softmax_ptx, emit_rmsnorm_ptx,
     emit_softmax_ptx, CrossEntropyKernel, GeneralReductionKernel, GeneralReductionMode,
     LogSoftmaxKernel, RmsNormKernel, SoftmaxKernel, REDUCTION_THREADS,
+};
+pub use safetensors::{
+    permute_rope_hf_to_interleaved, permute_rope_interleaved_to_hf, read_safetensors_header,
+    SafetensorsDType, SafetensorsExportOptions, SafetensorsHeader, SafetensorsTensorInfo,
+    MAX_SAFETENSORS_HEADER_BYTES,
 };
 pub use splitk::{emit_splitk_reduce_ptx, splitk_reduce_kernel_name, splitk_workspace_bytes};
 pub use transformer::{

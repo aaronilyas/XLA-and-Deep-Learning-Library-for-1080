@@ -41,4 +41,8 @@ pub enum CodegenError {
     /// Invalid, corrupted, or incompatible checkpoint or weight payload.
     #[error("checkpoint error: {0}")]
     Checkpoint(String),
+
+    /// Invalid, corrupted, or incompatible GGUF/Safetensors export or import payload.
+    #[error("export/import error: {0}")]
+    Export(String),
 }
