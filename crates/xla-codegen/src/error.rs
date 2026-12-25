@@ -33,4 +33,12 @@ pub enum CodegenError {
     /// Unsupported storage dtype.
     #[error("unsupported dtype: {0}")]
     UnsupportedDType(DType),
+
+    /// Filesystem or stream I/O error during checkpoint/weight serialization.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Invalid, corrupted, or incompatible checkpoint or weight payload.
+    #[error("checkpoint error: {0}")]
+    Checkpoint(String),
 }

@@ -116,6 +116,71 @@ pub fn quantize_q4_host(values: &[f32], group_size: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Validates that `bytes` has exact canonical planar [`xla_ir::q4_layout`] size for
+/// `(numel, group_size)` and that every per-block `f32` scale is finite and non-negative.
+pub fn validate_q4_bytes(bytes: &[u8], numel: usize, group_size: usize) -> Result<()> {
+    let layout = q4_layout(numel, group_size)?;
+    if bytes.len() != layout.total_bytes {
+        return Err(CodegenError::Checkpoint(format!(
+            "Q4 buffer byte length mismatch for numel={numel}, group_size={group_size}: expected {}, got {}",
+            layout.total_bytes,
+            bytes.len()
+        )));
+    }
+    for b in 0..layout.num_blocks {
+        let scale_off = layout.scales_offset + b * 4;
+        let scale = f32::from_le_bytes(
+            bytes[scale_off..scale_off + 4]
+                .try_into()
+                .expect("4-byte scale slice"),
+        );
+        if !scale.is_finite() || scale < 0.0 {
+            return Err(CodegenError::Checkpoint(format!(
+                "invalid Q4 scale at block {b}: {scale} (must be finite and >= 0.0)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Dequantize a canonical planar [`xla_ir::q4_layout`] byte buffer back to host `f32` values.
+///
+/// Matches `xla_cpu_ref::dequantize_q4_bytes` bit-for-bit:
+/// `val = (q as f32 - 8.0) * scale`, with low nibble = even index, high nibble = odd index,
+/// and little-endian `f32` scales starting at `layout.scales_offset`.
+pub fn dequantize_q4_host(bytes: &[u8], numel: usize, group_size: usize) -> Result<Vec<f32>> {
+    let layout = q4_layout(numel, group_size)?;
+    if bytes.len() != layout.total_bytes {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "Q4 buffer byte length mismatch for numel={numel}, group_size={group_size}: expected {}, got {}",
+            layout.total_bytes,
+            bytes.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(numel);
+    for b in 0..layout.num_blocks {
+        let scale_off = layout.scales_offset + b * 4;
+        let scale = f32::from_le_bytes(
+            bytes[scale_off..scale_off + 4]
+                .try_into()
+                .expect("4-byte scale slice"),
+        );
+        let start = b * group_size;
+        let end = (start + group_size).min(numel);
+        for i in start..end {
+            let byte = bytes[i / 2];
+            let q = if i.is_multiple_of(2) {
+                byte & 0x0F
+            } else {
+                (byte >> 4) & 0x0F
+            };
+            out.push((f32::from(q) - 8.0) * scale);
+        }
+    }
+    Ok(out)
+}
+
 // ============================================================================
 // Shared PTX Emission Helpers
 // ============================================================================
@@ -4943,26 +5008,26 @@ impl BumpPlanner {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ParamBuffers {
-    w: BufferSlice,
+pub(crate) struct ParamBuffers {
+    pub(crate) w: BufferSlice,
     /// Persistent Region 1 FP32 gradient buffer (`Some` when `streaming_optimizer == false`,
     /// `None` when `streaming_optimizer == true` since gradients are consumed inline from R3).
-    grad: Option<BufferSlice>,
-    m: BufferSlice,
-    v: BufferSlice,
-    numel: usize,
+    pub(crate) grad: Option<BufferSlice>,
+    pub(crate) m: BufferSlice,
+    pub(crate) v: BufferSlice,
+    pub(crate) numel: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LayerParams {
-    gamma1: ParamBuffers,
+pub(crate) struct LayerParams {
+    pub(crate) gamma1: ParamBuffers,
     /// Fused QKV weight `[D_q + 2*D_kv, D]` (rows: `[W_q; W_k; W_v]`).
-    w_qkv: ParamBuffers,
-    w_o: ParamBuffers,
-    gamma2: ParamBuffers,
+    pub(crate) w_qkv: ParamBuffers,
+    pub(crate) w_o: ParamBuffers,
+    pub(crate) gamma2: ParamBuffers,
     /// Fused Gate+Up weight `[2*F, D]` (rows: `[W_gate; W_up]`).
-    w_gate_up: ParamBuffers,
-    w_down: ParamBuffers,
+    pub(crate) w_gate_up: ParamBuffers,
+    pub(crate) w_down: ParamBuffers,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5486,17 +5551,17 @@ fn u32_as_bytes(s: &[u32]) -> &[u8] {
 /// Complete zero-allocation 4-bit Transformer training engine backed by a single upfront
 /// [`ThreeRegionArena`].
 pub struct Transformer4BitEngine {
-    cfg: Transformer4BitConfig,
+    pub(crate) cfg: Transformer4BitConfig,
     effective_remat_policy: RematPolicy,
     effective_lm_head_chunk_tokens: usize,
-    arena: ThreeRegionArena,
-    vram_stats: TransformerVramStats,
+    pub(crate) arena: ThreeRegionArena,
+    pub(crate) vram_stats: TransformerVramStats,
 
     // Region 1 parameter descriptors
-    w_emb: ParamBuffers,
-    layers: Vec<LayerParams>,
-    gamma_final: ParamBuffers,
-    w_lm: ParamBuffers,
+    pub(crate) w_emb: ParamBuffers,
+    pub(crate) layers: Vec<LayerParams>,
+    pub(crate) gamma_final: ParamBuffers,
+    pub(crate) w_lm: ParamBuffers,
 
     // Region 2 slot offsets & Region 3 transient slices
     slot_offsets: SlotOffsets,

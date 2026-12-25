@@ -10,6 +10,9 @@
 //!    `cudaMalloc` and **zero** bump-allocator growth during training steps.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::Path;
 
 use xla_ir::{
     differentiate, estimate_op_flops, estimate_training_vram, rebuild_autograd_with_saved_set,
@@ -21,6 +24,7 @@ use xla_runtime::{
 };
 
 use crate::arch::TargetArch;
+use crate::checkpoint::{atomic_temp_path, crc32};
 use crate::error::{CodegenError, Result};
 use crate::executor::{CompiledGraph, FusedMemoryPlan, FusedMemoryPlanOptions};
 
@@ -596,6 +600,196 @@ impl PlannedTrainingStep {
             self.arena.arena().copy_htod_async(slice, bytes, stream)?;
         }
         stream.synchronize()?;
+        Ok(())
+    }
+
+    /// Returns all parameter names stored in Region 1 in deterministic sorted order.
+    pub fn param_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.param_offsets.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Downloads raw host bytes for parameter `name` from Region 1, synchronizing `stream` before
+    /// returning.
+    pub fn download_parameter(&self, name: &str, stream: &GpuStream) -> Result<Vec<u8>> {
+        let slice = self.param_slice(name).ok_or_else(|| {
+            CodegenError::InvalidLaunch(format!("unknown parameter '{name}' in PlannedTrainingStep"))
+        })?;
+        let mut out = vec![0u8; slice.len];
+        // SAFETY: `stream.synchronize()` completes the DMA transfer before `out` is returned.
+        unsafe {
+            self.arena.arena().copy_dtoh_async(&mut out, slice, stream)?;
+        }
+        stream.synchronize()?;
+        Ok(out)
+    }
+
+    /// Atomically saves all Region 1 parameters of this [`PlannedTrainingStep`] to `path`
+    /// with a versioned header and CRC32 integrity checksum.
+    pub fn save_parameters(&self, path: impl AsRef<Path>, stream: &GpuStream) -> Result<()> {
+        const MAGIC: [u8; 8] = *b"XLA1080P";
+        const VERSION: u32 = 1;
+
+        let target = path.as_ref();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let names = self.param_names();
+        let num_params = u32::try_from(names.len())
+            .map_err(|_| CodegenError::Checkpoint("parameter count exceeds u32::MAX".into()))?;
+
+        let mut body = Vec::new();
+        for name in names {
+            let bytes = self.download_parameter(name, stream)?;
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
+                CodegenError::Checkpoint(format!("parameter name '{name}' exceeds 65535 bytes"))
+            })?;
+            body.extend_from_slice(&name_len.to_le_bytes());
+            body.extend_from_slice(name_bytes);
+            body.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            body.extend_from_slice(&bytes);
+        }
+        let body_crc = crc32(&body);
+
+        let tmp_path = atomic_temp_path(target);
+        let res = (|| -> Result<()> {
+            let file = File::create(&tmp_path)?;
+            let mut w = BufWriter::new(file);
+            w.write_all(&MAGIC)?;
+            w.write_all(&VERSION.to_le_bytes())?;
+            w.write_all(&num_params.to_le_bytes())?;
+            w.write_all(&body_crc.to_le_bytes())?;
+            w.write_all(&body)?;
+            w.flush()?;
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                if let Err(e) = fs::rename(&tmp_path, target) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(CodegenError::Io(e));
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Verifies and loads all Region 1 parameters of this [`PlannedTrainingStep`] from `path`,
+    /// validating magic, version, CRC32, and exact parameter set/sizes before mutating GPU VRAM.
+    pub fn load_parameters(&self, path: impl AsRef<Path>, stream: &GpuStream) -> Result<()> {
+        const MAGIC: [u8; 8] = *b"XLA1080P";
+        const VERSION: u32 = 1;
+
+        let mut file = File::open(path.as_ref())?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)?;
+        if raw.len() < 20 {
+            return Err(CodegenError::Checkpoint(format!(
+                "parameter checkpoint truncated: expected >= 20 bytes, got {}",
+                raw.len()
+            )));
+        }
+        if raw[0..8] != MAGIC {
+            return Err(CodegenError::Checkpoint(format!(
+                "invalid parameter checkpoint magic: expected {:?}, got {:?}",
+                MAGIC,
+                &raw[0..8]
+            )));
+        }
+        let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if version != VERSION {
+            return Err(CodegenError::Checkpoint(format!(
+                "unsupported parameter checkpoint version {version} (expected {VERSION})"
+            )));
+        }
+        let num_params = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+        let body = &raw[20..];
+        let actual_crc = crc32(body);
+        if actual_crc != expected_crc {
+            return Err(CodegenError::Checkpoint(format!(
+                "parameter checkpoint CRC32 mismatch: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}"
+            )));
+        }
+
+        let mut pos = 0usize;
+        let mut parsed: Vec<(String, &[u8])> = Vec::with_capacity(num_params);
+        let mut seen: HashSet<String> = HashSet::with_capacity(num_params);
+        for _ in 0..num_params {
+            if pos + 2 > body.len() {
+                return Err(CodegenError::Checkpoint(
+                    "truncated parameter name length".into(),
+                ));
+            }
+            let name_len = u16::from_le_bytes(body[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if pos + name_len + 8 > body.len() {
+                return Err(CodegenError::Checkpoint(
+                    "truncated parameter entry header".into(),
+                ));
+            }
+            let name = std::str::from_utf8(&body[pos..pos + name_len])
+                .map_err(|e| CodegenError::Checkpoint(format!("invalid UTF-8 param name: {e}")))?
+                .to_string();
+            pos += name_len;
+            let byte_len =
+                u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            if pos + byte_len > body.len() {
+                return Err(CodegenError::Checkpoint(format!(
+                    "truncated payload for parameter '{name}'"
+                )));
+            }
+            let payload = &body[pos..pos + byte_len];
+            pos += byte_len;
+
+            if !seen.insert(name.clone()) {
+                return Err(CodegenError::Checkpoint(format!(
+                    "duplicate parameter '{name}' in checkpoint"
+                )));
+            }
+            let slice = self.param_slice(&name).ok_or_else(|| {
+                CodegenError::Checkpoint(format!(
+                    "unexpected parameter '{name}' not present in PlannedTrainingStep"
+                ))
+            })?;
+            if payload.len() != slice.len {
+                return Err(CodegenError::Checkpoint(format!(
+                    "parameter '{name}' size mismatch: checkpoint has {}, step expects {}",
+                    payload.len(),
+                    slice.len
+                )));
+            }
+            parsed.push((name, payload));
+        }
+        if pos != body.len() {
+            return Err(CodegenError::Checkpoint(
+                "trailing bytes in parameter checkpoint".into(),
+            ));
+        }
+        if seen.len() != self.param_offsets.len() {
+            return Err(CodegenError::Checkpoint(format!(
+                "parameter count mismatch: checkpoint has {}, step expects {}",
+                seen.len(),
+                self.param_offsets.len()
+            )));
+        }
+
+        // All checks passed — upload every parameter to Region 1
+        for (name, payload) in parsed {
+            self.upload_parameter(&name, payload, stream)?;
+        }
         Ok(())
     }
 

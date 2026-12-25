@@ -9,6 +9,7 @@
 //!   nibbles and scales directly into shared memory and unpacking in registers right before FMA.
 
 pub mod arch;
+pub mod checkpoint;
 pub mod elementwise;
 pub mod epilogue;
 pub mod error;
@@ -24,6 +25,12 @@ pub mod splitk;
 pub mod transformer;
 
 pub use arch::{compute_occupancy, occupancy_from_jit_stats, OccupancyInfo, TargetArch};
+pub use checkpoint::{
+    crc32, q4_expected_bytes, read_checkpoint_header, verify_checkpoint_file,
+    CheckpointArchConfig, CheckpointHeader, CheckpointMode, CheckpointTensorEntry,
+    LoadCheckpointOptions, LoadedCheckpoint, TrainingCheckpointMeta, TransformerTensorDesc,
+    TransformerTensorRole, CHECKPOINT_DATA_ALIGN, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
+};
 pub use elementwise::{
     emit_elementwise_ptx, emit_q4_dequantize_ptx, emit_q4_quantize_ptx, ElementwiseKernel,
     Q4DequantizeKernel, Q4QuantizeKernel, ELEMENTWISE_THREADS,
@@ -69,7 +76,7 @@ pub use transformer::{
     emit_residual_rmsnorm_fwd_inv_ptx, emit_rmsnorm_bwd_f16_ptx, emit_rmsnorm_bwd_ptx,
     emit_rmsnorm_fwd_inv_f16_ptx, emit_rmsnorm_fwd_inv_ptx, emit_sparse_ce_fwd_bwd_ptx,
     emit_swiglu_bwd_f16_ptx, emit_swiglu_bwd_ptx, emit_swiglu_fwd_f16_ptx, emit_swiglu_fwd_ptx,
-    quantize_q4_host, AddInplaceKernel, EmbeddingBwdKernel, EmbeddingFwdF16Kernel,
+    quantize_q4_host, dequantize_q4_host, validate_q4_bytes, AddInplaceKernel, EmbeddingBwdKernel, EmbeddingFwdF16Kernel,
     EmbeddingFwdKernel, RematPolicy, ResidualRmsNormFwdInvF16Kernel, ResidualRmsNormFwdInvKernel,
     RmsNormBwdF16Kernel, RmsNormBwdKernel, RmsNormFwdInvF16Kernel, RmsNormFwdInvKernel,
     SparseCrossEntropyFwdBwdKernel, StepProfile, SwiGluBwdF16Kernel, SwiGluBwdKernel,
