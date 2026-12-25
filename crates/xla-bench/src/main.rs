@@ -1,4 +1,4 @@
-//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, `phase4`, `phase5`, and `phase6`).
+//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, `phase4`, `phase5`, `phase6`, and `phase7`).
 //!
 //! Uses `xla-runtime::TimingEvent` on `StreamKind::Compute` with warmup iterations and
 //! zero host synchronization inside the timed measurement window, plus a single upfront
@@ -9,9 +9,13 @@ use std::env;
 use std::process;
 
 use xla_codegen::{
-    compute_occupancy, CompiledGraph, EpilogueKind, FusedStage, GemmF32Config, GemmF32Kernel,
-    GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, PlannedTrainingStep,
-    TargetArch, TrainingPlanConfig,
+    compute_occupancy, flash_attn_lse_bytes, flash_attn_workspace_bytes, AdamWF32Kernel,
+    AdamWF32LaunchArgs, AdamWParams, AdamWQ4Config, AdamWQ4LaunchArgs, AdamWQ4StochasticKernel,
+    CompiledGraph, EpilogueKind, FlashAttnBwdKernel, FlashAttnBwdLaunchArgs, FlashAttnConfig,
+    FlashAttnFwdKernel, FlashAttnFwdLaunchArgs, FlashAttnLayout, FusedStage, GemmF32Config,
+    GemmF32Kernel, GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs,
+    PlannedTrainingStep, StepProfile, TargetArch, TrainingPlanConfig, Transformer4BitConfig,
+    Transformer4BitEngine, TransformerVramStats, FLASH_ATTN_THREADS, OPTIMIZER_THREADS,
 };
 use xla_ir::{
     differentiate, q4_layout, AutogradConfig, DType, DecoupleStrategy, GemmEpilogue, Graph,
@@ -77,7 +81,7 @@ fn parse_args() -> CliArgs {
         match arg.as_str() {
             "--filter" => {
                 cfg.filter = args.next().unwrap_or_else(|| {
-                    eprintln!("--filter requires a value (f32, q4, phase4, phase5, phase6, all, or substring)");
+                    eprintln!("--filter requires a value (f32, q4, phase4, phase5, phase6, phase7, all, or substring)");
                     process::exit(2);
                 });
             }
@@ -118,7 +122,7 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xla-bench [--filter f32|q4|phase4|phase5|phase6|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
+                    "Usage: xla-bench [--filter f32|q4|phase4|phase5|phase6|phase7|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
                 );
                 process::exit(0);
             }
@@ -1169,6 +1173,16 @@ fn is_phase6_filter(filter: &str) -> bool {
         || f.contains("remat")
         || f.contains("planned")
         || f.contains("3region")
+}
+
+fn is_phase7_filter(filter: &str) -> bool {
+    let f = filter.to_ascii_lowercase();
+    f == "phase7"
+        || f.contains("phase7")
+        || f.contains("flash")
+        || f.contains("adamw")
+        || f.contains("transformer")
+        || f.contains("134m")
 }
 
 // ============================================================================
@@ -2503,6 +2517,1068 @@ fn print_phase6_table(ctx: &DeviceContext, arch: TargetArch, cli: &CliArgs, rows
     }
 }
 
+// ============================================================================
+// Phase 7a: FlashAttention-2, Fused FP32/Q4 AdamW & 134.1M 4-Bit Transformer
+// ============================================================================
+
+const GTX1080_VRAM_MIB: f64 = 8192.0;
+
+#[derive(Debug, Clone)]
+struct Phase7FlashRow {
+    label: String,
+    batch: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    seq_len: u32,
+    head_dim: u32,
+    fwd_ms: f64,
+    fwd_causal_tf: f64,
+    fwd_pct_peak: f64,
+    bwd_ms: f64,
+    bwd_causal_tf: f64,
+    bwd_pct_peak: f64,
+    flash_on_mib: f64,
+    naive_on2_mib: f64,
+    vram_reduction_x: f64,
+    fwd_regs: u32,
+    fwd_smem: u32,
+    fwd_occ_pct: f64,
+    fwd_spills: u32,
+    bwd_regs: u32,
+    bwd_smem: u32,
+    bwd_occ_pct: f64,
+    bwd_spills: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Phase7OptRow {
+    name: String,
+    numel: usize,
+    group_size: usize,
+    logical_bytes: usize,
+    avg_ms: f64,
+    gbps: f64,
+    pct_p2_stream: f64,
+    pct_p0_stream: f64,
+    regs: u32,
+    occ_pct: f64,
+    spills: u32,
+    stack: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Phase7TransformerRow {
+    name: String,
+    batch: usize,
+    seq_len: usize,
+    tokens: usize,
+    checkpoint: bool,
+    total_params: usize,
+    step_ms: f64,
+    tok_per_sec: f64,
+    achieved_tf: f64,
+    pct_peak_tf: f64,
+    profile: StepProfile,
+    vram: TransformerVramStats,
+    vram_pct_8gb: f64,
+    fp32_baseline_mib: f64,
+    fp32_base_w_mib: f64,
+    fp32_base_g_mib: f64,
+    fp32_base_opt_mib: f64,
+    fp32_base_acts_mib: f64,
+    fp32_base_attn_mib: f64,
+    fp32_base_lm_mib: f64,
+    vram_reduction_x: f64,
+    max_regs: u32,
+    min_occ_pct: f64,
+    total_spills: u32,
+    max_stack: u32,
+}
+
+#[derive(Debug, Default)]
+struct Phase7Report {
+    flash_rows: Vec<Phase7FlashRow>,
+    opt_rows: Vec<Phase7OptRow>,
+    transformer_rows: Vec<Phase7TransformerRow>,
+    loss_curve: Vec<(u32, f32)>,
+}
+
+fn summarize_jit_for_arch(
+    arch: TargetArch,
+    stats: &JitStats,
+    threads_per_block: u32,
+    fallback_smem: u32,
+) -> (u32, u32, u32, u32, f64) {
+    let regs = stats.registers.unwrap_or(0);
+    let spills = stats.spill_stores_bytes.unwrap_or(0) + stats.spill_loads_bytes.unwrap_or(0);
+    let stack = stats.stack_frame_bytes.unwrap_or(0);
+    let smem = stats.smem_bytes.unwrap_or(fallback_smem);
+    let occ = compute_occupancy(arch, threads_per_block, regs, smem).percent();
+    (regs, spills, stack, smem, occ)
+}
+
+fn make_synthetic_next_token_batch(
+    batch_size: usize,
+    seq_len: usize,
+    vocab_size: usize,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut tokens = Vec::with_capacity(batch_size * seq_len);
+    let mut targets = Vec::with_capacity(batch_size * seq_len);
+    for b in 0..batch_size {
+        let period = 8 + (b % 4);
+        for pos in 0..seq_len {
+            let cur = ((b * 7 + pos) % period) % vocab_size;
+            let nxt = ((b * 7 + pos + 1) % period) % vocab_size;
+            tokens.push(cur as u32);
+            targets.push(nxt as u32);
+        }
+    }
+    (tokens, targets)
+}
+
+fn analytical_fp32_pytorch_baseline_mib(
+    cfg: &Transformer4BitConfig,
+) -> (f64, f64, f64, f64, f64, f64, f64) {
+    let mib = 1024.0 * 1024.0;
+    let (total_params, _, _) = cfg.param_count();
+    let t = cfg.num_tokens();
+    let d = cfg.d_model;
+    let d_kv = cfg.d_kv();
+    let f = cfg.d_ffn;
+    let l = cfg.n_layers;
+    let v = cfg.vocab_size;
+
+    // FP32 weights (4 B/param), FP32 grads (4 B/param), FP32 AdamW m+v (8 B/param)
+    let w_mib = (total_params * 4) as f64 / mib;
+    let g_mib = (total_params * 4) as f64 / mib;
+    let opt_mib = (total_params * 8) as f64 / mib;
+
+    // Naive unfused FP32 activations saved across L layers (x_in, x_norm1, q, k, v, attn_o,
+    // x_mid, x_norm2, gate, silu_gate, up, swiglu) + final norm activations.
+    let per_layer_act_bytes = (6 * d + 2 * d_kv + 4 * f) * t * 4;
+    let acts_mib = (l * per_layer_act_bytes + 2 * t * d * 4) as f64 / mib;
+
+    // Naive O(N^2) attention probabilities P [B, H_q, N, N] FP32 saved across L layers.
+    let attn_bytes = l * cfg.batch_size * cfg.n_heads * cfg.seq_len * cfg.seq_len * 4;
+    let attn_mib = attn_bytes as f64 / mib;
+
+    // Unchunked [T, V] FP32 logits + softmax / d_logits (2 * T * V * 4).
+    let lm_mib = (2 * t * v * 4) as f64 / mib;
+
+    let total_mib = w_mib + g_mib + opt_mib + acts_mib + attn_mib + lm_mib;
+    (total_mib, w_mib, g_mib, opt_mib, acts_mib, attn_mib, lm_mib)
+}
+
+fn run_phase7_benchmarks(
+    ctx: &DeviceContext,
+    arch: TargetArch,
+    cli: &CliArgs,
+    report: &mut Phase7Report,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stream = ctx.stream(StreamKind::Compute);
+    let start_ev = TimingEvent::new(ctx)?;
+    let end_ev = TimingEvent::new(ctx)?;
+    let mib = 1024.0 * 1024.0;
+
+    let f_lc = cli.filter.to_ascii_lowercase();
+    let run_all_p7 = f_lc == "all" || f_lc == "phase7" || f_lc.contains("phase7");
+    let run_sec1 = run_all_p7 || f_lc.contains("flash");
+    let run_sec2 = run_all_p7 || f_lc.contains("adamw");
+    let run_sec3 = run_all_p7 || f_lc.contains("transformer") || f_lc.contains("134m");
+
+    // ------------------------------------------------------------------------
+    // Section 1: SIMT FlashAttention-2 Forward & Backward + O(N) VRAM Scaling
+    // ------------------------------------------------------------------------
+    if run_sec1 {
+        const FLASH_SHAPES: &[(u32, u32, u32, u32, u32)] = &[
+            // (B, H_q, H_kv, N, D)
+            (4, 12, 12, 512, 64),
+            (4, 12, 12, 1024, 64),
+            (4, 12, 12, 2048, 64),
+            (4, 12, 12, 4096, 64),
+            (4, 8, 8, 1024, 128),
+            (4, 8, 8, 2048, 128),
+        ];
+
+        // Compile D=64 and D=128 causal RoPE Bnhd kernel pairs once.
+        let cfg64 = FlashAttnConfig {
+            head_dim: 64,
+            causal: true,
+            apply_rope: true,
+            layout: FlashAttnLayout::Bnhd,
+            arch,
+        };
+        let cfg128 = FlashAttnConfig {
+            head_dim: 128,
+            causal: true,
+            apply_rope: true,
+            layout: FlashAttnLayout::Bnhd,
+            arch,
+        };
+        let fwd64 = FlashAttnFwdKernel::compile(ctx, cfg64)?;
+        let bwd64 = FlashAttnBwdKernel::compile(ctx, cfg64)?;
+        let fwd128 = FlashAttnFwdKernel::compile(ctx, cfg128)?;
+        let bwd128 = FlashAttnBwdKernel::compile(ctx, cfg128)?;
+
+        // Single upfront 448 MiB arena (max shape B=4,H=12,N=4096,D=64 needs 8*48 + 1.5 = 385.5 MiB),
+        // dropped before Section 2.
+        let mut arena = VramArena::new(ctx, 448 * 1024 * 1024)?;
+        let max_elems: usize = FLASH_SHAPES
+            .iter()
+            .map(|&(b, hq, _, n, d)| (b as usize) * (hq as usize) * (n as usize) * (d as usize))
+            .max()
+            .unwrap_or(0);
+        let host_q = fill_f32_ramp_bytes(max_elems, 0.25, 0.0);
+        let host_k = fill_f32_ramp_bytes(max_elems, 0.25, 0.05);
+        let host_v = fill_f32_ramp_bytes(max_elems, 0.25, -0.05);
+        let host_do = fill_f32_ramp_bytes(max_elems, 0.125, 0.0);
+
+        for &(b, hq, hkv, n, d) in FLASH_SHAPES {
+            let (fwd_k, bwd_k) = if d == 64 {
+                (&fwd64, &bwd64)
+            } else {
+                (&fwd128, &bwd128)
+            };
+            let (fwd_regs, fwd_spills, fwd_stack, fwd_smem, fwd_occ_pct) =
+                summarize_jit_for_arch(arch, fwd_k.jit_stats(), FLASH_ATTN_THREADS, fwd_k.smem_bytes());
+            let (bwd_regs, bwd_spills, bwd_stack, bwd_smem, bwd_occ_pct) =
+                summarize_jit_for_arch(arch, bwd_k.jit_stats(), FLASH_ATTN_THREADS, bwd_k.smem_bytes());
+            if fwd_spills != 0 || fwd_stack != 0 || bwd_spills != 0 || bwd_stack != 0 {
+                return Err(format!(
+                    "FlashAttention D={d} has non-zero spills/stack: fwd=({fwd_spills},{fwd_stack}) bwd=({bwd_spills},{bwd_stack})"
+                )
+                .into());
+            }
+
+            arena.reset();
+            let q_bytes = (b as usize) * (hq as usize) * (n as usize) * (d as usize) * 4;
+            let kv_bytes = (b as usize) * (hkv as usize) * (n as usize) * (d as usize) * 4;
+            let lse_bytes = flash_attn_lse_bytes(b, hq, n);
+            let dvec_bytes = flash_attn_workspace_bytes(b, hq, n);
+
+            let q_dev = arena.alloc_aligned(q_bytes)?;
+            let k_dev = arena.alloc_aligned(kv_bytes)?;
+            let v_dev = arena.alloc_aligned(kv_bytes)?;
+            let o_dev = arena.alloc_aligned(q_bytes)?;
+            let do_dev = arena.alloc_aligned(q_bytes)?;
+            let dq_dev = arena.alloc_aligned(q_bytes)?;
+            let dk_dev = arena.alloc_aligned(kv_bytes)?;
+            let dv_dev = arena.alloc_aligned(kv_bytes)?;
+            let lse_dev = arena.alloc_aligned(lse_bytes)?;
+            let dvec_dev = arena.alloc_aligned(dvec_bytes)?;
+
+            unsafe {
+                arena.copy_htod_async(q_dev, &host_q[..q_bytes], stream)?;
+                arena.copy_htod_async(k_dev, &host_k[..kv_bytes], stream)?;
+                arena.copy_htod_async(v_dev, &host_v[..kv_bytes], stream)?;
+                arena.copy_htod_async(do_dev, &host_do[..q_bytes], stream)?;
+            }
+            arena.memset_zero_async(o_dev, stream)?;
+            arena.memset_zero_async(lse_dev, stream)?;
+            arena.memset_zero_async(dvec_dev, stream)?;
+            arena.memset_zero_async(dq_dev, stream)?;
+            arena.memset_zero_async(dk_dev, stream)?;
+            arena.memset_zero_async(dv_dev, stream)?;
+            stream.synchronize()?;
+
+            let fwd_args =
+                FlashAttnFwdLaunchArgs::new(q_dev, k_dev, v_dev, o_dev, lse_dev, b, hq, hkv, n, d);
+            let bwd_args = FlashAttnBwdLaunchArgs {
+                q: q_dev,
+                k: k_dev,
+                v: v_dev,
+                o: o_dev,
+                d_o: do_dev,
+                lse: lse_dev,
+                d_vec: dvec_dev,
+                dq: dq_dev,
+                dk: dk_dev,
+                dv: dv_dev,
+                batch: b,
+                num_q_heads: hq,
+                num_kv_heads: hkv,
+                seq_len: n,
+                scale: fwd_args.scale,
+                rope_theta: fwd_args.rope_theta,
+                pos_offset: 0,
+            };
+
+            // Cap iterations for N=4096 so total benchmark completes fast.
+            let shape_warmup = if n >= 4096 {
+                cli.warmup.min(2)
+            } else {
+                cli.warmup.min(3)
+            };
+            let shape_iters = if n >= 4096 {
+                cli.iters.min(10)
+            } else {
+                cli.iters
+            };
+
+            for _ in 0..shape_warmup {
+                fwd_k.launch(&arena, stream, &fwd_args)?;
+            }
+            stream.synchronize()?;
+
+            start_ev.record(stream)?;
+            for _ in 0..shape_iters {
+                fwd_k.launch(&arena, stream, &fwd_args)?;
+            }
+            end_ev.record(stream)?;
+            end_ev.synchronize()?;
+            let fwd_ms =
+                f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?) / f64::from(shape_iters);
+
+            for _ in 0..shape_warmup {
+                bwd_k.launch(&arena, stream, &bwd_args)?;
+            }
+            stream.synchronize()?;
+
+            start_ev.record(stream)?;
+            for _ in 0..shape_iters {
+                bwd_k.launch(&arena, stream, &bwd_args)?;
+            }
+            end_ev.record(stream)?;
+            end_ev.synchronize()?;
+            let bwd_ms =
+                f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?) / f64::from(shape_iters);
+
+            // Exact causal FLOPs: Fwd = 2 * B * H_q * N^2 * D, Bwd = 5 * B * H_q * N^2 * D
+            let bhnd2 = f64::from(b) * f64::from(hq) * f64::from(n) * f64::from(n) * f64::from(d);
+            let fwd_causal_tf = (2.0 * bhnd2) / (fwd_ms * 1e-3) / 1e12;
+            let bwd_causal_tf = (5.0 * bhnd2) / (bwd_ms * 1e-3) / 1e12;
+            let fwd_pct_peak = (fwd_causal_tf / GTX1080_PEAK_TFLOPS) * 100.0;
+            let bwd_pct_peak = (bwd_causal_tf / GTX1080_PEAK_TFLOPS) * 100.0;
+
+            let flash_on_mib = (lse_bytes + dvec_bytes) as f64 / mib;
+            let naive_on2_bytes = (b as usize) * (hq as usize) * (n as usize) * (n as usize) * 4;
+            let naive_on2_mib = naive_on2_bytes as f64 / mib;
+            let vram_reduction_x = naive_on2_mib / flash_on_mib;
+
+            report.flash_rows.push(Phase7FlashRow {
+                label: format!("B{b}_H{hq}_N{n}_D{d}"),
+                batch: b,
+                num_q_heads: hq,
+                num_kv_heads: hkv,
+                seq_len: n,
+                head_dim: d,
+                fwd_ms,
+                fwd_causal_tf,
+                fwd_pct_peak,
+                bwd_ms,
+                bwd_causal_tf,
+                bwd_pct_peak,
+                flash_on_mib,
+                naive_on2_mib,
+                vram_reduction_x,
+                fwd_regs,
+                fwd_smem,
+                fwd_occ_pct,
+                fwd_spills,
+                bwd_regs,
+                bwd_smem,
+                bwd_occ_pct,
+                bwd_spills,
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Section 2: Fused AdamWF32 & AdamWQ4Stochastic Sustained Bandwidth (16M)
+    // ------------------------------------------------------------------------
+    if run_sec2 {
+        const OPT_NUMEL: usize = 16_777_216;
+        let f32_bytes = OPT_NUMEL * 4;
+        let host_w = fill_f32_ramp_bytes(OPT_NUMEL, 0.5, 0.0);
+        let host_g = fill_f32_ramp_bytes(OPT_NUMEL, 0.05, 0.0);
+        let host_m = fill_f32_ramp_bytes(OPT_NUMEL, 0.01, 0.0);
+        let host_v = fill_f32_bytes(OPT_NUMEL, 1e-4);
+
+        // Single upfront 288 MiB arena (4 * 64 MiB = 256 MiB for AdamWF32), dropped before Section 3.
+        let mut arena = VramArena::new(ctx, 288 * 1024 * 1024)?;
+
+        // 2a. AdamWF32: logical bytes = 28 * N (read w,g,m,v 16B + write w,m,v 12B)
+        {
+            let k = AdamWF32Kernel::compile(ctx, arch)?;
+            let (regs, spills, stack, _smem, occ_pct) =
+                summarize_jit_for_arch(arch, k.jit_stats(), OPTIMIZER_THREADS, 0);
+            if spills != 0 || stack != 0 {
+                return Err(format!("AdamWF32 has non-zero spills={spills} stack={stack}").into());
+            }
+
+            arena.reset();
+            let w_dev = arena.alloc_aligned(f32_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let m_dev = arena.alloc_aligned(f32_bytes)?;
+            let v_dev = arena.alloc_aligned(f32_bytes)?;
+            unsafe {
+                arena.copy_htod_async(w_dev, &host_w, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+                arena.copy_htod_async(m_dev, &host_m, stream)?;
+                arena.copy_htod_async(v_dev, &host_v, stream)?;
+            }
+            stream.synchronize()?;
+
+            let mut step = 1u32;
+            for _ in 0..cli.warmup {
+                let args = AdamWF32LaunchArgs {
+                    w: w_dev,
+                    grad: g_dev,
+                    m: m_dev,
+                    v: v_dev,
+                    numel: OPT_NUMEL as u32,
+                    params: AdamWParams {
+                        step,
+                        rng_seed: step,
+                        ..Default::default()
+                    },
+                };
+                k.launch(&arena, stream, &args)?;
+                step += 1;
+            }
+            stream.synchronize()?;
+
+            start_ev.record(stream)?;
+            for _ in 0..cli.iters {
+                let args = AdamWF32LaunchArgs {
+                    w: w_dev,
+                    grad: g_dev,
+                    m: m_dev,
+                    v: v_dev,
+                    numel: OPT_NUMEL as u32,
+                    params: AdamWParams {
+                        step,
+                        rng_seed: step,
+                        ..Default::default()
+                    },
+                };
+                k.launch(&arena, stream, &args)?;
+                step += 1;
+            }
+            end_ev.record(stream)?;
+            end_ev.synchronize()?;
+
+            let avg_ms =
+                f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?) / f64::from(cli.iters);
+            let logical_bytes = 28 * OPT_NUMEL;
+            let gbps = (logical_bytes as f64) / (avg_ms * 1e-3) / 1e9;
+            report.opt_rows.push(Phase7OptRow {
+                name: "AdamWF32".to_string(),
+                numel: OPT_NUMEL,
+                group_size: 0,
+                logical_bytes,
+                avg_ms,
+                gbps,
+                pct_p2_stream: (gbps / GTX1080_P2_STREAM_GBPS) * 100.0,
+                pct_p0_stream: (gbps / GTX1080_P0_STREAM_GBPS) * 100.0,
+                regs,
+                occ_pct,
+                spills,
+                stack,
+            });
+        }
+
+        // 2b. AdamWQ4Stochastic for g = 32, 64, 128:
+        // exact bytes = 20 * N (g read + m,v read/write) + 2 * q4_layout(N, g).total_bytes
+        for &gs in &[32usize, 64, 128] {
+            let k = AdamWQ4StochasticKernel::compile(
+                ctx,
+                AdamWQ4Config {
+                    group_size: gs,
+                    arch,
+                },
+            )?;
+            let (regs, spills, stack, _smem, occ_pct) =
+                summarize_jit_for_arch(arch, k.jit_stats(), OPTIMIZER_THREADS, 0);
+            if spills != 0 || stack != 0 {
+                return Err(
+                    format!("AdamWQ4_g{gs} has non-zero spills={spills} stack={stack}").into(),
+                );
+            }
+
+            let layout = q4_layout(OPT_NUMEL, gs)?;
+            let host_q4 = fill_q4_bytes(OPT_NUMEL, gs);
+
+            arena.reset();
+            let wq4_dev = arena.alloc_aligned(layout.total_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let m_dev = arena.alloc_aligned(f32_bytes)?;
+            let v_dev = arena.alloc_aligned(f32_bytes)?;
+            unsafe {
+                arena.copy_htod_async(wq4_dev, &host_q4, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+                arena.copy_htod_async(m_dev, &host_m, stream)?;
+                arena.copy_htod_async(v_dev, &host_v, stream)?;
+            }
+            stream.synchronize()?;
+
+            let mut step = 1u32;
+            for _ in 0..cli.warmup {
+                let args = AdamWQ4LaunchArgs {
+                    w_q4: wq4_dev,
+                    grad: g_dev,
+                    m: m_dev,
+                    v: v_dev,
+                    numel: OPT_NUMEL as u32,
+                    params: AdamWParams {
+                        step,
+                        rng_seed: step.wrapping_mul(0x9E37_79B9),
+                        ..Default::default()
+                    },
+                };
+                k.launch(&arena, stream, &args)?;
+                step += 1;
+            }
+            stream.synchronize()?;
+
+            start_ev.record(stream)?;
+            for _ in 0..cli.iters {
+                let args = AdamWQ4LaunchArgs {
+                    w_q4: wq4_dev,
+                    grad: g_dev,
+                    m: m_dev,
+                    v: v_dev,
+                    numel: OPT_NUMEL as u32,
+                    params: AdamWParams {
+                        step,
+                        rng_seed: step.wrapping_mul(0x9E37_79B9),
+                        ..Default::default()
+                    },
+                };
+                k.launch(&arena, stream, &args)?;
+                step += 1;
+            }
+            end_ev.record(stream)?;
+            end_ev.synchronize()?;
+
+            let avg_ms =
+                f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?) / f64::from(cli.iters);
+            let logical_bytes = 20 * OPT_NUMEL + 2 * layout.total_bytes;
+            let gbps = (logical_bytes as f64) / (avg_ms * 1e-3) / 1e9;
+            report.opt_rows.push(Phase7OptRow {
+                name: format!("AdamWQ4_g{gs}"),
+                numel: OPT_NUMEL,
+                group_size: gs,
+                logical_bytes,
+                avg_ms,
+                gbps,
+                pct_p2_stream: (gbps / GTX1080_P2_STREAM_GBPS) * 100.0,
+                pct_p0_stream: (gbps / GTX1080_P0_STREAM_GBPS) * 100.0,
+                regs,
+                occ_pct,
+                spills,
+                stack,
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Section 3: End-to-End 134.1M-Parameter 4-Bit Transformer (`preset_100m`)
+    // ------------------------------------------------------------------------
+    if run_sec3 {
+        let configs: [(&str, usize, usize, bool); 4] = [
+            ("134M_B4_N512_full", 4, 512, false),
+            ("134M_B4_N512_ckpt", 4, 512, true),
+            ("134M_B8_N512_ckpt", 8, 512, true),
+            ("134M_B4_N1024_ckpt", 4, 1024, true),
+        ];
+
+        let warmup_steps = cli.warmup.min(2);
+        let timed_steps = cli.iters.clamp(1, 5);
+
+        for &(name, batch, seq_len, checkpoint) in &configs {
+            let cfg = Transformer4BitConfig::preset_100m(batch, seq_len, checkpoint, arch);
+            let (total_params, _, _) = cfg.param_count();
+            let mut engine = Transformer4BitEngine::new(ctx, cfg)?;
+            let vram = engine.vram_stats();
+
+            // Audit JIT stats across all 16 compiled engine kernels
+            let mut max_regs = 0u32;
+            let mut min_occ_pct = 100.0f64;
+            let mut total_spills = 0u32;
+            let mut max_stack = 0u32;
+            for ks in engine.jit_kernel_stats() {
+                let (regs, spills, stack, _smem, occ) = summarize_jit_for_arch(
+                    arch,
+                    &ks.jit_stats,
+                    ks.threads_per_block,
+                    ks.smem_bytes,
+                );
+                max_regs = max_regs.max(regs);
+                min_occ_pct = min_occ_pct.min(occ);
+                total_spills += spills;
+                max_stack = max_stack.max(stack);
+            }
+            if total_spills != 0 || max_stack != 0 {
+                return Err(format!(
+                    "{name}: non-zero spills={total_spills} or stack={max_stack}"
+                )
+                .into());
+            }
+
+            let (tokens, targets) = make_synthetic_next_token_batch(batch, seq_len, cfg.vocab_size);
+            let make_opt = |step: u32| AdamWParams {
+                lr: 1e-3,
+                beta1: 0.9,
+                beta2: 0.999,
+                eps: 1e-8,
+                weight_decay: 0.01,
+                step,
+                grad_scale: 1.0,
+                rng_seed: step.wrapping_mul(0x9E37_79B9),
+            };
+
+            let mut step_num = 1u32;
+
+            // Run the 10-step synthetic next-token training loss curve on freshly initialized
+            // `134M_B4_N512_ckpt` (which also warms up the GPU before timing!).
+            if name == "134M_B4_N512_ckpt" {
+                for _ in 0..10 {
+                    let loss = engine.train_step(ctx, &tokens, &targets, make_opt(step_num))?;
+                    if !loss.is_finite() {
+                        return Err(
+                            format!("{name}: non-finite loss {loss} at step {step_num}").into()
+                        );
+                    }
+                    report.loss_curve.push((step_num, loss));
+                    step_num += 1;
+                }
+            } else {
+                for _ in 0..warmup_steps {
+                    let loss = engine.train_step(ctx, &tokens, &targets, make_opt(step_num))?;
+                    if !loss.is_finite() {
+                        return Err(
+                            format!("{name}: non-finite warmup loss {loss} at step {step_num}")
+                                .into(),
+                        );
+                    }
+                    step_num += 1;
+                }
+            }
+            stream.synchronize()?;
+
+            // Zero-overhead timing via `train_step` + `TimingEvent` for exact tokens/sec & TFLOPS
+            let mut step_samples_ms = Vec::with_capacity(timed_steps as usize);
+            for _ in 0..timed_steps {
+                start_ev.record(stream)?;
+                let loss = engine.train_step(ctx, &tokens, &targets, make_opt(step_num))?;
+                end_ev.record(stream)?;
+                end_ev.synchronize()?;
+                if !loss.is_finite() {
+                    return Err(
+                        format!("{name}: non-finite timed loss {loss} at step {step_num}").into(),
+                    );
+                }
+                step_samples_ms.push(f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?));
+                step_num += 1;
+            }
+            step_samples_ms.sort_by(|a, b| a.total_cmp(b));
+            let step_ms = step_samples_ms[step_samples_ms.len() / 2];
+
+            // Component breakdown via `train_step_profiled` averaged over `timed_steps`
+            let mut avg_prof = StepProfile::default();
+            for _ in 0..timed_steps {
+                let p = engine.train_step_profiled(ctx, &tokens, &targets, make_opt(step_num))?;
+                if !p.loss.is_finite() {
+                    return Err(
+                        format!("{name}: non-finite profiled loss {} at step {step_num}", p.loss)
+                            .into(),
+                    );
+                }
+                avg_prof.loss = p.loss;
+                avg_prof.total_ms += p.total_ms;
+                avg_prof.fwd_gemm_ms += p.fwd_gemm_ms;
+                avg_prof.fwd_attn_ms += p.fwd_attn_ms;
+                avg_prof.lm_head_ce_ms += p.lm_head_ce_ms;
+                avg_prof.bwd_attn_ms += p.bwd_attn_ms;
+                avg_prof.bwd_dx_ms += p.bwd_dx_ms;
+                avg_prof.bwd_dw_ms += p.bwd_dw_ms;
+                avg_prof.norms_swiglu_ms += p.norms_swiglu_ms;
+                avg_prof.optimizer_ms += p.optimizer_ms;
+                step_num += 1;
+            }
+            let denom = timed_steps as f32;
+            avg_prof.total_ms /= denom;
+            avg_prof.fwd_gemm_ms /= denom;
+            avg_prof.fwd_attn_ms /= denom;
+            avg_prof.lm_head_ce_ms /= denom;
+            avg_prof.bwd_attn_ms /= denom;
+            avg_prof.bwd_dx_ms /= denom;
+            avg_prof.bwd_dw_ms /= denom;
+            avg_prof.norms_swiglu_ms /= denom;
+            avg_prof.optimizer_ms /= denom;
+
+            let tok_per_sec = (cfg.num_tokens() as f64) / (step_ms * 1e-3);
+            let achieved_tf = (cfg.estimated_flops_per_step() / 1e12) / (step_ms * 1e-3);
+            let pct_peak_tf = (achieved_tf / GTX1080_PEAK_TFLOPS) * 100.0;
+            let total_mib = vram.total_vram_bytes as f64 / mib;
+            let vram_pct_8gb = (total_mib / GTX1080_VRAM_MIB) * 100.0;
+            let (
+                fp32_baseline_mib,
+                fp32_base_w_mib,
+                fp32_base_g_mib,
+                fp32_base_opt_mib,
+                fp32_base_acts_mib,
+                fp32_base_attn_mib,
+                fp32_base_lm_mib,
+            ) = analytical_fp32_pytorch_baseline_mib(&cfg);
+            let vram_reduction_x = fp32_baseline_mib / total_mib;
+
+            report.transformer_rows.push(Phase7TransformerRow {
+                name: name.to_string(),
+                batch,
+                seq_len,
+                tokens: cfg.num_tokens(),
+                checkpoint,
+                total_params,
+                step_ms,
+                tok_per_sec,
+                achieved_tf,
+                pct_peak_tf,
+                profile: avg_prof,
+                vram,
+                vram_pct_8gb,
+                fp32_baseline_mib,
+                fp32_base_w_mib,
+                fp32_base_g_mib,
+                fp32_base_opt_mib,
+                fp32_base_acts_mib,
+                fp32_base_attn_mib,
+                fp32_base_lm_mib,
+                vram_reduction_x,
+                max_regs,
+                min_occ_pct,
+                total_spills,
+                max_stack,
+            });
+
+            // Explicitly free this configuration's ThreeRegionArena before allocating the next!
+            drop(engine);
+        }
+    }
+
+    Ok(())
+}
+
+fn print_phase7_csv(report: &Phase7Report) {
+    if !report.flash_rows.is_empty() {
+        println!(
+            "section,label,batch,h_q,h_kv,seq_len,head_dim,fwd_ms,fwd_causal_tf,fwd_pct_peak,bwd_ms,bwd_causal_tf,bwd_pct_peak,flash_on_mib,naive_on2_mib,vram_reduction_x,fwd_regs,fwd_smem,fwd_occ_pct,fwd_spills,bwd_regs,bwd_smem,bwd_occ_pct,bwd_spills"
+        );
+        for r in &report.flash_rows {
+            println!(
+                "flash_attn,{},{},{},{},{},{},{:.4},{:.3},{:.1},{:.4},{:.3},{:.1},{:.3},{:.2},{:.1},{},{},{:.1},{},{},{},{:.1},{}",
+                r.label,
+                r.batch,
+                r.num_q_heads,
+                r.num_kv_heads,
+                r.seq_len,
+                r.head_dim,
+                r.fwd_ms,
+                r.fwd_causal_tf,
+                r.fwd_pct_peak,
+                r.bwd_ms,
+                r.bwd_causal_tf,
+                r.bwd_pct_peak,
+                r.flash_on_mib,
+                r.naive_on2_mib,
+                r.vram_reduction_x,
+                r.fwd_regs,
+                r.fwd_smem,
+                r.fwd_occ_pct,
+                r.fwd_spills,
+                r.bwd_regs,
+                r.bwd_smem,
+                r.bwd_occ_pct,
+                r.bwd_spills
+            );
+        }
+    }
+    if !report.opt_rows.is_empty() {
+        println!(
+            "section,kernel,numel,group_size,logical_bytes,avg_ms,gbps,pct_p2_stream,pct_p0_stream,regs,occ_pct,spills_bytes,stack_bytes"
+        );
+        for r in &report.opt_rows {
+            println!(
+                "optimizer,{},{},{},{},{:.4},{:.2},{:.1},{:.1},{},{:.1},{},{}",
+                r.name,
+                r.numel,
+                r.group_size,
+                r.logical_bytes,
+                r.avg_ms,
+                r.gbps,
+                r.pct_p2_stream,
+                r.pct_p0_stream,
+                r.regs,
+                r.occ_pct,
+                r.spills,
+                r.stack
+            );
+        }
+    }
+    if !report.transformer_rows.is_empty() {
+        let mib = 1024.0 * 1024.0;
+        println!(
+            "section,config,batch,seq_len,tokens,checkpoint,params,step_ms,tok_per_sec,achieved_tf,pct_peak_tf,fwd_gemm_ms,fwd_attn_ms,lm_head_ce_ms,bwd_attn_ms,bwd_dx_ms,bwd_dw_ms,norms_swiglu_ms,optimizer_ms,r1_w_mib,r1_grad_mib,r1_opt_mib,r2_saved_mib,r3_tmp_mib,total_mib,pct_8gb,fp32_baseline_mib,vram_reduction_x,max_regs,min_occ_pct,spills_bytes,max_stack_bytes"
+        );
+        for r in &report.transformer_rows {
+            println!(
+                "transformer,{},{},{},{},{},{},{:.3},{:.1},{:.3},{:.1},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.2},{:.2},{},{:.1},{},{}",
+                r.name,
+                r.batch,
+                r.seq_len,
+                r.tokens,
+                r.checkpoint,
+                r.total_params,
+                r.step_ms,
+                r.tok_per_sec,
+                r.achieved_tf,
+                r.pct_peak_tf,
+                r.profile.fwd_gemm_ms,
+                r.profile.fwd_attn_ms,
+                r.profile.lm_head_ce_ms,
+                r.profile.bwd_attn_ms,
+                r.profile.bwd_dx_ms,
+                r.profile.bwd_dw_ms,
+                r.profile.norms_swiglu_ms,
+                r.profile.optimizer_ms,
+                r.vram.region1_weights_bytes as f64 / mib,
+                r.vram.region1_grad_bytes as f64 / mib,
+                r.vram.region1_opt_bytes as f64 / mib,
+                r.vram.region2_saved_bytes as f64 / mib,
+                r.vram.region3_transient_bytes as f64 / mib,
+                r.vram.total_vram_bytes as f64 / mib,
+                r.vram_pct_8gb,
+                r.fp32_baseline_mib,
+                r.vram_reduction_x,
+                r.max_regs,
+                r.min_occ_pct,
+                r.total_spills,
+                r.max_stack
+            );
+        }
+    }
+    if !report.loss_curve.is_empty() {
+        println!("section,step,loss");
+        for &(step, loss) in &report.loss_curve {
+            println!("loss_curve,{step},{loss:.6}");
+        }
+    }
+}
+
+fn print_phase7_table(ctx: &DeviceContext, arch: TargetArch, cli: &CliArgs, report: &Phase7Report) {
+    let props = ctx.props();
+    let mib = 1024.0 * 1024.0;
+    println!(
+        "XLA-for-1080 Phase 7a End-to-End 4-Bit Transformer Benchmark | GPU: {} ({}, {} SMs, {:.1} GB VRAM) | target={} | warmup={} iters={}",
+        props.name,
+        props.target_arch(),
+        props.sm_count,
+        props.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        arch,
+        cli.warmup,
+        cli.iters
+    );
+
+    if !report.flash_rows.is_empty() {
+        println!("\n[Section 1] SIMT FlashAttention-2 Forward & Backward + O(N) VRAM Scaling (causal=true, RoPE=true, layout=Bnhd)");
+        println!(
+            "  Causal FLOPs: Fwd = 2*B*H_q*N^2*D, Bwd = 5*B*H_q*N^2*D | Peak FP32 = {:.2} TF",
+            GTX1080_PEAK_TFLOPS
+        );
+        println!(
+            "{:<18} {:>8} {:>15} {:>8} {:>15} {:>10} {:>11} {:>8} {:>18} {:>18}",
+            "Shape",
+            "Fwd(ms)",
+            "Fwd_causal_TF",
+            "Bwd(ms)",
+            "Bwd_causal_TF",
+            "O(N)MiB",
+            "O(N^2)MiB",
+            "SaveX",
+            "Fwd(R/SMEM/Occ)",
+            "Bwd(R/SMEM/Occ)"
+        );
+        println!("{}", "-".repeat(138));
+        for r in &report.flash_rows {
+            let fwd_tf_s = format!("{:.2} ({:.1}%)", r.fwd_causal_tf, r.fwd_pct_peak);
+            let bwd_tf_s = format!("{:.2} ({:.1}%)", r.bwd_causal_tf, r.bwd_pct_peak);
+            let fwd_jit_s = format!("{}/{}B/{:.0}%", r.fwd_regs, r.fwd_smem, r.fwd_occ_pct);
+            let bwd_jit_s = format!("{}/{}B/{:.0}%", r.bwd_regs, r.bwd_smem, r.bwd_occ_pct);
+            println!(
+                "{:<18} {:>8.3} {:>15} {:>8.3} {:>15} {:>10.2} {:>11.1} {:>7.0}x {:>18} {:>18}",
+                r.label,
+                r.fwd_ms,
+                fwd_tf_s,
+                r.bwd_ms,
+                bwd_tf_s,
+                r.flash_on_mib,
+                r.naive_on2_mib,
+                r.vram_reduction_x,
+                fwd_jit_s,
+                bwd_jit_s
+            );
+        }
+    }
+
+    if !report.opt_rows.is_empty() {
+        println!(
+            "\n[Section 2] Fused AdamWF32 & AdamWQ4Stochastic Sustained Bandwidth (N = 16,777,216 params | P2 STREAM = {:.0} GB/s, P0 STREAM = {:.0} GB/s)",
+            GTX1080_P2_STREAM_GBPS, GTX1080_P0_STREAM_GBPS
+        );
+        println!(
+            "{:<18} {:>10} {:>9} {:>10} {:>10} {:>10} {:>6} {:>7} {:>6}",
+            "Optimizer",
+            "Bytes(MB)",
+            "Time(ms)",
+            "GB/s",
+            "%P2(238)",
+            "%P0(255)",
+            "Regs",
+            "Occ%",
+            "Spill"
+        );
+        println!("{}", "-".repeat(96));
+        for r in &report.opt_rows {
+            println!(
+                "{:<18} {:>10.1} {:>9.3} {:>10.1} {:>9.1}% {:>9.1}% {:>6} {:>6.1}% {:>6}",
+                r.name,
+                r.logical_bytes as f64 / (1024.0 * 1024.0),
+                r.avg_ms,
+                r.gbps,
+                r.pct_p2_stream,
+                r.pct_p0_stream,
+                r.regs,
+                r.occ_pct,
+                r.spills
+            );
+        }
+    }
+
+    if !report.transformer_rows.is_empty() {
+        println!(
+            "\n[Section 3] End-to-End 134.1M-Parameter 4-Bit Transformer (preset_100m: 12L, D=768, H_ffn=2048, 12Hx64D, V=32000, Q4 g32)"
+        );
+        println!(
+            "{:<20} {:>5} {:>6} {:>9} {:>10} {:>16} {:>5} {:>6} {:>5}",
+            "Config",
+            "T",
+            "Ckpt",
+            "Step(ms)",
+            "Tok/sec",
+            "Achieved_TF",
+            "MaxR",
+            "MinOcc",
+            "Spill"
+        );
+        println!("{}", "-".repeat(92));
+        for r in &report.transformer_rows {
+            let tf_s = format!("{:.2} ({:.1}%)", r.achieved_tf, r.pct_peak_tf);
+            println!(
+                "{:<20} {:>5} {:>6} {:>9.2} {:>10.1} {:>16} {:>5} {:>5.1}% {:>5}",
+                r.name,
+                r.tokens,
+                if r.checkpoint { "yes" } else { "no" },
+                r.step_ms,
+                r.tok_per_sec,
+                tf_s,
+                r.max_regs,
+                r.min_occ_pct,
+                r.total_spills
+            );
+        }
+
+        println!("\n  Component Time Breakdown (train_step_profiled ms & % of profiled step):");
+        println!(
+            "  {:<20} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
+            "Config",
+            "fwd_gemm",
+            "fwd_attn",
+            "lm_head_ce",
+            "bwd_attn",
+            "bwd_dx",
+            "bwd_dw",
+            "norms_swi",
+            "optimizer"
+        );
+        println!("  {}", "-".repeat(116));
+        for r in &report.transformer_rows {
+            let p = r.profile;
+            let tot = p.total_ms.max(1e-6);
+            let fmt_c = |ms: f32| format!("{:.1}({:.0}%)", ms, (ms / tot) * 100.0);
+            println!(
+                "  {:<20} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}",
+                r.name,
+                fmt_c(p.fwd_gemm_ms),
+                fmt_c(p.fwd_attn_ms),
+                fmt_c(p.lm_head_ce_ms),
+                fmt_c(p.bwd_attn_ms),
+                fmt_c(p.bwd_dx_ms),
+                fmt_c(p.bwd_dw_ms),
+                fmt_c(p.norms_swiglu_ms),
+                fmt_c(p.optimizer_ms)
+            );
+        }
+
+        println!(
+            "\n  VRAM Breakdown (ThreeRegionArena MiB) vs Analytical FP32 PyTorch+cuBLAS Baseline (w 512 + g 512 + opt 1024 + naive acts + O(N^2) attn + [T,V] softmax):"
+        );
+        println!(
+            "  {:<20} {:>7} {:>8} {:>8} {:>8} {:>7} {:>16} {:>11} {:>7}",
+            "Config",
+            "R1_w",
+            "R1_grad",
+            "R1_opt",
+            "R2_save",
+            "R3_tmp",
+            "Total(%8192MiB)",
+            "FP32Base",
+            "SaveX"
+        );
+        println!("  {}", "-".repeat(102));
+        for r in &report.transformer_rows {
+            let tot_mib = r.vram.total_vram_bytes as f64 / mib;
+            let tot_s = format!("{:.1} ({:.1}%)", tot_mib, r.vram_pct_8gb);
+            println!(
+                "  {:<20} {:>7.1} {:>8.1} {:>8.1} {:>8.1} {:>7.1} {:>16} {:>11.1} {:>6.2}x",
+                r.name,
+                r.vram.region1_weights_bytes as f64 / mib,
+                r.vram.region1_grad_bytes as f64 / mib,
+                r.vram.region1_opt_bytes as f64 / mib,
+                r.vram.region2_saved_bytes as f64 / mib,
+                r.vram.region3_transient_bytes as f64 / mib,
+                tot_s,
+                r.fp32_baseline_mib,
+                r.vram_reduction_x
+            );
+            println!(
+                "    FP32 baseline parts: w={:.1} + grad={:.1} + opt={:.1} + acts={:.1} + O(N^2)_attn={:.1} + [T,V]_sm={:.1} MiB",
+                r.fp32_base_w_mib,
+                r.fp32_base_g_mib,
+                r.fp32_base_opt_mib,
+                r.fp32_base_acts_mib,
+                r.fp32_base_attn_mib,
+                r.fp32_base_lm_mib
+            );
+        }
+    }
+
+    if !report.loss_curve.is_empty() {
+        let first = report.loss_curve.first().map(|x| x.1).unwrap_or(0.0);
+        let last = report.loss_curve.last().map(|x| x.1).unwrap_or(0.0);
+        println!(
+            "\n  10-Step Synthetic Next-Token Loss Curve (134M_B4_N512_ckpt, lr=1e-3): step1={first:.4} -> step10={last:.4} (delta={:+.4})",
+            last - first
+        );
+        let parts: Vec<String> = report
+            .loss_curve
+            .iter()
+            .map(|&(s, l)| format!("s{s}={l:.4}"))
+            .collect();
+        println!("    {}", parts.join(" | "));
+    }
+}
+
 fn main() {
     let cli = parse_args();
     let ctx = DeviceContext::new(0).unwrap_or_else(|e| {
@@ -2512,6 +3588,20 @@ fn main() {
     let arch = cli
         .arch
         .unwrap_or_else(|| TargetArch::from_device_props(ctx.props()));
+
+    if is_phase7_filter(&cli.filter) {
+        let mut p7_report = Phase7Report::default();
+        if let Err(e) = run_phase7_benchmarks(&ctx, arch, &cli, &mut p7_report) {
+            eprintln!("phase7 benchmark failed: {e}");
+            process::exit(1);
+        }
+        if cli.csv {
+            print_phase7_csv(&p7_report);
+        } else {
+            print_phase7_table(&ctx, arch, &cli, &p7_report);
+        }
+        return;
+    }
 
     if is_phase6_filter(&cli.filter) {
         let mut p6_rows = Vec::new();
@@ -2576,32 +3666,35 @@ fn main() {
         return;
     }
 
-    // Single upfront 256 MB VRAM arena (largest shape is ~192 MB)
-    let mut arena = VramArena::new(&ctx, 256 * 1024 * 1024).unwrap_or_else(|e| {
-        eprintln!("failed to allocate 256 MB VramArena: {e}");
-        process::exit(1);
-    });
-
+    let is_all = cli.filter.eq_ignore_ascii_case("all");
     let mut rows = Vec::new();
-    let run_f32 = cli.filter.eq_ignore_ascii_case("all")
+    let run_f32 = is_all
         || cli.filter.eq_ignore_ascii_case("f32")
         || cli.filter.to_ascii_lowercase().contains("f32");
-    let run_q4 = cli.filter.eq_ignore_ascii_case("all")
+    let run_q4 = is_all
         || cli.filter.eq_ignore_ascii_case("q4")
         || cli.filter.to_ascii_lowercase().contains("q4");
     // If user passed an arbitrary shape/layout substring (e.g. "4096x4096" or "NT"), scan both.
     let scan_both = !run_f32 && !run_q4;
 
-    if run_f32 || scan_both {
-        if let Err(e) = run_f32_benchmarks(&ctx, &mut arena, arch, &cli, &mut rows) {
-            eprintln!("f32 benchmark failed: {e}");
+    {
+        // Single upfront 256 MB VRAM arena (largest shape is ~192 MB); dropped before phase7 in `all`.
+        let mut arena = VramArena::new(&ctx, 256 * 1024 * 1024).unwrap_or_else(|e| {
+            eprintln!("failed to allocate 256 MB VramArena: {e}");
             process::exit(1);
+        });
+
+        if run_f32 || scan_both {
+            if let Err(e) = run_f32_benchmarks(&ctx, &mut arena, arch, &cli, &mut rows) {
+                eprintln!("f32 benchmark failed: {e}");
+                process::exit(1);
+            }
         }
-    }
-    if run_q4 || scan_both {
-        if let Err(e) = run_q4_benchmarks(&ctx, &mut arena, arch, &cli, &mut rows) {
-            eprintln!("q4 benchmark failed: {e}");
-            process::exit(1);
+        if run_q4 || scan_both {
+            if let Err(e) = run_q4_benchmarks(&ctx, &mut arena, arch, &cli, &mut rows) {
+                eprintln!("q4 benchmark failed: {e}");
+                process::exit(1);
+            }
         }
     }
 
@@ -2609,5 +3702,19 @@ fn main() {
         print_csv(&rows);
     } else {
         print_table(&ctx, arch, &cli, &rows);
+    }
+
+    if is_all {
+        let mut p7_report = Phase7Report::default();
+        if let Err(e) = run_phase7_benchmarks(&ctx, arch, &cli, &mut p7_report) {
+            eprintln!("phase7 benchmark failed: {e}");
+            process::exit(1);
+        }
+        if cli.csv {
+            print_phase7_csv(&p7_report);
+        } else {
+            println!();
+            print_phase7_table(&ctx, arch, &cli, &p7_report);
+        }
     }
 }
