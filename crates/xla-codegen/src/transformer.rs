@@ -54,6 +54,7 @@ const WARPS_PER_BLOCK: u32 = TRANSFORMER_HELPER_THREADS / 32;
 const EMB_FWD_NAME: &str = "transformer_embedding_fwd";
 const EMB_BWD_NAME: &str = "transformer_embedding_bwd";
 const RMS_FWD_NAME: &str = "transformer_rmsnorm_fwd_inv";
+const RESIDUAL_RMS_FWD_NAME: &str = "transformer_residual_rmsnorm_fwd_inv";
 const RMS_BWD_NAME: &str = "transformer_rmsnorm_bwd";
 const SWIGLU_FWD_NAME: &str = "transformer_swiglu_fwd";
 const SWIGLU_BWD_NAME: &str = "transformer_swiglu_bwd";
@@ -414,22 +415,28 @@ impl EmbeddingFwdKernel {
 // ============================================================================
 
 /// Emit PTX for [`EmbeddingBwdKernel`] (`d_emb[tok[t], d] += d_out[t, d]`).
+/// Uses coalesced `v4` loads from `d_out` when aligned and `d_model % 4 == 0`.
 pub fn emit_embedding_bwd_ptx(target: TargetArch) -> String {
-    let mut out = String::with_capacity(1536);
+    let mut out = String::with_capacity(2048);
     emit_ptx_header(&mut out, target);
     writeln!(out, ".visible .entry {EMB_BWD_NAME}(").unwrap();
     writeln!(out, "    .param .u64 p_d_out,").unwrap();
     writeln!(out, "    .param .u64 p_tok,").unwrap();
     writeln!(out, "    .param .u64 p_d_emb,").unwrap();
-    writeln!(out, "    .param .u32 p_d_model").unwrap();
+    writeln!(out, "    .param .u32 p_d_model,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
     writeln!(out, ") {{").unwrap();
-    writeln!(out, "    .reg .u32 %r_tid, %r_bid, %r_d, %r_tok, %r_c;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_bid, %r_d, %r_d4, %r_tok, %r_c, %r_v4;"
+    )
+    .unwrap();
     writeln!(
         out,
         "    .reg .u64 %rd_dout, %rd_tok, %rd_demb, %rd_db, %rd_tmp, %rd_src, %rd_dst, %rd_off;"
     )
     .unwrap();
-    writeln!(out, "    .reg .f32 %f0;").unwrap();
+    writeln!(out, "    .reg .f32 %f0, %f1, %f2, %f3;").unwrap();
     writeln!(out, "    .reg .pred %p0;").unwrap();
 
     writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
@@ -438,6 +445,7 @@ pub fn emit_embedding_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    ld.param.u64 %rd_tok, [p_tok];").unwrap();
     writeln!(out, "    ld.param.u64 %rd_demb, [p_d_emb];").unwrap();
     writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
 
     writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
     writeln!(out, "    add.u64 %rd_tmp, %rd_tok, %rd_off;").unwrap();
@@ -451,6 +459,30 @@ pub fn emit_embedding_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mul.lo.u64 %rd_off, %rd_tmp, %rd_db;").unwrap();
     writeln!(out, "    add.u64 %rd_demb, %rd_demb, %rd_off;").unwrap();
 
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_d4, %r_d, 2;").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "LOOP_V4:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_src, %rd_dout, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_demb, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd_src];"
+    )
+    .unwrap();
+    writeln!(out, "    red.global.add.f32 [%rd_dst], %f0;").unwrap();
+    writeln!(out, "    red.global.add.f32 [%rd_dst+4], %f1;").unwrap();
+    writeln!(out, "    red.global.add.f32 [%rd_dst+8], %f2;").unwrap();
+    writeln!(out, "    red.global.add.f32 [%rd_dst+12], %f3;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra LOOP_V4;").unwrap();
+
+    writeln!(out, "SCALAR_PATH:").unwrap();
     writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
     writeln!(out, "LOOP:").unwrap();
     writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
@@ -512,12 +544,15 @@ impl EmbeddingBwdKernel {
         let mut p_tok = arena.device_ptr(tokens)?;
         let mut p_demb = arena.device_ptr(d_emb)?;
         let mut d = d_model;
+        let mut use_v4: u32 =
+            u32::from(d_model.is_multiple_of(4) && ((p_dout | p_demb) & 0xF) == 0);
 
-        let mut params: [*mut c_void; 4] = [
+        let mut params: [*mut c_void; 5] = [
             &mut p_dout as *mut u64 as *mut c_void,
             &mut p_tok as *mut u64 as *mut c_void,
             &mut p_demb as *mut u64 as *mut c_void,
             &mut d as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
         ];
         unsafe {
             self.kernel.launch(
@@ -836,15 +871,397 @@ impl RmsNormFwdInvKernel {
 }
 
 // ============================================================================
+// 3b. ResidualRmsNormFwdInvKernel (Fused y = x_res + delta; y_norm = rmsnorm(y))
+// ============================================================================
+
+/// Emit PTX for [`ResidualRmsNormFwdInvKernel`]:
+/// - `y[t, d] = x_res[t, d] + delta[t, d]` (supports `y == delta` in-place or out-of-place)
+/// - `inv_rms[t] = 1 / sqrt(mean_d(y[t, d]^2) + eps)`
+/// - `y_norm[t, d] = y[t, d] * inv_rms[t] * gamma[d]`
+///
+/// Uses a true 1-pass `v4` register-cached path for `d_model <= 1024 && d_model % 4 == 0`,
+/// coalesced `v4` streaming path for `d_model > 1024 && d_model % 4 == 0`, and exact scalar
+/// fallback otherwise. `32 B` SMEM, `<= 32` regs, `100%` occ, `0` spills on `sm_61` & `sm_52`.
+pub fn emit_residual_rmsnorm_fwd_inv_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(5120);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {RESIDUAL_RMS_FWD_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_x_res,").unwrap();
+    writeln!(out, "    .param .u64 p_delta,").unwrap();
+    writeln!(out, "    .param .u64 p_gamma,").unwrap();
+    writeln!(out, "    .param .u64 p_y,").unwrap();
+    writeln!(out, "    .param .u64 p_y_norm,").unwrap();
+    writeln!(out, "    .param .u64 p_inv_rms,").unwrap();
+    writeln!(out, "    .param .u32 p_d_model,").unwrap();
+    writeln!(out, "    .param .f32 p_inv_d,").unwrap();
+    writeln!(out, "    .param .f32 p_eps,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(out, "    .shared .align 16 .b8 smem[32];").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_bid, %r_lane, %r_warp, %r_shfl, %r_smem, %r_soff, %r_d, %r_d4, %r_c, %r_v4;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_roff, %rd_off, %rd_tmp, %rd_a, %rd_b;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %fx0, %fx1, %fx2, %fx3, %fg0, %fg1, %fg2, %fg3, %f_sum, %f_peer, %f_inv, %f_t;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .pred %p0, %p_red;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
+
+    writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    // Row byte offset (64-bit safe): bid * d * 4
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+
+    writeln!(out, "    mov.f32 %f_sum, 0f00000000;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_d4, %r_d, 2;").unwrap();
+    writeln!(out, "    setp.gt.u32 %p0, %r_d4, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    @%p0 bra STREAM_V4;").unwrap();
+
+    // ---- 1-Pass Register-Cached Fast Path (D <= 1024, D % 4 == 0) ----
+    writeln!(out, "    setp.lt.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_REDUCE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x_res];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_delta];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    add.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    fma.rn.f32 %f_sum, %fx{i}, %fx{i}, %f_sum;").unwrap();
+    }
+
+    writeln!(out, "FAST_REDUCE:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RRF");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_NORM;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %f_inv;").unwrap();
+
+    writeln!(out, "FAST_NORM:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %f_inv;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y_norm];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    writeln!(out, "    bra DONE;").unwrap();
+
+    // ---- Streaming V4 Path (D > 1024, D % 4 == 0) ----
+    writeln!(out, "STREAM_V4:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSV4_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra RRSV4_RED;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x_res];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_delta];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    add.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    fma.rn.f32 %f_sum, %fx{i}, %fx{i}, %f_sum;").unwrap();
+    }
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSV4_P1;").unwrap();
+
+    writeln!(out, "RRSV4_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RRSV");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra RRSV4_P2_INIT;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %f_inv;").unwrap();
+
+    writeln!(out, "RRSV4_P2_INIT:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSV4_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd_a];"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+    )
+    .unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %f_inv;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fx{i}, %fx{i}, %fg{i};").unwrap();
+    }
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y_norm];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_b], {{%fx0, %fx1, %fx2, %fx3}};"
+    )
+    .unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSV4_P2;").unwrap();
+
+    // ---- Scalar Fallback ----
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSC_P1:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra RRSC_RED;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x_res];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fx0, [%rd_a];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_delta];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    add.rn.f32 %fx0, %fx0, %fg0;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_b], %fx0;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %fx0, %fx0, %f_sum;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSC_P1;").unwrap();
+
+    writeln!(out, "RRSC_RED:").unwrap();
+    emit_cta_sum_broadcast(&mut out, "%f_sum", "RRSC");
+    writeln!(out, "    ld.param.f32 %f_t, [p_inv_d];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_inv, [p_eps];").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_t, %f_sum, %f_t, %f_inv;").unwrap();
+    writeln!(out, "    sqrt.rn.f32 %f_t, %f_t;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv, 0f3F800000, %f_t;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra RRSC_P2_INIT;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %f_inv;").unwrap();
+
+    writeln!(out, "RRSC_P2_INIT:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "RRSC_P2:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_y];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.global.f32 %fx0, [%rd_a];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
+    writeln!(out, "    mul.rn.f32 %fx0, %fx0, %f_inv;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fx0, %fx0, %fg0;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_b, [p_y_norm];").unwrap();
+    writeln!(out, "    add.u64 %rd_b, %rd_b, %rd_tmp;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_b], %fx0;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra RRSC_P2;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled `ResidualRmsNormFwdInvKernel` fusing `y = x_res + delta` and `y_norm = rmsnorm(y)`
+/// into a single DRAM pass.
+#[derive(Debug, Clone)]
+pub struct ResidualRmsNormFwdInvKernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+}
+
+impl ResidualRmsNormFwdInvKernel {
+    pub const SMEM_BYTES: u32 = 32;
+
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_residual_rmsnorm_fwd_inv_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(RESIDUAL_RMS_FWD_NAME)?;
+        Ok(Self { kernel, target })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(
+            self.target,
+            TRANSFORMER_HELPER_THREADS,
+            self.jit_stats(),
+            Self::SMEM_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        x_res: BufferSlice,
+        delta: BufferSlice,
+        gamma: BufferSlice,
+        y_out: BufferSlice,
+        y_norm_out: BufferSlice,
+        inv_rms_out: BufferSlice,
+        num_tokens: u32,
+        d_model: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_model == 0 {
+            return Ok(());
+        }
+        let mut p_x_res = arena.device_ptr(x_res)?;
+        let mut p_delta = arena.device_ptr(delta)?;
+        let mut p_g = arena.device_ptr(gamma)?;
+        let mut p_y = arena.device_ptr(y_out)?;
+        let mut p_yn = arena.device_ptr(y_norm_out)?;
+        let mut p_inv = arena.device_ptr(inv_rms_out)?;
+        let mut d = d_model;
+        let mut inv_d = 1.0f32 / (d_model as f32);
+        let mut eps_val = eps;
+        let mut use_v4: u32 = u32::from(
+            d_model.is_multiple_of(4) && ((p_x_res | p_delta | p_g | p_y | p_yn) & 0xF) == 0,
+        );
+
+        let mut params: [*mut c_void; 10] = [
+            &mut p_x_res as *mut u64 as *mut c_void,
+            &mut p_delta as *mut u64 as *mut c_void,
+            &mut p_g as *mut u64 as *mut c_void,
+            &mut p_y as *mut u64 as *mut c_void,
+            &mut p_yn as *mut u64 as *mut c_void,
+            &mut p_inv as *mut u64 as *mut c_void,
+            &mut d as *mut u32 as *mut c_void,
+            &mut inv_d as *mut f32 as *mut c_void,
+            &mut eps_val as *mut f32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [num_tokens, 1, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
 // 4. RmsNormBwdKernel
 // ============================================================================
 
 /// Emit PTX for [`RmsNormBwdKernel`]:
 /// - `dot_row = sum_d(d_y[t, d] * gamma[d] * x[t, d])`
 /// - `d_x[t, d] = (+=) inv_rms[t] * (d_y[t, d] * gamma[d] - x[t, d] * (inv_rms[t]^2 / D) * dot_row)`
-/// - `d_gamma[d] += d_y[t, d] * x[t, d] * inv_rms[t]` via `red.global.add.f32`.
+/// - `d_gamma[d] += d_y[t, d] * x[t, d] * inv_rms[t]`
+///
+/// For `d_model <= 1024 && d_model % 4 == 0`, uses a persistent grid-stride loop over rows with
+/// bank-conflict-free SMEM `d_gamma` accumulation (`4128 B` total SMEM, `<= 32` regs, `100%` occ,
+/// `0` spills), reducing global `d_gamma` atomics by `13x–26x` compared to 1-CTA-per-row.
 pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
-    let mut out = String::with_capacity(6144);
+    let mut out = String::with_capacity(8192);
     emit_ptx_header(&mut out, target);
     writeln!(out, ".visible .entry {RMS_BWD_NAME}(").unwrap();
     writeln!(out, "    .param .u64 p_x,").unwrap();
@@ -853,20 +1270,22 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    .param .u64 p_dy,").unwrap();
     writeln!(out, "    .param .u64 p_dx,").unwrap();
     writeln!(out, "    .param .u64 p_dgamma,").unwrap();
+    writeln!(out, "    .param .u32 p_num_tokens,").unwrap();
     writeln!(out, "    .param .u32 p_d_model,").unwrap();
     writeln!(out, "    .param .f32 p_inv_d,").unwrap();
     writeln!(out, "    .param .u32 p_accum_dx,").unwrap();
     writeln!(out, "    .param .u32 p_use_v4").unwrap();
     writeln!(out, ") {{").unwrap();
-    writeln!(out, "    .shared .align 16 .b8 smem[32];").unwrap();
+    // smem[0..32): CTA reduction; smem[32..4128): 4 x 256 FP32 bank-conflict-free d_gamma acc
+    writeln!(out, "    .shared .align 16 .b8 smem[4128];").unwrap();
     writeln!(
         out,
-        "    .reg .u32 %r_tid, %r_bid, %r_lane, %r_warp, %r_shfl, %r_smem, %r_soff, %r_d, %r_d4, %r_c, %r_acc, %r_v4;"
+        "    .reg .u32 %r_tid, %r_bid, %r_lane, %r_warp, %r_shfl, %r_smem, %r_soff, %r_dg_soff, %r_t, %r_row, %r_step, %r_d, %r_d4, %r_c, %r_acc, %r_v4;"
     )
     .unwrap();
     writeln!(
         out,
-        "    .reg .u64 %rd_x, %rd_g, %rd_dy, %rd_dx, %rd_dg, %rd_inv, %rd_off, %rd_tmp, %rd_a;"
+        "    .reg .u64 %rd_roff, %rd_off, %rd_tmp, %rd_a;"
     )
     .unwrap();
     writeln!(
@@ -887,30 +1306,12 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
     writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
 
-    writeln!(out, "    ld.param.u64 %rd_x, [p_x];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_g, [p_gamma];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_inv, [p_inv_rms];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dy, [p_dy];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dx, [p_dx];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dg, [p_dgamma];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_t, [p_num_tokens];").unwrap();
     writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
     writeln!(out, "    ld.param.u32 %r_acc, [p_accum_dx];").unwrap();
     writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
     writeln!(out, "    setp.ne.u32 %p_acc, %r_acc, 0;").unwrap();
 
-    // Row base pointers (64-bit safe)
-    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
-    writeln!(out, "    cvt.u64.u32 %rd_off, %r_bid;").unwrap();
-    writeln!(out, "    mul.lo.u64 %rd_off, %rd_off, %rd_tmp;").unwrap();
-    writeln!(out, "    add.u64 %rd_x, %rd_x, %rd_off;").unwrap();
-    writeln!(out, "    add.u64 %rd_dy, %rd_dy, %rd_off;").unwrap();
-    writeln!(out, "    add.u64 %rd_dx, %rd_dx, %rd_off;").unwrap();
-
-    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
-    writeln!(out, "    add.u64 %rd_inv, %rd_inv, %rd_off;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %f_inv, [%rd_inv];").unwrap();
-
-    writeln!(out, "    mov.f32 %f_dot, 0f00000000;").unwrap();
     writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
     writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
 
@@ -918,37 +1319,78 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    setp.gt.u32 %p0, %r_d4, {TRANSFORMER_HELPER_THREADS};").unwrap();
     writeln!(out, "    @%p0 bra STREAM_V4;").unwrap();
 
-    // ---- 1-Pass Register-Cached Fast Path (D <= 1024, D % 4 == 0) ----
+    // ---- Persistent Grid-Stride 1-Pass Fast Path (D <= 1024, D % 4 == 0) ----
+    writeln!(out, "    shl.b32 %r_dg_soff, %r_tid, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_dg_soff, %r_dg_soff, %r_smem;").unwrap();
+    writeln!(out, "    add.u32 %r_dg_soff, %r_dg_soff, 32;").unwrap();
+    writeln!(out, "    setp.lt.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @!%p0 bra FAST_LOOP_INIT;").unwrap();
+    for i in 0..4 {
+        let off = i * 1024;
+        if off == 0 {
+            writeln!(out, "    st.shared.f32 [%r_dg_soff], 0f00000000;").unwrap();
+        } else {
+            writeln!(out, "    st.shared.f32 [%r_dg_soff+{off}], 0f00000000;").unwrap();
+        }
+    }
+
+    writeln!(out, "FAST_LOOP_INIT:").unwrap();
+    writeln!(out, "    mov.u32 %r_row, %r_bid;").unwrap();
+    writeln!(out, "    mov.u32 %r_step, %nctaid.x;").unwrap();
+
+    writeln!(out, "FAST_ROW_LOOP:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_row, %r_t;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_DG_FLUSH;").unwrap();
+
+    // Row byte offset & inv_rms[row]
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_row;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_row, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f_inv, [%rd_a];").unwrap();
+
+    writeln!(out, "    mov.f32 %f_dot, 0f00000000;").unwrap();
     writeln!(out, "    setp.lt.u32 %p0, %r_tid, %r_d4;").unwrap();
     writeln!(out, "    @!%p0 bra FAST_REDUCE;").unwrap();
+
     writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dy, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dg, %rd_off;").unwrap();
+
     for i in 0..4 {
-        let off = i * 4;
+        let off = i * 1024;
         writeln!(out, "    mul.rn.f32 %f_t, %fd{i}, %fx{i};").unwrap();
         writeln!(out, "    mul.rn.f32 %f_t, %f_t, %f_inv;").unwrap();
         if off == 0 {
-            writeln!(out, "    red.global.add.f32 [%rd_a], %f_t;").unwrap();
+            writeln!(out, "    ld.shared.f32 %f_peer, [%r_dg_soff];").unwrap();
+            writeln!(out, "    add.rn.f32 %f_peer, %f_peer, %f_t;").unwrap();
+            writeln!(out, "    st.shared.f32 [%r_dg_soff], %f_peer;").unwrap();
         } else {
-            writeln!(out, "    red.global.add.f32 [%rd_a+{off}], %f_t;").unwrap();
+            writeln!(out, "    ld.shared.f32 %f_peer, [%r_dg_soff+{off}];").unwrap();
+            writeln!(out, "    add.rn.f32 %f_peer, %f_peer, %f_t;").unwrap();
+            writeln!(out, "    st.shared.f32 [%r_dg_soff+{off}], %f_peer;").unwrap();
         }
         writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
         writeln!(out, "    fma.rn.f32 %f_dot, %fd{i}, %fx{i}, %f_dot;").unwrap();
@@ -964,13 +1406,15 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    neg.f32 %f_coeff, %f_coeff;").unwrap();
 
     writeln!(out, "    setp.ge.u32 %p0, %r_tid, %r_d4;").unwrap();
-    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    @%p0 bra FAST_ROW_NEXT;").unwrap();
     for i in 0..4 {
         writeln!(out, "    fma.rn.f32 %fd{i}, %fx{i}, %f_coeff, %fd{i};").unwrap();
         writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %f_inv;").unwrap();
     }
     writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dx, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dx];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(out, "    @!%p_acc bra FAST_ST;").unwrap();
     writeln!(
         out,
@@ -986,34 +1430,76 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
         "    st.global.v4.f32 [%rd_a], {{%fd0, %fd1, %fd2, %fd3}};"
     )
     .unwrap();
+
+    writeln!(out, "FAST_ROW_NEXT:").unwrap();
+    // Prevent Warp 0 from overwriting smem[0..32) before all warps read %f_dot from previous row
+    writeln!(out, "    bar.sync 0;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_step;").unwrap();
+    writeln!(out, "    bra FAST_ROW_LOOP;").unwrap();
+
+    // Flush CTA-accumulated d_gamma once via global atomic add
+    writeln!(out, "FAST_DG_FLUSH:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_tid, %r_d4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tid, 16;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dgamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    for i in 0..4 {
+        let soff = i * 1024;
+        let goff = i * 4;
+        if soff == 0 {
+            writeln!(out, "    ld.shared.f32 %f_t, [%r_dg_soff];").unwrap();
+        } else {
+            writeln!(out, "    ld.shared.f32 %f_t, [%r_dg_soff+{soff}];").unwrap();
+        }
+        if goff == 0 {
+            writeln!(out, "    red.global.add.f32 [%rd_a], %f_t;").unwrap();
+        } else {
+            writeln!(out, "    red.global.add.f32 [%rd_a+{goff}], %f_t;").unwrap();
+        }
+    }
     writeln!(out, "    bra DONE;").unwrap();
 
-    // ---- Streaming V4 Path (D > 1024, D % 4 == 0) ----
+    // ---- Streaming V4 Path (D > 1024, D % 4 == 0; 1 CTA per row) ----
     writeln!(out, "STREAM_V4:").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f_inv, [%rd_a];").unwrap();
+    writeln!(out, "    mov.f32 %f_dot, 0f00000000;").unwrap();
+
     writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
     writeln!(out, "BSV4_P1:").unwrap();
     writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
     writeln!(out, "    @%p0 bra BSV4_RED;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dy, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dg, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dgamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
     for i in 0..4 {
         let off = i * 4;
         writeln!(out, "    mul.rn.f32 %f_t, %fd{i}, %fx{i};").unwrap();
@@ -1042,19 +1528,23 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d4;").unwrap();
     writeln!(out, "    @%p0 bra DONE;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dy, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
     writeln!(
         out,
         "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
@@ -1065,7 +1555,8 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
         writeln!(out, "    fma.rn.f32 %fd{i}, %fx{i}, %f_coeff, %fd{i};").unwrap();
         writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %f_inv;").unwrap();
     }
-    writeln!(out, "    add.u64 %rd_a, %rd_dx, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dx];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(out, "    @!%p_acc bra BSV4_ST;").unwrap();
     writeln!(
         out,
@@ -1084,22 +1575,36 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
     writeln!(out, "    bra BSV4_P2;").unwrap();
 
-    // ---- Scalar Fallback ----
+    // ---- Scalar Fallback (1 CTA per row) ----
     writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_d, 4;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_roff, %r_bid;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_roff, %rd_roff, %rd_tmp;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_inv_rms];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f_inv, [%rd_a];").unwrap();
+    writeln!(out, "    mov.f32 %f_dot, 0f00000000;").unwrap();
+
     writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
     writeln!(out, "BSC_P1:").unwrap();
     writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
     writeln!(out, "    @%p0 bra BSC_RED;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(out, "    ld.global.nc.f32 %fx0, [%rd_a];").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dy, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(out, "    ld.global.nc.f32 %fd0, [%rd_a];").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
     writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
     writeln!(out, "    mul.rn.f32 %f_t, %fd0, %fx0;").unwrap();
     writeln!(out, "    mul.rn.f32 %f_t, %f_t, %f_inv;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dg, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dgamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
     writeln!(out, "    red.global.add.f32 [%rd_a], %f_t;").unwrap();
     writeln!(out, "    mul.rn.f32 %fd0, %fd0, %fg0;").unwrap();
     writeln!(out, "    fma.rn.f32 %f_dot, %fd0, %fx0, %f_dot;").unwrap();
@@ -1119,16 +1624,21 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_d;").unwrap();
     writeln!(out, "    @%p0 bra DONE;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_x, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_roff, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_x];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(out, "    ld.global.nc.f32 %fx0, [%rd_a];").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dy, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dy];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(out, "    ld.global.nc.f32 %fd0, [%rd_a];").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_gamma];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_off;").unwrap();
     writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
     writeln!(out, "    mul.rn.f32 %fd0, %fd0, %fg0;").unwrap();
     writeln!(out, "    fma.rn.f32 %fd0, %fx0, %f_coeff, %fd0;").unwrap();
     writeln!(out, "    mul.rn.f32 %fd0, %fd0, %f_inv;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dx, %rd_off;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_a, [p_dx];").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_a, %rd_tmp;").unwrap();
     writeln!(out, "    @!%p_acc bra BSC_ST;").unwrap();
     writeln!(out, "    ld.global.f32 %fg0, [%rd_a];").unwrap();
     writeln!(out, "    add.rn.f32 %fd0, %fd0, %fg0;").unwrap();
@@ -1143,21 +1653,38 @@ pub fn emit_rmsnorm_bwd_ptx(target: TargetArch) -> String {
     out
 }
 
-/// Compiled `RmsNormBwdKernel` computing `d_x` (overwrite or accumulate) and `d_gamma` in 1 pass.
+/// Compiled `RmsNormBwdKernel` computing `d_x` (overwrite or accumulate) and `d_gamma` in 1 pass
+/// with persistent SMEM `d_gamma` accumulation (`13x–26x` fewer global atomics).
 #[derive(Debug, Clone)]
 pub struct RmsNormBwdKernel {
     kernel: PtxKernel,
     target: TargetArch,
+    sm_count: u32,
+    blocks_per_sm: u32,
 }
 
 impl RmsNormBwdKernel {
-    pub const SMEM_BYTES: u32 = 32;
+    pub const SMEM_BYTES: u32 = 4128;
 
     pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
         let ptx = emit_rmsnorm_bwd_ptx(target);
         let module = PtxModule::load(ctx, &ptx, None)?;
         let kernel = module.kernel(RMS_BWD_NAME)?;
-        Ok(Self { kernel, target })
+        let sm_count = ctx.props().sm_count.max(1) as u32;
+        let blocks_per_sm = occupancy_from_jit_stats(
+            target,
+            TRANSFORMER_HELPER_THREADS,
+            kernel.jit_stats(),
+            Self::SMEM_BYTES,
+        )
+        .map(|o| o.active_blocks_per_sm.max(1))
+        .unwrap_or(6);
+        Ok(Self {
+            kernel,
+            target,
+            sm_count,
+            blocks_per_sm,
+        })
     }
 
     #[inline]
@@ -1199,19 +1726,29 @@ impl RmsNormBwdKernel {
         let mut p_dy = arena.device_ptr(d_y)?;
         let mut p_dx = arena.device_ptr(d_x)?;
         let mut p_dg = arena.device_ptr(d_gamma)?;
+        let mut t = num_tokens;
         let mut d = d_model;
         let mut inv_d = 1.0f32 / (d_model as f32);
         let mut acc: u32 = u32::from(accumulate_dx);
         let mut use_v4: u32 =
             u32::from(d_model.is_multiple_of(4) && ((p_x | p_g | p_dy | p_dx | p_dg) & 0xF) == 0);
 
-        let mut params: [*mut c_void; 10] = [
+        let grid_x = if use_v4 != 0 && d_model <= TRANSFORMER_HELPER_THREADS * 4 {
+            num_tokens
+                .min(self.sm_count.saturating_mul(self.blocks_per_sm))
+                .max(1)
+        } else {
+            num_tokens
+        };
+
+        let mut params: [*mut c_void; 11] = [
             &mut p_x as *mut u64 as *mut c_void,
             &mut p_g as *mut u64 as *mut c_void,
             &mut p_inv as *mut u64 as *mut c_void,
             &mut p_dy as *mut u64 as *mut c_void,
             &mut p_dx as *mut u64 as *mut c_void,
             &mut p_dg as *mut u64 as *mut c_void,
+            &mut t as *mut u32 as *mut c_void,
             &mut d as *mut u32 as *mut c_void,
             &mut inv_d as *mut f32 as *mut c_void,
             &mut acc as *mut u32 as *mut c_void,
@@ -1220,7 +1757,7 @@ impl RmsNormBwdKernel {
         unsafe {
             self.kernel.launch(
                 stream,
-                [num_tokens, 1, 1],
+                [grid_x, 1, 1],
                 [TRANSFORMER_HELPER_THREADS, 1, 1],
                 0,
                 &mut params,
@@ -1311,7 +1848,7 @@ pub fn emit_swiglu_fwd_ptx(target: TargetArch) -> String {
         writeln!(out, "    mul.rn.f32 %ft, %fg{i}, 0fBFB8AA3B;").unwrap(); // -gate * log2(e)
         writeln!(out, "    ex2.approx.f32 %ft, %ft;").unwrap();
         writeln!(out, "    add.rn.f32 %ft, %ft, 0f3F800000;").unwrap();
-        writeln!(out, "    div.rn.f32 %ft, 0f3F800000, %ft;").unwrap();
+        writeln!(out, "    rcp.approx.f32 %ft, %ft;").unwrap();
         writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %ft;").unwrap();
         writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %fu{i};").unwrap();
     }
@@ -1334,7 +1871,7 @@ pub fn emit_swiglu_fwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mul.rn.f32 %ft, %fg0, 0fBFB8AA3B;").unwrap();
     writeln!(out, "    ex2.approx.f32 %ft, %ft;").unwrap();
     writeln!(out, "    add.rn.f32 %ft, %ft, 0f3F800000;").unwrap();
-    writeln!(out, "    div.rn.f32 %ft, 0f3F800000, %ft;").unwrap();
+    writeln!(out, "    rcp.approx.f32 %ft, %ft;").unwrap();
     writeln!(out, "    mul.rn.f32 %fg0, %fg0, %ft;").unwrap();
     writeln!(out, "    mul.rn.f32 %fg0, %fg0, %fu0;").unwrap();
     writeln!(out, "    st.global.f32 [%rd_dst], %fg0;").unwrap();
@@ -1500,7 +2037,7 @@ pub fn emit_swiglu_bwd_ptx(target: TargetArch) -> String {
         writeln!(out, "    mul.rn.f32 %fsig, %fg{i}, 0fBFB8AA3B;").unwrap();
         writeln!(out, "    ex2.approx.f32 %fsig, %fsig;").unwrap();
         writeln!(out, "    add.rn.f32 %fsig, %fsig, 0f3F800000;").unwrap();
-        writeln!(out, "    div.rn.f32 %fsig, 0f3F800000, %fsig;").unwrap();
+        writeln!(out, "    rcp.approx.f32 %fsig, %fsig;").unwrap();
         // d_gate = d_out * up * sig * (1 + gate * (1 - sig)) -> %fu{i}
         // d_up   = d_out * (gate * sig)                      -> %fd{i}
         writeln!(out, "    sub.rn.f32 %ft, 0f3F800000, %fsig;").unwrap();
@@ -1538,7 +2075,7 @@ pub fn emit_swiglu_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mul.rn.f32 %fsig, %fg0, 0fBFB8AA3B;").unwrap();
     writeln!(out, "    ex2.approx.f32 %fsig, %fsig;").unwrap();
     writeln!(out, "    add.rn.f32 %fsig, %fsig, 0f3F800000;").unwrap();
-    writeln!(out, "    div.rn.f32 %fsig, 0f3F800000, %fsig;").unwrap();
+    writeln!(out, "    rcp.approx.f32 %fsig, %fsig;").unwrap();
     writeln!(out, "    sub.rn.f32 %ft, 0f3F800000, %fsig;").unwrap();
     writeln!(out, "    fma.rn.f32 %ft, %fg0, %ft, 0f3F800000;").unwrap();
     writeln!(out, "    mul.rn.f32 %fu0, %fd0, %fu0;").unwrap();
@@ -1869,9 +2406,27 @@ pub fn emit_sparse_ce_fwd_bwd_ptx(target: TargetArch) -> String {
         "    ld.global.v4.f32 {{%fv0, %fv1, %fv2, %fv3}}, [%rd_a];"
     )
     .unwrap();
+    // Vectorized block-max check: rescale %f_l ONLY when v4 max exceeds current %f_m
+    writeln!(out, "    max.f32 %f_mhi, %fv0, %fv1;").unwrap();
+    writeln!(out, "    max.f32 %f_mlo, %fv2, %fv3;").unwrap();
+    writeln!(out, "    max.f32 %f_mhi, %f_mhi, %f_mlo;").unwrap();
+    writeln!(out, "    setp.le.f32 %p0, %f_mhi, 0fFF800000;").unwrap();
+    writeln!(out, "    @%p0 bra P1_V4_NEXT;").unwrap();
+    writeln!(out, "    setp.gt.f32 %p0, %f_mhi, %f_m;").unwrap();
+    writeln!(out, "    @!%p0 bra P1_V4_ACC;").unwrap();
+    writeln!(out, "    sub.rn.f32 %f_diff, %f_m, %f_mhi;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_diff, %f_diff, 0f3FB8AA3B;").unwrap();
+    writeln!(out, "    ex2.approx.f32 %f_sc, %f_diff;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_l, %f_l, %f_sc;").unwrap();
+    writeln!(out, "    mov.f32 %f_m, %f_mhi;").unwrap();
+    writeln!(out, "P1_V4_ACC:").unwrap();
     for i in 0..4 {
-        emit_online_merge(&mut out, "%f_m", "%f_l", &format!("%fv{i}"), "0f3F800000");
+        writeln!(out, "    sub.rn.f32 %f_diff, %fv{i}, %f_m;").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_diff, %f_diff, 0f3FB8AA3B;").unwrap();
+        writeln!(out, "    ex2.approx.f32 %f_sc, %f_diff;").unwrap();
+        writeln!(out, "    add.rn.f32 %f_l, %f_l, %f_sc;").unwrap();
     }
+    writeln!(out, "P1_V4_NEXT:").unwrap();
     writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
     writeln!(out, "    bra P1_V4_LOOP;").unwrap();
 
@@ -1901,7 +2456,8 @@ pub fn emit_sparse_ce_fwd_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mul.rn.f32 %f_sc, %f_sc, %f_inv_tot;").unwrap();
     writeln!(out, "    red.global.add.f32 [%rd_loss], %f_sc;").unwrap();
 
-    // Pass 2: In-place d_logits = exp(logit - m) * (inv_total / l) - (inv_total if col == tgt)
+    // Pass 2: In-place d_logits = exp(logit - m) * (inv_total / l), then thread 0 subtracts
+    // inv_total once from logits[tgt] after CTA barrier (zero branch/compare in 32K loop!)
     writeln!(out, "PASS2:").unwrap();
     writeln!(out, "    div.rn.f32 %f_scale, %f_inv_tot, %f_l;").unwrap();
     writeln!(out, "    setp.eq.u32 %p0, %r_use_v4, 0;").unwrap();
@@ -1910,7 +2466,7 @@ pub fn emit_sparse_ce_fwd_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
     writeln!(out, "P2_V4_LOOP:").unwrap();
     writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_v4;").unwrap();
-    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    @%p0 bra P2_TGT_FIX;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
     writeln!(out, "    add.u64 %rd_a, %rd_row, %rd_off;").unwrap();
     writeln!(
@@ -1918,18 +2474,11 @@ pub fn emit_sparse_ce_fwd_bwd_ptx(target: TargetArch) -> String {
         "    ld.global.v4.f32 {{%fv0, %fv1, %fv2, %fv3}}, [%rd_a];"
     )
     .unwrap();
-    writeln!(out, "    shl.b32 %r_col, %r_c, 2;").unwrap();
     for i in 0..4 {
-        if i > 0 {
-            writeln!(out, "    add.u32 %r_col, %r_col, 1;").unwrap();
-        }
         writeln!(out, "    sub.rn.f32 %f_diff, %fv{i}, %f_m;").unwrap();
         writeln!(out, "    mul.rn.f32 %f_diff, %f_diff, 0f3FB8AA3B;").unwrap();
         writeln!(out, "    ex2.approx.f32 %f_sc, %f_diff;").unwrap();
         writeln!(out, "    mul.rn.f32 %fv{i}, %f_sc, %f_scale;").unwrap();
-        writeln!(out, "    setp.eq.u32 %p0, %r_col, %r_tgt;").unwrap();
-        writeln!(out, "    sub.rn.f32 %f_sub, %fv{i}, %f_inv_tot;").unwrap();
-        writeln!(out, "    selp.f32 %fv{i}, %f_sub, %fv{i}, %p0;").unwrap();
     }
     writeln!(
         out,
@@ -1943,7 +2492,7 @@ pub fn emit_sparse_ce_fwd_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
     writeln!(out, "P2_S_LOOP:").unwrap();
     writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_v;").unwrap();
-    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    @%p0 bra P2_TGT_FIX;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
     writeln!(out, "    add.u64 %rd_a, %rd_row, %rd_off;").unwrap();
     writeln!(out, "    ld.global.f32 %fv0, [%rd_a];").unwrap();
@@ -1951,12 +2500,20 @@ pub fn emit_sparse_ce_fwd_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mul.rn.f32 %f_diff, %f_diff, 0f3FB8AA3B;").unwrap();
     writeln!(out, "    ex2.approx.f32 %f_sc, %f_diff;").unwrap();
     writeln!(out, "    mul.rn.f32 %fv0, %f_sc, %f_scale;").unwrap();
-    writeln!(out, "    setp.eq.u32 %p0, %r_c, %r_tgt;").unwrap();
-    writeln!(out, "    sub.rn.f32 %f_sub, %fv0, %f_inv_tot;").unwrap();
-    writeln!(out, "    selp.f32 %fv0, %f_sub, %fv0, %p0;").unwrap();
     writeln!(out, "    st.global.f32 [%rd_a], %fv0;").unwrap();
     writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
     writeln!(out, "    bra P2_S_LOOP;").unwrap();
+
+    writeln!(out, "P2_TGT_FIX:").unwrap();
+    writeln!(out, "    membar.cta;").unwrap();
+    writeln!(out, "    bar.sync 0;").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_tid, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_tgt, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_a, %rd_row, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.f32 %fv0, [%rd_a];").unwrap();
+    writeln!(out, "    sub.rn.f32 %fv0, %fv0, %f_inv_tot;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_a], %fv0;").unwrap();
 
     writeln!(out, "DONE:").unwrap();
     writeln!(out, "    ret;").unwrap();
@@ -2043,6 +2600,61 @@ impl SparseCrossEntropyFwdBwdKernel {
 // Transformer Configuration & Statistics Types
 // ============================================================================
 
+/// Activation rematerialization / checkpointing policy for [`Transformer4BitEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RematPolicy {
+    /// Save all layer activations including `x_norm1`, `x_norm2`, and `swiglu` (literally zero
+    /// recompute in backward — maximum training speed).
+    None,
+    /// Save `inv_rms1`, `qkv`, `attn_o`, `attn_lse`, `x_mid`, `inv_rms2`, and `gate_up` per layer,
+    /// discarding `x_norm1`, `x_norm2`, and `swiglu` (~31% less saved activation VRAM, zero
+    /// GEMM/Attention recompute; recomputes only cheap 1-pass elementwise/norm ops in backward).
+    CheapRemat,
+    /// Save `CheapRemat` activations on every `k`-th layer (`layer_idx % k == 0`) and fully
+    /// checkpoint the remaining layers (`k >= 1`; `k == 1` equals [`RematPolicy::CheapRemat`]).
+    EveryK(usize),
+    /// Full layer checkpointing: save only layer inputs `x_in` in Region 2 and recompute each
+    /// layer into Region 3 during backward (minimum VRAM).
+    Full,
+    /// Automatically select the fastest policy (`None` -> `CheapRemat` -> `EveryK(2..=L)` ->
+    /// `Full`, and also sizing `lm_head_chunk_tokens` up to `T` when budget allows) whose upfront
+    /// [`ThreeRegionArena`] footprint fits strictly within `budget_bytes`.
+    AutoBudget { budget_bytes: usize },
+}
+
+impl RematPolicy {
+    /// Returns whether layer `layer_idx` saves its `LayerWorkBuffers` in Region 2 under a
+    /// concrete (non-`AutoBudget`) policy.
+    #[inline]
+    pub fn saves_layer_work(self, layer_idx: usize) -> bool {
+        match self {
+            RematPolicy::None | RematPolicy::CheapRemat => true,
+            RematPolicy::EveryK(k) => k > 0 && layer_idx.is_multiple_of(k),
+            RematPolicy::Full => false,
+            RematPolicy::AutoBudget { .. } => false,
+        }
+    }
+
+    /// Returns whether saved layers also store `x_norm1`, `x_norm2`, and `swiglu` (zero recompute).
+    #[inline]
+    pub const fn saves_cheap_acts(self) -> bool {
+        matches!(self, RematPolicy::None)
+    }
+
+    /// Short human-readable label for benchmark tables.
+    pub fn label(self) -> String {
+        match self {
+            RematPolicy::None => "none".into(),
+            RematPolicy::CheapRemat => "cheap".into(),
+            RematPolicy::EveryK(k) => format!("ev{k}"),
+            RematPolicy::Full => "full".into(),
+            RematPolicy::AutoBudget { budget_bytes } => {
+                format!("auto({:.1}G)", budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            }
+        }
+    }
+}
+
 /// Architectural and execution configuration for [`Transformer4BitEngine`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transformer4BitConfig {
@@ -2058,7 +2670,12 @@ pub struct Transformer4BitConfig {
     pub seq_len: usize,
     pub rope_theta: f32,
     pub rms_eps: f32,
+    /// Legacy boolean checkpointing flag (kept 100% backward-compatible).
+    /// When `remat_policy` is `None`, `true` maps to [`RematPolicy::Full`] and `false` maps to
+    /// [`RematPolicy::None`].
     pub checkpoint_layers: bool,
+    /// Optional explicit rematerialization policy overriding `checkpoint_layers`.
+    pub remat_policy: Option<RematPolicy>,
     pub lm_head_chunk_tokens: usize,
     pub num_slots: usize,
     pub arch: TargetArch,
@@ -2087,9 +2704,43 @@ impl Transformer4BitConfig {
             rope_theta: 10_000.0,
             rms_eps: 1e-5,
             checkpoint_layers,
-            lm_head_chunk_tokens: 1024,
+            remat_policy: None,
+            lm_head_chunk_tokens: 2048,
             num_slots: 1,
             arch,
+        }
+    }
+
+    /// Standard 134.1M-parameter 4-bit Transformer preset with an explicit [`RematPolicy`].
+    pub fn preset_100m_with_policy(
+        batch_size: usize,
+        seq_len: usize,
+        policy: RematPolicy,
+        arch: TargetArch,
+    ) -> Self {
+        let mut cfg = Self::preset_100m(
+            batch_size,
+            seq_len,
+            matches!(policy, RematPolicy::Full),
+            arch,
+        );
+        cfg.remat_policy = Some(policy);
+        cfg
+    }
+
+    /// Returns the requested [`RematPolicy`], falling back to `checkpoint_layers` when
+    /// `remat_policy` is `None`.
+    #[inline]
+    pub const fn requested_remat_policy(&self) -> RematPolicy {
+        match self.remat_policy {
+            Some(p) => p,
+            None => {
+                if self.checkpoint_layers {
+                    RematPolicy::Full
+                } else {
+                    RematPolicy::None
+                }
+            }
         }
     }
 
@@ -2110,6 +2761,19 @@ impl Transformer4BitConfig {
                 "all Transformer4BitConfig dimensions, chunk size, and num_slots must be > 0"
                     .into(),
             ));
+        }
+        match self.requested_remat_policy() {
+            RematPolicy::EveryK(0) => {
+                return Err(CodegenError::InvalidConfig(
+                    "RematPolicy::EveryK stride must be >= 1".into(),
+                ));
+            }
+            RematPolicy::AutoBudget { budget_bytes: 0 } => {
+                return Err(CodegenError::InvalidConfig(
+                    "RematPolicy::AutoBudget budget_bytes must be > 0".into(),
+                ));
+            }
+            _ => {}
         }
         if self.head_dim != 64 && self.head_dim != 128 {
             return Err(CodegenError::InvalidConfig(format!(
@@ -2286,14 +2950,20 @@ struct LayerParams {
 #[derive(Debug, Clone, Copy)]
 struct LayerWorkBuffers {
     inv_rms1: BufferSlice,
+    /// Optional saved normalized input `x_norm1 [T, D]` (`Some` under [`RematPolicy::None`]).
+    x_norm1: Option<BufferSlice>,
     /// Packed QKV activations `[T, D_q + 2*D_kv]`.
     qkv: BufferSlice,
     attn_o: BufferSlice,
     attn_lse: BufferSlice,
     x_mid: BufferSlice,
     inv_rms2: BufferSlice,
+    /// Optional saved normalized mid activation `x_norm2 [T, D]` (`Some` under [`RematPolicy::None`]).
+    x_norm2: Option<BufferSlice>,
     /// Interleaved-row Gate+Up activations `[T, 2*F]`.
     gate_up: BufferSlice,
+    /// Optional saved SwiGLU output `[T, F]` (`Some` under [`RematPolicy::None`]).
+    swiglu: Option<BufferSlice>,
 }
 
 /// Relative byte ranges inside a single Region 2 saved-activation slot.
@@ -2302,7 +2972,8 @@ struct SlotOffsets {
     token_ids: (usize, usize),
     target_ids: (usize, usize),
     layer_x_in: Vec<(usize, usize)>,
-    layer_work: Option<Vec<LayerWorkOffsets>>,
+    /// Per-layer saved work offsets (`Some` if saved in Region 2, `None` if recomputed via `ckpt_work`).
+    layer_work: Vec<Option<LayerWorkOffsets>>,
     x_final_in: (usize, usize),
     inv_rms_final: (usize, usize),
 }
@@ -2310,19 +2981,23 @@ struct SlotOffsets {
 #[derive(Debug, Clone, Copy)]
 struct LayerWorkOffsets {
     inv_rms1: (usize, usize),
+    x_norm1: Option<(usize, usize)>,
     qkv: (usize, usize),
     attn_o: (usize, usize),
     attn_lse: (usize, usize),
     x_mid: (usize, usize),
     inv_rms2: (usize, usize),
+    x_norm2: Option<(usize, usize)>,
     gate_up: (usize, usize),
+    swiglu: Option<(usize, usize)>,
 }
 
 impl LayerWorkOffsets {
-    fn plan(p: &mut BumpPlanner, cfg: &Transformer4BitConfig) -> Self {
+    fn plan(p: &mut BumpPlanner, cfg: &Transformer4BitConfig, save_cheap_acts: bool) -> Self {
         let t = cfg.num_tokens();
         let td = t * cfg.d_model * 4;
         let tqkv = t * cfg.d_qkv() * 4;
+        let tf = t * cfg.d_ffn * 4;
         let t2f = t * (2 * cfg.d_ffn) * 4;
         let t_f32 = t * 4;
         let lse_b = flash_attn_lse_bytes(
@@ -2332,12 +3007,27 @@ impl LayerWorkOffsets {
         );
         Self {
             inv_rms1: p.alloc(t_f32),
+            x_norm1: if save_cheap_acts {
+                Some(p.alloc(td))
+            } else {
+                None
+            },
             qkv: p.alloc(tqkv),
             attn_o: p.alloc(td),
             attn_lse: p.alloc(lse_b),
             x_mid: p.alloc(td),
             inv_rms2: p.alloc(t_f32),
+            x_norm2: if save_cheap_acts {
+                Some(p.alloc(td))
+            } else {
+                None
+            },
             gate_up: p.alloc(t2f),
+            swiglu: if save_cheap_acts {
+                Some(p.alloc(tf))
+            } else {
+                None
+            },
         }
     }
 
@@ -2351,12 +3041,24 @@ impl LayerWorkOffsets {
         };
         Ok(LayerWorkBuffers {
             inv_rms1: sub(self.inv_rms1)?,
+            x_norm1: match self.x_norm1 {
+                Some(r) => Some(sub(r)?),
+                None => None,
+            },
             qkv: sub(self.qkv)?,
             attn_o: sub(self.attn_o)?,
             attn_lse: sub(self.attn_lse)?,
             x_mid: sub(self.x_mid)?,
             inv_rms2: sub(self.inv_rms2)?,
+            x_norm2: match self.x_norm2 {
+                Some(r) => Some(sub(r)?),
+                None => None,
+            },
             gate_up: sub(self.gate_up)?,
+            swiglu: match self.swiglu {
+                Some(r) => Some(sub(r)?),
+                None => None,
+            },
         })
     }
 
@@ -2366,13 +3068,189 @@ impl LayerWorkOffsets {
         };
         Ok(LayerWorkBuffers {
             inv_rms1: sub(self.inv_rms1)?,
+            x_norm1: None,
             qkv: sub(self.qkv)?,
             attn_o: sub(self.attn_o)?,
             attn_lse: sub(self.attn_lse)?,
             x_mid: sub(self.x_mid)?,
             inv_rms2: sub(self.inv_rms2)?,
+            x_norm2: None,
             gate_up: sub(self.gate_up)?,
+            swiglu: None,
         })
+    }
+}
+
+/// Planned Region 2 + Region 3 offsets for a concrete `(policy, lm_chunk_tokens)` choice.
+struct ActivationPlan {
+    policy: RematPolicy,
+    lm_chunk_tokens: usize,
+    slot_offsets: SlotOffsets,
+    slot_bytes: usize,
+    x_norm_r: (usize, usize),
+    d_x_r: (usize, usize),
+    d_branch_r: (usize, usize),
+    dqkv_r: (usize, usize),
+    d_vec_r: (usize, usize),
+    swiglu_r: (usize, usize),
+    d_gate_up_r: (usize, usize),
+    logits_r: (usize, usize),
+    dw_lm_chunk_r: Option<(usize, usize)>,
+    loss_scalar_r: (usize, usize),
+    ckpt_work_r: Option<LayerWorkOffsets>,
+    region3_transient_bytes: usize,
+}
+
+impl ActivationPlan {
+    fn build(
+        cfg: &Transformer4BitConfig,
+        policy: RematPolicy,
+        lm_chunk_tokens: usize,
+    ) -> Self {
+        let t = cfg.num_tokens();
+        let d = cfg.d_model;
+        let d_qkv = cfg.d_qkv();
+        let f = cfg.d_ffn;
+        let two_f = 2 * f;
+        let v = cfg.vocab_size;
+
+        // Region 2: Saved Activations per slot
+        let mut r2 = BumpPlanner::new();
+        let token_ids_r = r2.alloc(t * 4);
+        let target_ids_r = r2.alloc(t * 4);
+        let mut layer_x_in_r = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            layer_x_in_r.push(r2.alloc(t * d * 4));
+        }
+        let save_cheap = policy.saves_cheap_acts();
+        let mut layer_work_r = Vec::with_capacity(cfg.n_layers);
+        let mut any_checkpointed = false;
+        for l in 0..cfg.n_layers {
+            if policy.saves_layer_work(l) {
+                layer_work_r.push(Some(LayerWorkOffsets::plan(&mut r2, cfg, save_cheap)));
+            } else {
+                any_checkpointed = true;
+                layer_work_r.push(None);
+            }
+        }
+        let x_final_in_r = r2.alloc(t * d * 4);
+        let inv_rms_final_r = r2.alloc(t * 4);
+        let slot_bytes = r2.total_aligned();
+        let slot_offsets = SlotOffsets {
+            token_ids: token_ids_r,
+            target_ids: target_ids_r,
+            layer_x_in: layer_x_in_r,
+            layer_work: layer_work_r,
+            x_final_in: x_final_in_r,
+            inv_rms_final: inv_rms_final_r,
+        };
+
+        // Region 3: Transient Scratchpad
+        let mut r3 = BumpPlanner::new();
+        let x_norm_r = r3.alloc(t * d * 4);
+        let d_x_r = r3.alloc(t * d * 4);
+        let d_branch_r = r3.alloc(t * d * 4);
+        let dqkv_r = r3.alloc(t * d_qkv * 4);
+        let d_vec_r = r3.alloc(flash_attn_workspace_bytes(
+            cfg.batch_size as u32,
+            cfg.n_heads as u32,
+            cfg.seq_len as u32,
+        ));
+        let swiglu_r = r3.alloc(t * f * 4);
+        let d_gate_up_r = r3.alloc(t * two_f * 4);
+        let chunk_t = lm_chunk_tokens.min(t).max(1);
+        let logits_r = r3.alloc(chunk_t * v * 4);
+        let dw_lm_chunk_r = if t > chunk_t {
+            Some(r3.alloc(v * d * 4))
+        } else {
+            None
+        };
+        let loss_scalar_r = r3.alloc(4);
+        let ckpt_work_r = if any_checkpointed {
+            Some(LayerWorkOffsets::plan(&mut r3, cfg, false))
+        } else {
+            None
+        };
+        let region3_transient_bytes = r3.total_aligned();
+
+        Self {
+            policy,
+            lm_chunk_tokens: chunk_t,
+            slot_offsets,
+            slot_bytes,
+            x_norm_r,
+            d_x_r,
+            d_branch_r,
+            dqkv_r,
+            d_vec_r,
+            swiglu_r,
+            d_gate_up_r,
+            logits_r,
+            dw_lm_chunk_r,
+            loss_scalar_r,
+            ckpt_work_r,
+            region3_transient_bytes,
+        }
+    }
+
+    fn total_arena_bytes(&self, cfg: &Transformer4BitConfig, region1_total_bytes: usize) -> Result<usize> {
+        let spec = ThreeRegionSpec::new(
+            region1_total_bytes,
+            self.slot_bytes,
+            cfg.num_slots,
+            self.region3_transient_bytes,
+        );
+        Ok(spec.total_bytes()?)
+    }
+}
+
+/// Resolves [`RematPolicy::AutoBudget`] (or a concrete policy) into the fastest
+/// [`ActivationPlan`] fitting within the requested VRAM budget.
+fn resolve_activation_plan(
+    cfg: &Transformer4BitConfig,
+    region1_total_bytes: usize,
+) -> Result<ActivationPlan> {
+    let t = cfg.num_tokens();
+    let cfg_chunk = cfg.lm_head_chunk_tokens.min(t).max(1);
+    match cfg.requested_remat_policy() {
+        RematPolicy::AutoBudget { budget_bytes } => {
+            let mut candidates: Vec<(RematPolicy, usize)> = Vec::new();
+            // 1. Zero recompute (None) with full T LM-head, then configured chunk
+            if t > cfg_chunk {
+                candidates.push((RematPolicy::None, t));
+            }
+            candidates.push((RematPolicy::None, cfg_chunk));
+            // 2. CheapRemat (zero GEMM/Attn recompute) with full T LM-head, then configured chunk
+            if t > cfg_chunk {
+                candidates.push((RematPolicy::CheapRemat, t));
+            }
+            candidates.push((RematPolicy::CheapRemat, cfg_chunk));
+            // 3. Selective EveryK(2..=n_layers)
+            for k in 2..=cfg.n_layers {
+                candidates.push((RematPolicy::EveryK(k), cfg_chunk));
+            }
+            // 4. Full checkpointing with configured chunk, then progressively smaller LM chunks
+            candidates.push((RematPolicy::Full, cfg_chunk));
+            for smaller in [1024usize, 512, 256, 128] {
+                if smaller < cfg_chunk {
+                    candidates.push((RematPolicy::Full, smaller));
+                }
+            }
+
+            let mut min_seen = usize::MAX;
+            for (policy, chunk) in candidates {
+                let plan = ActivationPlan::build(cfg, policy, chunk);
+                let total = plan.total_arena_bytes(cfg, region1_total_bytes)?;
+                min_seen = min_seen.min(total);
+                if total <= budget_bytes {
+                    return Ok(plan);
+                }
+            }
+            Err(CodegenError::InvalidConfig(format!(
+                "AutoBudget VRAM budget ({budget_bytes} B) too small; minimum required with Full checkpointing is {min_seen} B"
+            )))
+        }
+        concrete => Ok(ActivationPlan::build(cfg, concrete, cfg_chunk)),
     }
 }
 
@@ -2512,6 +3390,8 @@ fn u32_as_bytes(s: &[u32]) -> &[u8] {
 /// [`ThreeRegionArena`].
 pub struct Transformer4BitEngine {
     cfg: Transformer4BitConfig,
+    effective_remat_policy: RematPolicy,
+    effective_lm_head_chunk_tokens: usize,
     arena: ThreeRegionArena,
     vram_stats: TransformerVramStats,
 
@@ -2536,6 +3416,7 @@ pub struct Transformer4BitEngine {
     emb_fwd: EmbeddingFwdKernel,
     emb_bwd: EmbeddingBwdKernel,
     rmsnorm_fwd: RmsNormFwdInvKernel,
+    residual_rmsnorm_fwd: ResidualRmsNormFwdInvKernel,
     rmsnorm_bwd: RmsNormBwdKernel,
     swiglu_fwd: SwiGluFwdKernel,
     swiglu_bwd: SwiGluBwdKernel,
@@ -2587,6 +3468,7 @@ impl Transformer4BitEngine {
         let emb_fwd = EmbeddingFwdKernel::compile(ctx, cfg.arch)?;
         let emb_bwd = EmbeddingBwdKernel::compile(ctx, cfg.arch)?;
         let rmsnorm_fwd = RmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
+        let residual_rmsnorm_fwd = ResidualRmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
         let rmsnorm_bwd = RmsNormBwdKernel::compile(ctx, cfg.arch)?;
         let swiglu_fwd = SwiGluFwdKernel::compile(ctx, cfg.arch)?;
         let swiglu_bwd = SwiGluBwdKernel::compile(ctx, cfg.arch)?;
@@ -2669,70 +3551,18 @@ impl Transformer4BitEngine {
         let region1_total_bytes = r1_opt.total_aligned();
         let region1_opt_bytes = region1_total_bytes - region1_grad_end;
 
-        // 3. Plan Region 2 (Saved Activations per slot)
-        let t = cfg.num_tokens();
-        let mut r2 = BumpPlanner::new();
-        let token_ids_r = r2.alloc(t * 4);
-        let target_ids_r = r2.alloc(t * 4);
-        let mut layer_x_in_r = Vec::with_capacity(cfg.n_layers);
-        for _ in 0..cfg.n_layers {
-            layer_x_in_r.push(r2.alloc(t * d * 4));
-        }
-        let layer_work_r = if cfg.checkpoint_layers {
-            None
-        } else {
-            let mut lw = Vec::with_capacity(cfg.n_layers);
-            for _ in 0..cfg.n_layers {
-                lw.push(LayerWorkOffsets::plan(&mut r2, &cfg));
-            }
-            Some(lw)
-        };
-        let x_final_in_r = r2.alloc(t * d * 4);
-        let inv_rms_final_r = r2.alloc(t * 4);
-        let slot_bytes = r2.total_aligned();
-        let slot_offsets = SlotOffsets {
-            token_ids: token_ids_r,
-            target_ids: target_ids_r,
-            layer_x_in: layer_x_in_r,
-            layer_work: layer_work_r,
-            x_final_in: x_final_in_r,
-            inv_rms_final: inv_rms_final_r,
-        };
-
-        // 4. Plan Region 3 (Transient Scratchpad)
-        let mut r3 = BumpPlanner::new();
-        let x_norm_r = r3.alloc(t * d * 4);
-        let d_x_r = r3.alloc(t * d * 4);
-        let d_branch_r = r3.alloc(t * d * 4);
-        let dqkv_r = r3.alloc(t * d_qkv * 4);
-        let d_vec_r = r3.alloc(flash_attn_workspace_bytes(
-            cfg.batch_size as u32,
-            cfg.n_heads as u32,
-            cfg.seq_len as u32,
-        ));
-        let swiglu_r = r3.alloc(t * f * 4);
-        let d_gate_up_r = r3.alloc(t * two_f * 4);
-        let chunk_t = cfg.lm_head_chunk_tokens.min(t).max(1);
-        let logits_r = r3.alloc(chunk_t * v * 4);
-        let dw_lm_chunk_r = if t > chunk_t {
-            Some(r3.alloc(v * d * 4))
-        } else {
-            None
-        };
-        let loss_scalar_r = r3.alloc(4);
-        let ckpt_work_r = if cfg.checkpoint_layers {
-            Some(LayerWorkOffsets::plan(&mut r3, &cfg))
-        } else {
-            None
-        };
-        let region3_transient_bytes = r3.total_aligned();
+        // 3 & 4. Resolve RematPolicy / AutoBudget and plan Region 2 & Region 3
+        let act_plan = resolve_activation_plan(&cfg, region1_total_bytes)?;
+        let effective_remat_policy = act_plan.policy;
+        let effective_lm_head_chunk_tokens = act_plan.lm_chunk_tokens;
+        let slot_offsets = act_plan.slot_offsets;
 
         // 5. Single upfront ThreeRegionArena allocation!
         let spec = ThreeRegionSpec::new(
             region1_total_bytes,
-            slot_bytes,
+            act_plan.slot_bytes,
             cfg.num_slots,
-            region3_transient_bytes,
+            act_plan.region3_transient_bytes,
         );
         let arena = ThreeRegionArena::new(ctx, spec)?;
         let vram_stats = TransformerVramStats {
@@ -2782,20 +3612,20 @@ impl Transformer4BitEngine {
             Ok(arena.layout().transient_subslice(r.0, r.1)?)
         };
         let tmp = TransientBuffers {
-            x_norm: tsub(x_norm_r)?,
-            d_x: tsub(d_x_r)?,
-            d_branch: tsub(d_branch_r)?,
-            dqkv: tsub(dqkv_r)?,
-            d_vec: tsub(d_vec_r)?,
-            swiglu: tsub(swiglu_r)?,
-            d_gate_up: tsub(d_gate_up_r)?,
-            logits: tsub(logits_r)?,
-            dw_lm_chunk: match dw_lm_chunk_r {
+            x_norm: tsub(act_plan.x_norm_r)?,
+            d_x: tsub(act_plan.d_x_r)?,
+            d_branch: tsub(act_plan.d_branch_r)?,
+            dqkv: tsub(act_plan.dqkv_r)?,
+            d_vec: tsub(act_plan.d_vec_r)?,
+            swiglu: tsub(act_plan.swiglu_r)?,
+            d_gate_up: tsub(act_plan.d_gate_up_r)?,
+            logits: tsub(act_plan.logits_r)?,
+            dw_lm_chunk: match act_plan.dw_lm_chunk_r {
                 Some(r) => Some(tsub(r)?),
                 None => None,
             },
-            loss_scalar: tsub(loss_scalar_r)?,
-            ckpt_work: match ckpt_work_r {
+            loss_scalar: tsub(act_plan.loss_scalar_r)?,
+            ckpt_work: match act_plan.ckpt_work_r {
                 Some(ref r) => Some(r.resolve_transient(&arena)?),
                 None => None,
             },
@@ -2803,6 +3633,8 @@ impl Transformer4BitEngine {
 
         let engine = Self {
             cfg,
+            effective_remat_policy,
+            effective_lm_head_chunk_tokens,
             arena,
             vram_stats,
             w_emb,
@@ -2821,6 +3653,7 @@ impl Transformer4BitEngine {
             emb_fwd,
             emb_bwd,
             rmsnorm_fwd,
+            residual_rmsnorm_fwd,
             rmsnorm_bwd,
             swiglu_fwd,
             swiglu_bwd,
@@ -2891,6 +3724,18 @@ impl Transformer4BitEngine {
         self.cfg
     }
 
+    /// Concrete [`RematPolicy`] resolved at engine creation (e.g. after `AutoBudget` selection).
+    #[inline]
+    pub fn effective_remat_policy(&self) -> RematPolicy {
+        self.effective_remat_policy
+    }
+
+    /// Effective LM-head token chunk size selected for this engine.
+    #[inline]
+    pub fn effective_lm_head_chunk_tokens(&self) -> usize {
+        self.effective_lm_head_chunk_tokens
+    }
+
     #[inline]
     pub fn vram_stats(&self) -> TransformerVramStats {
         self.vram_stats
@@ -2903,7 +3748,7 @@ impl Transformer4BitEngine {
 
     /// Returns JIT & occupancy resource statistics for all compiled kernels in this engine.
     pub fn jit_kernel_stats(&self) -> Vec<TransformerKernelStat> {
-        let mut stats = Vec::with_capacity(16);
+        let mut stats = Vec::with_capacity(17);
         let mut push = |name: &'static str,
                         jit_stats: &JitStats,
                         occupancy: Option<OccupancyInfo>,
@@ -2937,6 +3782,13 @@ impl Transformer4BitEngine {
             self.rmsnorm_fwd.occupancy(),
             TRANSFORMER_HELPER_THREADS,
             RmsNormFwdInvKernel::SMEM_BYTES,
+        );
+        push(
+            RESIDUAL_RMS_FWD_NAME,
+            self.residual_rmsnorm_fwd.jit_stats(),
+            self.residual_rmsnorm_fwd.occupancy(),
+            TRANSFORMER_HELPER_THREADS,
+            ResidualRmsNormFwdInvKernel::SMEM_BYTES,
         );
         push(
             RMS_BWD_NAME,
@@ -3062,14 +3914,19 @@ impl Transformer4BitEngine {
         Ok(())
     }
 
+    #[inline]
+    fn layer_is_saved(&self, layer_idx: usize) -> bool {
+        self.slot_offsets.layer_work[layer_idx].is_some()
+    }
+
     fn resolve_layer_work(&self, slot_idx: usize, layer_idx: usize) -> Result<LayerWorkBuffers> {
-        if let Some(ref lw) = self.slot_offsets.layer_work {
-            lw[layer_idx].resolve_slot(&self.arena, slot_idx)
+        if let Some(ref lw) = self.slot_offsets.layer_work[layer_idx] {
+            lw.resolve_slot(&self.arena, slot_idx)
         } else {
             Ok(self
                 .tmp
                 .ckpt_work
-                .expect("ckpt_work allocated when checkpoint_layers=true"))
+                .expect("ckpt_work allocated when any layer is checkpointed"))
         }
     }
 
@@ -3078,14 +3935,204 @@ impl Transformer4BitEngine {
         Ok(self.arena.layout().slot_subslice(slot_idx, r.0, r.1)?)
     }
 
-    /// Run forward steps `1..=11` (and optionally `12..=13` into `x_next` when `x_next.is_some()`).
-    #[allow(clippy::too_many_arguments)]
-    fn forward_layer(
+    /// Runs the full forward stack (`EmbeddingFwd` -> all `n_layers` -> `Final RMSNorm`), fusing
+    /// ALL `2 * n_layers` residual-add + RMSNorm boundaries into single-pass
+    /// [`ResidualRmsNormFwdInvKernel`] launches (zero `AddInplace` launches in forward!).
+    ///
+    /// Upon return, `self.tmp.x_norm` holds the final normalized hidden state `[T, D]` and
+    /// `inv_rms_final` holds its `inv_rms [T]`.
+    fn forward_all_layers(
+        &self,
+        stream: &GpuStream,
+        slot_idx: usize,
+        tok_slice: BufferSlice,
+        x_final_in: BufferSlice,
+        inv_rms_final: BufferSlice,
+        mut prof: Option<&mut StepProfiler<'_>>,
+    ) -> Result<()> {
+        let a = self.arena.arena();
+        let t = self.cfg.num_tokens() as u32;
+        let d = self.cfg.d_model as u32;
+        let d_qkv = self.cfg.d_qkv() as u32;
+        let f = self.cfg.d_ffn as u32;
+        let two_f = 2 * f;
+
+        // Embedding Forward -> layer 0 x_in
+        let x0 = self.resolve_layer_x_in(slot_idx, 0)?;
+        self.emb_fwd
+            .launch(a, stream, self.w_emb.w, tok_slice, x0, t, d)?;
+
+        // Initial RMSNorm 1 for layer 0 (layers 1..n_layers + final norm are fused into the
+        // preceding layer's ResidualRmsNormFwdInvKernel!)
+        let work0 = self.resolve_layer_work(slot_idx, 0)?;
+        let x_norm1_0 = work0.x_norm1.unwrap_or(self.tmp.x_norm);
+        self.rmsnorm_fwd.launch(
+            a,
+            stream,
+            x0,
+            self.layers[0].gamma1.w,
+            x_norm1_0,
+            work0.inv_rms1,
+            t,
+            d,
+            self.cfg.rms_eps,
+        )?;
+        if let Some(p) = prof.as_deref_mut() {
+            p.mark(ProfBucket::NormsSwiglu)?;
+        }
+
+        for l in 0..self.cfg.n_layers {
+            let lp = &self.layers[l];
+            let x_in = self.resolve_layer_x_in(slot_idx, l)?;
+            let work = self.resolve_layer_work(slot_idx, l)?;
+            let x_norm1 = work.x_norm1.unwrap_or(self.tmp.x_norm);
+
+            // 1. Fused QKV projection (single wide Q4 NT GEMM -> [T, D_q + 2*D_kv])
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(x_norm1, lp.w_qkv.w, work.qkv, None, t, d_qkv, d),
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::FwdGemm)?;
+            }
+
+            // 2. Causal RoPE FlashAttention-2 Forward (zero-copy strided packed QKV Bnhd)
+            let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
+                work.qkv,
+                self.cfg.n_heads as u32,
+                self.cfg.n_kv_heads as u32,
+                self.cfg.head_dim as u32,
+            )?;
+            let mut attn_args = FlashAttnFwdLaunchArgs::new(
+                q_v,
+                k_v,
+                v_v,
+                work.attn_o,
+                work.attn_lse,
+                self.cfg.batch_size as u32,
+                self.cfg.n_heads as u32,
+                self.cfg.n_kv_heads as u32,
+                self.cfg.seq_len as u32,
+                self.cfg.head_dim as u32,
+            );
+            attn_args.rope_theta = self.cfg.rope_theta;
+            self.flash_fwd
+                .launch_with_strides(a, stream, &attn_args, Some(qkv_strides))?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::FwdAttn)?;
+            }
+
+            // 3. O projection (Q4 NT) -> work.x_mid (holds attn_proj before fused residual add)
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(work.attn_o, lp.w_o.w, work.x_mid, None, t, d, d),
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::FwdGemm)?;
+            }
+
+            // 4. Fused Residual 1 + RMSNorm 2: work.x_mid = x_in + attn_proj; x_norm2 = rmsnorm(x_mid)
+            let x_norm2 = work.x_norm2.unwrap_or(self.tmp.x_norm);
+            self.residual_rmsnorm_fwd.launch(
+                a,
+                stream,
+                x_in,
+                work.x_mid,
+                lp.gamma2.w,
+                work.x_mid,
+                x_norm2,
+                work.inv_rms2,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::NormsSwiglu)?;
+            }
+
+            // 5. Fused Gate+Up projection (single wide Q4 NT GEMM -> [T, 2*F])
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(
+                    x_norm2,
+                    lp.w_gate_up.w,
+                    work.gate_up,
+                    None,
+                    t,
+                    two_f,
+                    d,
+                ),
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::FwdGemm)?;
+            }
+
+            // 6. Fused SwiGLU Forward on interleaved-row [T, 2*F] -> [T, F]
+            let swiglu_dst = work.swiglu.unwrap_or(self.tmp.swiglu);
+            self.swiglu_fwd
+                .launch(a, stream, work.gate_up, swiglu_dst, t, f)?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::NormsSwiglu)?;
+            }
+
+            // 7. Down projection -> x_next (holds ffn_down before fused residual+norm)
+            let x_next = if l + 1 < self.cfg.n_layers {
+                self.resolve_layer_x_in(slot_idx, l + 1)?
+            } else {
+                x_final_in
+            };
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(swiglu_dst, lp.w_down.w, x_next, None, t, d, f),
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::FwdGemm)?;
+            }
+
+            // 8. Fused Residual 2 + Next Layer RMSNorm 1 (or Final RMSNorm on last layer!)
+            let (next_gamma, next_y_norm, next_inv_rms) = if l + 1 < self.cfg.n_layers {
+                let next_work = self.resolve_layer_work(slot_idx, l + 1)?;
+                (
+                    self.layers[l + 1].gamma1.w,
+                    next_work.x_norm1.unwrap_or(self.tmp.x_norm),
+                    next_work.inv_rms1,
+                )
+            } else {
+                (self.gamma_final.w, self.tmp.x_norm, inv_rms_final)
+            };
+            self.residual_rmsnorm_fwd.launch(
+                a,
+                stream,
+                work.x_mid,
+                x_next,
+                next_gamma,
+                x_next,
+                next_y_norm,
+                next_inv_rms,
+                t,
+                d,
+                self.cfg.rms_eps,
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::NormsSwiglu)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Recomputes a checkpointed layer's activations into transient `work` during backward,
+    /// leaving `x_norm2` in `self.tmp.x_norm` and `swiglu` in `self.tmp.swiglu` (skips Down +
+    /// Residual 2). Uses fused [`ResidualRmsNormFwdInvKernel`] for the mid-layer boundary.
+    fn recompute_layer(
         &self,
         stream: &GpuStream,
         layer_idx: usize,
         x_in: BufferSlice,
-        x_next: Option<BufferSlice>,
         work: LayerWorkBuffers,
         mut prof: Option<&mut StepProfiler<'_>>,
     ) -> Result<()> {
@@ -3096,9 +4143,8 @@ impl Transformer4BitEngine {
         let d_qkv = self.cfg.d_qkv() as u32;
         let f = self.cfg.d_ffn as u32;
         let two_f = 2 * f;
-        let td = t * d;
 
-        // 1. RMSNorm 1
+        // 1. RMSNorm 1 -> tmp.x_norm
         self.rmsnorm_fwd.launch(
             a,
             stream,
@@ -3114,7 +4160,7 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
 
-        // 2. Fused QKV projection (single wide Q4 NT GEMM -> [T, D_q + 2*D_kv])
+        // 2. Fused QKV projection
         self.gemm_q4_nt.launch(
             a,
             stream,
@@ -3124,7 +4170,7 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
-        // 3. Causal RoPE FlashAttention-2 Forward (zero-copy strided packed QKV Bnhd)
+        // 3. Causal RoPE FlashAttention-2 Forward
         let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
             work.qkv,
             self.cfg.n_heads as u32,
@@ -3150,7 +4196,7 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdAttn)?;
         }
 
-        // 4. O projection (Q4 NT) -> work.x_mid
+        // 4. O projection -> work.x_mid
         self.gemm_q4_nt.launch(
             a,
             stream,
@@ -3160,13 +4206,14 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
-        // 5. Residual 1 + 6. RMSNorm 2
-        self.add_inplace.launch(a, stream, work.x_mid, x_in, td)?;
-        self.rmsnorm_fwd.launch(
+        // 5. Fused Residual 1 + RMSNorm 2 -> work.x_mid & tmp.x_norm
+        self.residual_rmsnorm_fwd.launch(
             a,
             stream,
+            x_in,
             work.x_mid,
             lp.gamma2.w,
+            work.x_mid,
             self.tmp.x_norm,
             work.inv_rms2,
             t,
@@ -3177,7 +4224,7 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
 
-        // 7. Fused Gate+Up projection (single wide Q4 NT GEMM -> [T, 2*F])
+        // 6. Fused Gate+Up projection
         self.gemm_q4_nt.launch(
             a,
             stream,
@@ -3195,27 +4242,11 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
-        // 8. Fused SwiGLU Forward on interleaved-row [T, 2*F] -> [T, F]
+        // 7. Fused SwiGLU Forward -> tmp.swiglu
         self.swiglu_fwd
             .launch(a, stream, work.gate_up, self.tmp.swiglu, t, f)?;
-        if let Some(p) = prof.as_deref_mut() {
+        if let Some(p) = prof {
             p.mark(ProfBucket::NormsSwiglu)?;
-        }
-
-        // 9-10. Down projection + Residual 2 (skipped during checkpointed recompute!)
-        if let Some(x_out) = x_next {
-            self.gemm_q4_nt.launch(
-                a,
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(self.tmp.swiglu, lp.w_down.w, x_out, None, t, d, f),
-            )?;
-            if let Some(p) = prof.as_deref_mut() {
-                p.mark(ProfBucket::FwdGemm)?;
-            }
-            self.add_inplace.launch(a, stream, x_out, work.x_mid, td)?;
-            if let Some(p) = prof {
-                p.mark(ProfBucket::NormsSwiglu)?;
-            }
         }
 
         Ok(())
@@ -3261,38 +4292,13 @@ impl Transformer4BitEngine {
             a.copy_htod_async(tgt_slice, u32_as_bytes(target_ids), stream)?;
         }
 
+        self.forward_all_layers(stream, slot_idx, tok_slice, x_final_in, inv_rms_final, None)?;
+
         let t = self.cfg.num_tokens();
         let d = self.cfg.d_model;
         let v = self.cfg.vocab_size;
 
-        let x0 = self.resolve_layer_x_in(slot_idx, 0)?;
-        self.emb_fwd
-            .launch(a, stream, self.w_emb.w, tok_slice, x0, t as u32, d as u32)?;
-
-        for l in 0..self.cfg.n_layers {
-            let x_in = self.resolve_layer_x_in(slot_idx, l)?;
-            let x_next = if l + 1 < self.cfg.n_layers {
-                self.resolve_layer_x_in(slot_idx, l + 1)?
-            } else {
-                x_final_in
-            };
-            let work = self.resolve_layer_work(slot_idx, l)?;
-            self.forward_layer(stream, l, x_in, Some(x_next), work, None)?;
-        }
-
-        self.rmsnorm_fwd.launch(
-            a,
-            stream,
-            x_final_in,
-            self.gamma_final.w,
-            self.tmp.x_norm,
-            inv_rms_final,
-            t as u32,
-            d as u32,
-            self.cfg.rms_eps,
-        )?;
-
-        let chunk_t = self.cfg.lm_head_chunk_tokens.min(t).max(1);
+        let chunk_t = self.effective_lm_head_chunk_tokens;
         let inv_total = 1.0f32 / (t as f32);
         let mut chunk_start = 0usize;
         while chunk_start < t {
@@ -3406,45 +4412,19 @@ impl Transformer4BitEngine {
             a.copy_htod_async(tgt_slice, u32_as_bytes(target_ids), stream)?;
         }
 
-        // Embedding Forward -> layer 0 x_in
-        let x0 = self.resolve_layer_x_in(slot_idx, 0)?;
-        self.emb_fwd
-            .launch(a, stream, self.w_emb.w, tok_slice, x0, t as u32, d as u32)?;
-        if let Some(p) = prof.as_deref_mut() {
-            p.mark(ProfBucket::NormsSwiglu)?;
-        }
-
-        // Forward over layers 0..n_layers
-        for l in 0..self.cfg.n_layers {
-            let x_in = self.resolve_layer_x_in(slot_idx, l)?;
-            let x_next = if l + 1 < self.cfg.n_layers {
-                self.resolve_layer_x_in(slot_idx, l + 1)?
-            } else {
-                x_final_in
-            };
-            let work = self.resolve_layer_work(slot_idx, l)?;
-            self.forward_layer(stream, l, x_in, Some(x_next), work, prof.as_deref_mut())?;
-        }
-
-        // Final RMSNorm Forward -> tmp.x_norm
-        self.rmsnorm_fwd.launch(
-            a,
+        // Full fused forward pass: Embedding -> all layers (fused Residual+RMSNorm) -> Final RMSNorm
+        self.forward_all_layers(
             stream,
+            slot_idx,
+            tok_slice,
             x_final_in,
-            self.gamma_final.w,
-            self.tmp.x_norm,
             inv_rms_final,
-            t as u32,
-            d as u32,
-            self.cfg.rms_eps,
+            prof.as_deref_mut(),
         )?;
-        if let Some(p) = prof.as_deref_mut() {
-            p.mark(ProfBucket::NormsSwiglu)?;
-        }
 
         // Chunked LM Head Fwd + In-Place Sparse CE Fwd/Bwd + LM Head dX + LM Head dW
         // LM dX writes into tmp.d_branch so Final RMSNorm Bwd writes cleanly into tmp.d_x.
-        let chunk_t = self.cfg.lm_head_chunk_tokens.min(t).max(1);
+        let chunk_t = self.effective_lm_head_chunk_tokens;
         let inv_total = 1.0f32 / (t as f32);
         let mut chunk_start = 0usize;
         while chunk_start < t {
@@ -3577,11 +4557,15 @@ impl Transformer4BitEngine {
             let x_in = self.resolve_layer_x_in(slot_idx, l)?;
             let work = self.resolve_layer_work(slot_idx, l)?;
 
-            if self.cfg.checkpoint_layers {
-                // Recompute layer steps into Region 3 (leaves x_norm2 in tmp.x_norm & swiglu in tmp.swiglu)
-                self.forward_layer(stream, l, x_in, None, work, prof.as_deref_mut())?;
+            let (swiglu_src, x_norm2_src) = if !self.layer_is_saved(l) {
+                // Recompute checkpointed layer into Region 3 (leaves x_norm2 in tmp.x_norm & swiglu in tmp.swiglu)
+                self.recompute_layer(stream, l, x_in, work, prof.as_deref_mut())?;
+                (self.tmp.swiglu, self.tmp.x_norm)
+            } else if let (Some(sw), Some(xn2)) = (work.swiglu, work.x_norm2) {
+                // RematPolicy::None — zero recompute!
+                (sw, xn2)
             } else {
-                // Recompute cheap elementwise swiglu & x_norm2 from saved work buffers
+                // RematPolicy::CheapRemat / saved layer in EveryK: recompute only cheap 1-pass ops
                 self.swiglu_fwd.launch(
                     a,
                     stream,
@@ -3604,7 +4588,8 @@ impl Transformer4BitEngine {
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::NormsSwiglu)?;
                 }
-            }
+                (self.tmp.swiglu, self.tmp.x_norm)
+            };
 
             // ---- FFN Backward ----
             // dW_down [D, F] = d_x [T, D]^T @ swiglu [T, F]
@@ -3613,7 +4598,7 @@ impl Transformer4BitEngine {
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_x,
-                    self.tmp.swiglu,
+                    swiglu_src,
                     lp.w_down.grad,
                     None,
                     d_u32,
@@ -3625,7 +4610,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // d_swiglu [T, F] = d_x [T, D] @ w_down [D, F] (overwrite dead tmp.swiglu)
+            // d_swiglu [T, F] = d_x [T, D] @ w_down [D, F] (writes into tmp.swiglu)
             self.gemm_q4_nn.launch(
                 a,
                 stream,
@@ -3663,7 +4648,7 @@ impl Transformer4BitEngine {
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_gate_up,
-                    self.tmp.x_norm,
+                    x_norm2_src,
                     lp.w_gate_up.grad,
                     None,
                     two_f_u32,
@@ -3786,21 +4771,26 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdAttn)?;
             }
 
-            // Recompute x_norm1 into tmp.x_norm
-            self.rmsnorm_fwd.launch(
-                a,
-                stream,
-                x_in,
-                lp.gamma1.w,
-                self.tmp.x_norm,
-                work.inv_rms1,
-                t_u32,
-                d_u32,
-                self.cfg.rms_eps,
-            )?;
-            if let Some(p) = prof.as_deref_mut() {
-                p.mark(ProfBucket::NormsSwiglu)?;
-            }
+            // Use saved x_norm1 (RematPolicy::None) or recompute into tmp.x_norm
+            let x_norm1_src = if let Some(xn1) = work.x_norm1 {
+                xn1
+            } else {
+                self.rmsnorm_fwd.launch(
+                    a,
+                    stream,
+                    x_in,
+                    lp.gamma1.w,
+                    self.tmp.x_norm,
+                    work.inv_rms1,
+                    t_u32,
+                    d_u32,
+                    self.cfg.rms_eps,
+                )?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::NormsSwiglu)?;
+                }
+                self.tmp.x_norm
+            };
 
             // Fused dW_qkv [D_qkv, D] = dqkv [T, D_qkv]^T @ x_norm1 [T, D] (F32 TN)
             self.gemm_f32_tn.launch(
@@ -3808,7 +4798,7 @@ impl Transformer4BitEngine {
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.dqkv,
-                    self.tmp.x_norm,
+                    x_norm1_src,
                     lp.w_qkv.grad,
                     None,
                     d_qkv_u32,
@@ -4061,10 +5051,17 @@ mod tests {
             rope_theta: 10_000.0,
             rms_eps: 1e-5,
             checkpoint_layers,
+            remat_policy: None,
             lm_head_chunk_tokens: 32,
             num_slots: 1,
             arch: TargetArch::Sm61,
         }
+    }
+
+    fn tiny_cfg_with_policy(policy: RematPolicy) -> Transformer4BitConfig {
+        let mut cfg = tiny_cfg(matches!(policy, RematPolicy::Full));
+        cfg.remat_policy = Some(policy);
+        cfg
     }
 
     fn make_structured_batch(
@@ -4094,16 +5091,18 @@ mod tests {
             let k_emb_f = EmbeddingFwdKernel::compile(&ctx, arch).expect("emb_fwd");
             let k_emb_b = EmbeddingBwdKernel::compile(&ctx, arch).expect("emb_bwd");
             let k_rms_f = RmsNormFwdInvKernel::compile(&ctx, arch).expect("rms_fwd");
+            let k_rrms_f = ResidualRmsNormFwdInvKernel::compile(&ctx, arch).expect("res_rms_fwd");
             let k_rms_b = RmsNormBwdKernel::compile(&ctx, arch).expect("rms_bwd");
             let k_swi_f = SwiGluFwdKernel::compile(&ctx, arch).expect("swiglu_fwd");
             let k_swi_b = SwiGluBwdKernel::compile(&ctx, arch).expect("swiglu_bwd");
             let k_add = AddInplaceKernel::compile(&ctx, arch).expect("add_inplace");
             let k_ce = SparseCrossEntropyFwdBwdKernel::compile(&ctx, arch).expect("sparse_ce");
 
-            let entries: [(&str, &JitStats, Option<OccupancyInfo>); 8] = [
+            let entries: [(&str, &JitStats, Option<OccupancyInfo>); 9] = [
                 ("emb_fwd", k_emb_f.jit_stats(), k_emb_f.occupancy()),
                 ("emb_bwd", k_emb_b.jit_stats(), k_emb_b.occupancy()),
                 ("rms_fwd", k_rms_f.jit_stats(), k_rms_f.occupancy()),
+                ("res_rms_fwd", k_rrms_f.jit_stats(), k_rrms_f.occupancy()),
                 ("rms_bwd", k_rms_b.jit_stats(), k_rms_b.occupancy()),
                 ("swiglu_fwd", k_swi_f.jit_stats(), k_swi_f.occupancy()),
                 ("swiglu_bwd", k_swi_b.jit_stats(), k_swi_b.occupancy()),
@@ -4120,7 +5119,7 @@ mod tests {
                 let spill_ld = st.spill_loads_bytes.unwrap_or(0);
                 let occ_pct = occ.map(|o| o.percent()).unwrap_or(0.0);
                 eprintln!(
-                    "[JIT {arch}] {name:<12}: regs={regs:2}, smem={:3} B, stack={stack}, spills={spill_st}/{spill_ld}, occ={occ_pct:.1}%",
+                    "[JIT {arch}] {name:<12}: regs={regs:2}, smem={:4} B, stack={stack}, spills={spill_st}/{spill_ld}, occ={occ_pct:.1}%",
                     st.smem_bytes.unwrap_or(0)
                 );
                 assert_eq!(stack, 0, "{name} ({arch}) has non-zero stack: {stack}");
@@ -4133,8 +5132,12 @@ mod tests {
                     "{name} ({arch}) has spill loads: {spill_ld}"
                 );
                 assert!(
-                    regs <= 48,
-                    "{name} ({arch}) exceeded 48 register budget: {regs}"
+                    regs <= 32,
+                    "{name} ({arch}) exceeded 32 register budget (100% occ): {regs}"
+                );
+                assert!(
+                    occ_pct >= 99.9,
+                    "{name} ({arch}) occupancy below 100%: {occ_pct:.1}%"
                 );
             }
         }
@@ -4610,5 +5613,273 @@ mod tests {
             "expected 100M loss to decrease: {:?}",
             losses
         );
+    }
+
+    #[test]
+    fn residual_rmsnorm_fwd_and_bwd_accum_matches_cpu_ref() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("arena");
+        let fwd = ResidualRmsNormFwdInvKernel::compile(&ctx, TargetArch::Sm61).expect("res_rms_fwd");
+        let bwd = RmsNormBwdKernel::compile(&ctx, TargetArch::Sm61).expect("rms_bwd");
+        let eps = 1e-5f32;
+
+        // Exercise 1-pass v4 fast path (D=768, T=300 > persistent grid_x), streaming v4 (D=1536),
+        // and odd scalar fallback (D=131), both out-of-place and in-place (y == delta) + accum_dx!
+        for &(t, d, in_place) in &[
+            (300usize, 768usize, true),
+            (37usize, 768usize, false),
+            (19usize, 1536usize, true),
+            (23usize, 131usize, true),
+        ] {
+            let mut rng = SplitMix64::new(0xA5A5_1234_5678_9ABC ^ ((t * d) as u64));
+            let x_res = rng.fill_vec(t * d, 1.5);
+            let delta = rng.fill_vec(t * d, 1.5);
+            let gamma = rng.fill_vec(d, 1.2);
+            let d_y = rng.fill_vec(t * d, 1.0);
+            let d_res_init = rng.fill_vec(t * d, 0.8);
+
+            // CPU f64 reference
+            let mut y_ref = vec![0.0f32; t * d];
+            let mut y_norm_ref = vec![0.0f32; t * d];
+            let mut inv_ref = vec![0.0f32; t];
+            let mut dx_ow_ref = vec![0.0f32; t * d];
+            let mut dx_acc_ref = vec![0.0f32; t * d];
+            let mut dg_ref = vec![0.0f64; d];
+
+            for row in 0..t {
+                let mut sum_sq = 0.0f64;
+                for c in 0..d {
+                    let y = (x_res[row * d + c] as f64) + (delta[row * d + c] as f64);
+                    y_ref[row * d + c] = y as f32;
+                    sum_sq += y * y;
+                }
+                let inv = 1.0 / (sum_sq / (d as f64) + (eps as f64)).sqrt();
+                inv_ref[row] = inv as f32;
+
+                let mut dot = 0.0f64;
+                for c in 0..d {
+                    let y = y_ref[row * d + c] as f64;
+                    let g = gamma[c] as f64;
+                    let dy = d_y[row * d + c] as f64;
+                    y_norm_ref[row * d + c] = (y * inv * g) as f32;
+                    dg_ref[c] += dy * y * inv;
+                    dot += dy * g * y;
+                }
+                let coeff = -(inv * inv / (d as f64)) * dot;
+                for c in 0..d {
+                    let y = y_ref[row * d + c] as f64;
+                    let g = gamma[c] as f64;
+                    let dy = d_y[row * d + c] as f64;
+                    let dx = inv * (dy * g + y * coeff);
+                    dx_ow_ref[row * d + c] = dx as f32;
+                    dx_acc_ref[row * d + c] = (d_res_init[row * d + c] as f64 + dx) as f32;
+                }
+            }
+            let dg_ref_f32: Vec<f32> = dg_ref.into_iter().map(|v| v as f32).collect();
+
+            arena.reset();
+            let x_res_dev = arena.alloc_aligned(x_res.len() * 4).unwrap();
+            let delta_dev = arena.alloc_aligned(delta.len() * 4).unwrap();
+            let gamma_dev = arena.alloc_aligned(gamma.len() * 4).unwrap();
+            let y_dev = if in_place {
+                delta_dev
+            } else {
+                arena.alloc_aligned(y_ref.len() * 4).unwrap()
+            };
+            let y_norm_dev = arena.alloc_aligned(y_norm_ref.len() * 4).unwrap();
+            let inv_dev = arena.alloc_aligned(inv_ref.len() * 4).unwrap();
+            let dy_dev = arena.alloc_aligned(d_y.len() * 4).unwrap();
+            let dx_ow_dev = arena.alloc_aligned(dx_ow_ref.len() * 4).unwrap();
+            let dx_acc_dev = arena.alloc_aligned(dx_acc_ref.len() * 4).unwrap();
+            let dg_ow_dev = arena.alloc_aligned(d * 4).unwrap();
+            let dg_acc_dev = arena.alloc_aligned(d * 4).unwrap();
+
+            let s = ctx.compute_stream();
+            write_f32_slice(&arena, s, x_res_dev, &x_res);
+            write_f32_slice(&arena, s, delta_dev, &delta);
+            write_f32_slice(&arena, s, gamma_dev, &gamma);
+            write_f32_slice(&arena, s, dy_dev, &d_y);
+            write_f32_slice(&arena, s, dx_acc_dev, &d_res_init);
+            arena.memset_zero_async(dg_ow_dev, s).unwrap();
+            arena.memset_zero_async(dg_acc_dev, s).unwrap();
+
+            fwd.launch(
+                &arena,
+                s,
+                x_res_dev,
+                delta_dev,
+                gamma_dev,
+                y_dev,
+                y_norm_dev,
+                inv_dev,
+                t as u32,
+                d as u32,
+                eps,
+            )
+            .unwrap();
+
+            bwd.launch(
+                &arena,
+                s,
+                y_dev,
+                gamma_dev,
+                inv_dev,
+                dy_dev,
+                dx_ow_dev,
+                dg_ow_dev,
+                t as u32,
+                d as u32,
+                false,
+            )
+            .unwrap();
+            bwd.launch(
+                &arena,
+                s,
+                y_dev,
+                gamma_dev,
+                inv_dev,
+                dy_dev,
+                dx_acc_dev,
+                dg_acc_dev,
+                t as u32,
+                d as u32,
+                true,
+            )
+            .unwrap();
+
+            let max_abs = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let y_err = max_abs(&read_f32_slice(&arena, s, y_dev), &y_ref);
+            let yn_err = max_abs(&read_f32_slice(&arena, s, y_norm_dev), &y_norm_ref);
+            let inv_err = max_abs(&read_f32_slice(&arena, s, inv_dev), &inv_ref);
+            let dx_ow_err = max_abs(&read_f32_slice(&arena, s, dx_ow_dev), &dx_ow_ref);
+            let dx_acc_err = max_abs(&read_f32_slice(&arena, s, dx_acc_dev), &dx_acc_ref);
+            let dg_ow_err = max_abs(&read_f32_slice(&arena, s, dg_ow_dev), &dg_ref_f32);
+            let dg_acc_err = max_abs(&read_f32_slice(&arena, s, dg_acc_dev), &dg_ref_f32);
+            // d_gamma sums T=300 terms; allow relative-scaled tolerance ~1e-4 for 300-row atomic sum
+            let dg_tol = if t > 100 { 1e-4 } else { 1e-5 };
+
+            assert!(y_err < 1e-5, "T={t} D={d} in_place={in_place}: y_err={y_err}");
+            assert!(yn_err < 1e-5, "T={t} D={d} in_place={in_place}: yn_err={yn_err}");
+            assert!(inv_err < 1e-5, "T={t} D={d} in_place={in_place}: inv_err={inv_err}");
+            assert!(dx_ow_err < 1e-5, "T={t} D={d} in_place={in_place}: dx_ow_err={dx_ow_err}");
+            assert!(dx_acc_err < 1e-5, "T={t} D={d} in_place={in_place}: dx_acc_err={dx_acc_err}");
+            assert!(dg_ow_err < dg_tol, "T={t} D={d} in_place={in_place}: dg_ow_err={dg_ow_err}");
+            assert!(dg_acc_err < dg_tol, "T={t} D={d} in_place={in_place}: dg_acc_err={dg_acc_err}");
+        }
+    }
+
+    #[test]
+    fn remat_policies_and_autobudget_equivalence() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let (tokens, targets) = make_structured_batch(2, 32, 64);
+
+        let mut eng_none =
+            Transformer4BitEngine::new(&ctx, tiny_cfg_with_policy(RematPolicy::None))
+                .expect("None");
+        let mut eng_cheap =
+            Transformer4BitEngine::new(&ctx, tiny_cfg_with_policy(RematPolicy::CheapRemat))
+                .expect("CheapRemat");
+        let mut eng_ev2 =
+            Transformer4BitEngine::new(&ctx, tiny_cfg_with_policy(RematPolicy::EveryK(2)))
+                .expect("EveryK(2)");
+        let mut eng_full =
+            Transformer4BitEngine::new(&ctx, tiny_cfg_with_policy(RematPolicy::Full))
+                .expect("Full");
+
+        let v_none = eng_none.vram_stats();
+        let v_cheap = eng_cheap.vram_stats();
+        let v_ev2 = eng_ev2.vram_stats();
+        let v_full = eng_full.vram_stats();
+
+        // Region 2 saved activation bytes must strictly decrease: None > CheapRemat > EveryK(2) > Full
+        assert!(
+            v_none.region2_saved_bytes > v_cheap.region2_saved_bytes
+                && v_cheap.region2_saved_bytes > v_ev2.region2_saved_bytes
+                && v_ev2.region2_saved_bytes > v_full.region2_saved_bytes,
+            "expected strict Region 2 decrease: none={}, cheap={}, ev2={}, full={}",
+            v_none.region2_saved_bytes,
+            v_cheap.region2_saved_bytes,
+            v_ev2.region2_saved_bytes,
+            v_full.region2_saved_bytes,
+        );
+
+        // AutoBudget selects exact policy fitting each budget tier
+        let eng_auto_hi = Transformer4BitEngine::new(
+            &ctx,
+            tiny_cfg_with_policy(RematPolicy::AutoBudget {
+                budget_bytes: 64 * 1024 * 1024,
+            }),
+        )
+        .expect("AutoBudget hi");
+        assert_eq!(eng_auto_hi.effective_remat_policy(), RematPolicy::None);
+        assert_eq!(eng_auto_hi.effective_lm_head_chunk_tokens(), 64);
+
+        let mut eng_auto_cheap = Transformer4BitEngine::new(
+            &ctx,
+            tiny_cfg_with_policy(RematPolicy::AutoBudget {
+                budget_bytes: v_cheap.total_vram_bytes,
+            }),
+        )
+        .expect("AutoBudget cheap");
+        assert_eq!(
+            eng_auto_cheap.effective_remat_policy(),
+            RematPolicy::CheapRemat
+        );
+        assert!(eng_auto_cheap.vram_stats().total_vram_bytes <= v_cheap.total_vram_bytes);
+
+        let eng_auto_full = Transformer4BitEngine::new(
+            &ctx,
+            tiny_cfg_with_policy(RematPolicy::AutoBudget {
+                budget_bytes: v_full.total_vram_bytes,
+            }),
+        )
+        .expect("AutoBudget full");
+        assert_eq!(eng_auto_full.effective_remat_policy(), RematPolicy::Full);
+        assert!(eng_auto_full.vram_stats().total_vram_bytes <= v_full.total_vram_bytes);
+
+        // Verify numerically identical loss & all gradients across None, CheapRemat, EveryK(2), Full, AutoBudget
+        let loss_none = eng_none.forward_backward(&ctx, &tokens, &targets).unwrap();
+        let stream = ctx.compute_stream();
+        for (label, eng) in [
+            ("CheapRemat", &mut eng_cheap),
+            ("EveryK(2)", &mut eng_ev2),
+            ("Full", &mut eng_full),
+            ("AutoBudget(cheap)", &mut eng_auto_cheap),
+        ] {
+            let loss = eng.forward_backward(&ctx, &tokens, &targets).unwrap();
+            assert!(
+                (loss_none - loss).abs() < 1e-5,
+                "{label} loss mismatch: none={loss_none}, {label}={loss}"
+            );
+            let check = |pname: &str, a: BufferSlice, b: BufferSlice| {
+                let ga = read_f32_slice(eng_none.arena.arena(), stream, a);
+                let gb = read_f32_slice(eng.arena.arena(), stream, b);
+                let diff = ga
+                    .iter()
+                    .zip(gb.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff < 1e-4,
+                    "{label} grad mismatch on {pname}: max_diff={diff}"
+                );
+            };
+            check("w_emb", eng_none.w_emb.grad, eng.w_emb.grad);
+            check("gamma_final", eng_none.gamma_final.grad, eng.gamma_final.grad);
+            check("w_lm", eng_none.w_lm.grad, eng.w_lm.grad);
+            for l in 0..2 {
+                check("gamma1", eng_none.layers[l].gamma1.grad, eng.layers[l].gamma1.grad);
+                check("w_qkv", eng_none.layers[l].w_qkv.grad, eng.layers[l].w_qkv.grad);
+                check("w_o", eng_none.layers[l].w_o.grad, eng.layers[l].w_o.grad);
+                check("gamma2", eng_none.layers[l].gamma2.grad, eng.layers[l].gamma2.grad);
+                check("w_gate_up", eng_none.layers[l].w_gate_up.grad, eng.layers[l].w_gate_up.grad);
+                check("w_down", eng_none.layers[l].w_down.grad, eng.layers[l].w_down.grad);
+            }
+        }
     }
 }

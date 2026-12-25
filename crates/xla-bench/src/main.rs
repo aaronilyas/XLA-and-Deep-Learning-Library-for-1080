@@ -14,8 +14,9 @@ use xla_codegen::{
     CompiledGraph, EpilogueKind, FlashAttnBwdKernel, FlashAttnBwdLaunchArgs, FlashAttnConfig,
     FlashAttnFwdKernel, FlashAttnFwdLaunchArgs, FlashAttnLayout, FusedStage, GemmF32Config,
     GemmF32Kernel, GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs,
-    PlannedTrainingStep, StepProfile, TargetArch, TrainingPlanConfig, Transformer4BitConfig,
-    Transformer4BitEngine, TransformerVramStats, FLASH_ATTN_THREADS, OPTIMIZER_THREADS,
+    PlannedTrainingStep, RematPolicy, StepProfile, TargetArch, TrainingPlanConfig,
+    Transformer4BitConfig, Transformer4BitEngine, TransformerVramStats, FLASH_ATTN_THREADS,
+    OPTIMIZER_THREADS,
 };
 use xla_ir::{
     differentiate, q4_layout, AutogradConfig, DType, DecoupleStrategy, GemmEpilogue, Graph,
@@ -2573,6 +2574,7 @@ struct Phase7TransformerRow {
     seq_len: usize,
     tokens: usize,
     checkpoint: bool,
+    remat_label: String,
     total_params: usize,
     step_ms: f64,
     tok_per_sec: f64,
@@ -3076,20 +3078,45 @@ fn run_phase7_benchmarks(
     // Section 3: End-to-End 134.1M-Parameter 4-Bit Transformer (`preset_100m`)
     // ------------------------------------------------------------------------
     if run_sec3 {
-        let configs: [(&str, usize, usize, bool); 4] = [
-            ("134M_B4_N512_full", 4, 512, false),
-            ("134M_B4_N512_ckpt", 4, 512, true),
-            ("134M_B8_N512_ckpt", 8, 512, true),
-            ("134M_B4_N1024_ckpt", 4, 1024, true),
+        const AUTO_BUDGET_6G: usize = 6 * 1024 * 1024 * 1024;
+        let configs: [(&str, usize, usize, Option<RematPolicy>); 6] = [
+            ("134M_B4_N512_full", 4, 512, None),
+            ("134M_B4_N512_ckpt", 4, 512, Some(RematPolicy::Full)),
+            ("134M_B8_N512_ckpt", 8, 512, Some(RematPolicy::Full)),
+            ("134M_B4_N1024_ckpt", 4, 1024, Some(RematPolicy::Full)),
+            (
+                "134M_B8_N512_auto",
+                8,
+                512,
+                Some(RematPolicy::AutoBudget {
+                    budget_bytes: AUTO_BUDGET_6G,
+                }),
+            ),
+            (
+                "134M_B4_N1024_auto",
+                4,
+                1024,
+                Some(RematPolicy::AutoBudget {
+                    budget_bytes: AUTO_BUDGET_6G,
+                }),
+            ),
         ];
 
         let warmup_steps = cli.warmup.min(2);
         let timed_steps = cli.iters.clamp(1, 5);
 
-        for &(name, batch, seq_len, checkpoint) in &configs {
-            let cfg = Transformer4BitConfig::preset_100m(batch, seq_len, checkpoint, arch);
+        for &(name, batch, seq_len, policy_opt) in &configs {
+            let cfg = match policy_opt {
+                Some(policy) => {
+                    Transformer4BitConfig::preset_100m_with_policy(batch, seq_len, policy, arch)
+                }
+                None => Transformer4BitConfig::preset_100m(batch, seq_len, false, arch),
+            };
             let (total_params, _, _) = cfg.param_count();
             let mut engine = Transformer4BitEngine::new(ctx, cfg)?;
+            let eff_policy = engine.effective_remat_policy();
+            let checkpoint = matches!(eff_policy, RematPolicy::Full);
+            let remat_label = eff_policy.label();
             let vram = engine.vram_stats();
 
             // Audit JIT stats across all 16 compiled engine kernels
@@ -3230,6 +3257,7 @@ fn run_phase7_benchmarks(
                 seq_len,
                 tokens: cfg.num_tokens(),
                 checkpoint,
+                remat_label,
                 total_params,
                 step_ms,
                 tok_per_sec,
@@ -3463,7 +3491,7 @@ fn print_phase7_table(ctx: &DeviceContext, arch: TargetArch, cli: &CliArgs, repo
             "{:<20} {:>5} {:>6} {:>9} {:>10} {:>16} {:>5} {:>6} {:>5}",
             "Config",
             "T",
-            "Ckpt",
+            "Remat",
             "Step(ms)",
             "Tok/sec",
             "Achieved_TF",
@@ -3478,7 +3506,7 @@ fn print_phase7_table(ctx: &DeviceContext, arch: TargetArch, cli: &CliArgs, repo
                 "{:<20} {:>5} {:>6} {:>9.2} {:>10.1} {:>16} {:>5} {:>5.1}% {:>5}",
                 r.name,
                 r.tokens,
-                if r.checkpoint { "yes" } else { "no" },
+                r.remat_label,
                 r.step_ms,
                 r.tok_per_sec,
                 tf_s,
