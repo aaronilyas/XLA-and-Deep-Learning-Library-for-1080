@@ -147,6 +147,14 @@ pub enum Op {
         shape: Vec<usize>,
     },
 
+    // --- Padding (exact adjoint of Slice) ---
+    /// Pad `input` along each axis `(before, after)` with constant `value`.
+    Pad {
+        input: NodeId,
+        padding: Vec<(usize, usize)>,
+        value: f32,
+    },
+
     // --- Pipeline-Parallelism Boundary Compression ---
     BoundaryExport {
         input: NodeId,
@@ -190,6 +198,7 @@ impl Op {
             | Op::Permute { input: x, .. }
             | Op::Slice { input: x, .. }
             | Op::Broadcast { input: x, .. }
+            | Op::Pad { input: x, .. }
             | Op::BoundaryExport { input: x, .. }
             | Op::BoundaryImport { input: x, .. } => vec![*x],
             Op::Where {
@@ -259,6 +268,11 @@ impl fmt::Display for Op {
             Op::Permute { input, dims } => write!(f, "Permute({input}, dims={dims:?})"),
             Op::Slice { input, ranges } => write!(f, "Slice({input}, ranges={ranges:?})"),
             Op::Broadcast { input, shape } => write!(f, "Broadcast({input}, shape={shape:?})"),
+            Op::Pad {
+                input,
+                padding,
+                value,
+            } => write!(f, "Pad({input}, padding={padding:?}, value={value})"),
             Op::BoundaryExport {
                 input,
                 compress_to,

@@ -38,7 +38,11 @@ impl CpuEvaluator {
                             actual: feed.dtype(),
                         });
                     }
-                    feed.clone()
+                    if feed.meta().is_contiguous() && feed.meta().offset == 0 {
+                        feed.clone()
+                    } else {
+                        feed.cast(feed.dtype())?
+                    }
                 }
                 Op::Constant { value } => {
                     let data = vec![*value; node.meta.numel()];
@@ -109,6 +113,11 @@ impl CpuEvaluator {
                 Op::Permute { input, dims } => values[input].permute(dims)?,
                 Op::Slice { input, ranges } => values[input].slice(ranges)?,
                 Op::Broadcast { input, shape } => values[input].broadcast_to(shape.clone())?,
+                Op::Pad {
+                    input,
+                    padding,
+                    value,
+                } => eval_pad(&values[input], padding, *value, &node.meta.shape)?,
                 Op::BoundaryExport {
                     input,
                     compress_to,
@@ -204,6 +213,46 @@ fn eval_binary<F: Fn(f32, f32) -> f32>(
 enum ReduceKind {
     Sum,
     Max,
+}
+
+fn eval_pad(
+    input: &TensorData,
+    padding: &[(usize, usize)],
+    value: f32,
+    out_shape: &[usize],
+) -> Result<TensorData> {
+    let out_numel: usize = out_shape.iter().product();
+    let mut out = vec![value; out_numel];
+    let in_shape = input.shape();
+    let in_numel: usize = in_shape.iter().product();
+
+    if in_numel > 0 && out_numel > 0 {
+        let in_vals = input.to_f32_vec();
+        let rank = in_shape.len();
+        if rank == 0 {
+            out[0] = in_vals[0];
+        } else {
+            let out_strides = contiguous_strides(out_shape);
+            let mut coords = vec![0usize; rank];
+            for &val in &in_vals {
+                let mut out_idx = 0usize;
+                for d in 0..rank {
+                    out_idx += (coords[d] + padding[d].0) * out_strides[d];
+                }
+                out[out_idx] = val;
+
+                for d in (0..rank).rev() {
+                    coords[d] += 1;
+                    if coords[d] < in_shape[d] {
+                        break;
+                    }
+                    coords[d] = 0;
+                }
+            }
+        }
+    }
+
+    TensorData::from_f32_as_dtype(out_shape.to_vec(), &out, input.dtype())
 }
 
 fn eval_reduce(

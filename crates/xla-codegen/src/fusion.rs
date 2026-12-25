@@ -106,13 +106,23 @@ impl OutputEpilogue {
     }
 }
 
+/// Padding bounds and fill value applied during a predicated load in [`FusedElementwiseStage`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadSpec {
+    pub padding: Vec<(usize, usize)>,
+    pub in_shape: Vec<usize>,
+    pub value: f32,
+}
+
 /// External tensor buffer read by a fused scalar DAG.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExternalInput {
     /// Physical backing node ID (graph node or synthetic materialized buffer).
     pub node_id: NodeId,
     /// Logical view metadata addressing into `node_id`.
     pub meta: TensorMeta,
+    /// Optional constant-padding bounds applied on load (used for fused `Op::Pad`).
+    pub pad: Option<PadSpec>,
 }
 
 /// Single scalar SSA operation evaluated in FP32 inside a fused PTX kernel.
@@ -1508,6 +1518,7 @@ impl<'g> FusionCtx<'g> {
                         inputs: vec![ExternalInput {
                             node_id: deq_id,
                             meta: bcast_meta,
+                            pad: None,
                         }],
                         ops: vec![ScalarOp::Load { input_idx: 0 }],
                         outputs: vec![ElementwiseOutput {
@@ -1526,6 +1537,7 @@ impl<'g> FusionCtx<'g> {
                 inputs: vec![ExternalInput {
                     node_id: view.base,
                     meta,
+                    pad: None,
                 }],
                 ops: vec![ScalarOp::Load { input_idx: 0 }],
                 outputs: vec![ElementwiseOutput {
@@ -2018,10 +2030,12 @@ impl<'g> FusionCtx<'g> {
                             ExternalInput {
                                 node_id: gemm_out_id,
                                 meta: TensorMeta::contiguous(out_shape, DType::F32),
+                                pad: None,
                             },
                             ExternalInput {
                                 node_id: b_view.base,
                                 meta: b_meta,
+                                pad: None,
                             },
                         ],
                         ops: vec![
@@ -2044,6 +2058,7 @@ impl<'g> FusionCtx<'g> {
                         inputs: vec![ExternalInput {
                             node_id: gemm_out_id,
                             meta: TensorMeta::contiguous(out_shape, DType::F32),
+                            pad: None,
                         }],
                         ops: vec![ScalarOp::Load { input_idx: 0 }],
                         outputs: vec![ElementwiseOutput {
@@ -2401,6 +2416,10 @@ impl<'g> FusionCtx<'g> {
         }
     }
 
+    fn is_fusable_ew_cluster_node(&self, id: NodeId) -> bool {
+        self.is_fusable_elementwise_node(id) || matches!(self.op(id), Op::Pad { .. })
+    }
+
     // ------------------------------------------------------------------------
     // Pass 8: Greedy FusedElementwise clustering
     // ------------------------------------------------------------------------
@@ -2412,7 +2431,7 @@ impl<'g> FusionCtx<'g> {
                 continue;
             }
             let seed = NodeId(seed_idx);
-            if !self.is_fusable_elementwise_node(seed) {
+            if !self.is_fusable_ew_cluster_node(seed) {
                 continue;
             }
 
@@ -2437,7 +2456,11 @@ impl<'g> FusionCtx<'g> {
                     let any_in = deps.iter().any(|d| in_cluster[d.0]);
                     let any_out = deps.iter().any(|d| reaches_from_cluster[d.0]);
 
+                    // Op::Pad requires an external materialized input buffer, so never absorb
+                    // an Op::Pad downstream of a node already inside this cluster.
+                    let is_pad = matches!(self.op(NodeId(u_idx)), Op::Pad { .. });
                     let eligible = !self.claimed[u_idx]
+                        && !is_pad
                         && self.is_fusable_elementwise_node(NodeId(u_idx))
                         && self.meta(NodeId(u_idx)).shape == target_shape
                         && any_in
@@ -2461,7 +2484,7 @@ impl<'g> FusionCtx<'g> {
                 }
 
                 // Backward reachability to cluster (to pull in cycle-free sibling/predecessor
-                // branches such as `Where(cond, branchA, branchB)`):
+                // branches such as `Where(cond, branchA, branchB)` or `Add(Pad(x), y)`):
                 // `reaches_to_cluster[u]` is true iff `u` is NOT in `cluster` and can reach a
                 // node in `cluster` via a path of length >= 1.
                 let mut reaches_to_cluster = vec![false; n];
@@ -2472,16 +2495,21 @@ impl<'g> FusionCtx<'g> {
                     let cons = &self.consumers[u_idx];
                     let any_direct = cons.iter().any(|c| in_cluster[c.0]);
                     let any_indirect = cons.iter().any(|c| reaches_to_cluster[c.0]);
+                    // Never absorb the input operand of an Op::Pad already in this cluster.
+                    let feeds_pad_in_cluster = cons
+                        .iter()
+                        .any(|c| in_cluster[c.0] && matches!(self.op(*c), Op::Pad { .. }));
 
                     // Adding `u` is cycle-free iff `u` does not depend on cluster
                     // (`!reaches_from_cluster[u]`) AND no external consumer of `u` reaches cluster
                     // (`!any_indirect`).
                     let eligible = !self.claimed[u_idx]
-                        && self.is_fusable_elementwise_node(NodeId(u_idx))
+                        && self.is_fusable_ew_cluster_node(NodeId(u_idx))
                         && self.meta(NodeId(u_idx)).shape == target_shape
                         && any_direct
                         && !any_indirect
                         && !reaches_from_cluster[u_idx]
+                        && !feeds_pad_in_cluster
                         && cluster.len() < MAX_EW_CLUSTER_OPS;
 
                     if eligible {
@@ -2525,7 +2553,19 @@ impl<'g> FusionCtx<'g> {
                 continue;
             }
 
-            let mut builder = ScalarDagBuilder::new(self);
+            // If any Op::Pad in the cluster reads from a Constant (or view of Constant),
+            // materialize it into a backing F32 buffer first so predicated loads have a valid ptr.
+            let mut pad_const_overrides: HashMap<NodeId, NodeId> = HashMap::new();
+            for &nid in &cluster {
+                if let Op::Pad { input, .. } = *self.op(nid) {
+                    if self.const_val[input.0].is_some() && !pad_const_overrides.contains_key(&input) {
+                        let synth = self.emit_materialize_f32(input, self.meta(input).shape.clone());
+                        pad_const_overrides.insert(input, synth);
+                    }
+                }
+            }
+
+            let mut builder = ScalarDagBuilder::with_pad_overrides(self, pad_const_overrides);
             let mut ew_outputs = Vec::with_capacity(outputs_ids.len());
             let mut boundary_exports_fused = 0usize;
 
@@ -2606,10 +2646,25 @@ impl<'g> FusionCtx<'g> {
         let mut ext_inputs = HashSet::new();
         let mut num_outputs = 0usize;
         for &nid in cluster {
-            for dep in self.graph.node(nid).inputs() {
-                if !in_cluster[dep.0] && self.const_val[dep.0].is_none() {
-                    let v = &self.views[dep.0];
-                    ext_inputs.insert((v.base, v.meta.strides.clone(), v.meta.offset));
+            if let Op::Pad {
+                input,
+                ref padding,
+                value,
+            } = *self.op(nid)
+            {
+                let v = &self.views[input.0];
+                ext_inputs.insert((
+                    v.base,
+                    v.meta.strides.clone(),
+                    v.meta.offset,
+                    Some((padding.clone(), v.meta.shape.clone(), value.to_bits())),
+                ));
+            } else {
+                for dep in self.graph.node(nid).inputs() {
+                    if !in_cluster[dep.0] && self.const_val[dep.0].is_none() {
+                        let v = &self.views[dep.0];
+                        ext_inputs.insert((v.base, v.meta.strides.clone(), v.meta.offset, None));
+                    }
                 }
             }
             let has_ext_cons = self.consumers[nid.0].iter().any(|c| !in_cluster[c.0]);
@@ -2682,6 +2737,7 @@ impl<'g> FusionCtx<'g> {
                                     inputs: vec![ExternalInput {
                                         node_id: view.base,
                                         meta: view.meta,
+                                        pad: None,
                                     }],
                                     ops: vec![ScalarOp::Load { input_idx: 0 }],
                                     outputs: vec![ElementwiseOutput {
@@ -2703,7 +2759,8 @@ impl<'g> FusionCtx<'g> {
     }
 }
 
-type InputInternKey = (NodeId, Vec<usize>, Vec<usize>, usize, DType);
+type PadKey = (Vec<(usize, usize)>, Vec<usize>, u32);
+type InputInternKey = (NodeId, Vec<usize>, Vec<usize>, usize, DType, Option<PadKey>);
 
 /// Helper building a deduplicated [`ScalarDag`] over a set of absorbed graph nodes.
 struct ScalarDagBuilder<'a, 'g> {
@@ -2712,16 +2769,25 @@ struct ScalarDagBuilder<'a, 'g> {
     input_map: HashMap<InputInternKey, usize>,
     ops: Vec<ScalarOp>,
     node_to_ssa: HashMap<NodeId, usize>,
+    pad_const_overrides: HashMap<NodeId, NodeId>,
 }
 
 impl<'a, 'g> ScalarDagBuilder<'a, 'g> {
     fn new(ctx: &'a FusionCtx<'g>) -> Self {
+        Self::with_pad_overrides(ctx, HashMap::new())
+    }
+
+    fn with_pad_overrides(
+        ctx: &'a FusionCtx<'g>,
+        pad_const_overrides: HashMap<NodeId, NodeId>,
+    ) -> Self {
         Self {
             ctx,
             inputs: Vec::new(),
             input_map: HashMap::new(),
             ops: Vec::new(),
             node_to_ssa: HashMap::new(),
+            pad_const_overrides,
         }
     }
 
@@ -2732,21 +2798,31 @@ impl<'a, 'g> ScalarDagBuilder<'a, 'g> {
     }
 
     fn intern_input(&mut self, view: &ResolvedView) -> usize {
+        self.intern_input_with_pad(view.base, view.meta.clone(), None)
+    }
+
+    fn intern_input_with_pad(
+        &mut self,
+        node_id: NodeId,
+        meta: TensorMeta,
+        pad: Option<PadSpec>,
+    ) -> usize {
+        let pad_key = pad
+            .as_ref()
+            .map(|p| (p.padding.clone(), p.in_shape.clone(), p.value.to_bits()));
         let key = (
-            view.base,
-            view.meta.shape.clone(),
-            view.meta.strides.clone(),
-            view.meta.offset,
-            view.meta.dtype,
+            node_id,
+            meta.shape.clone(),
+            meta.strides.clone(),
+            meta.offset,
+            meta.dtype,
+            pad_key,
         );
         if let Some(&idx) = self.input_map.get(&key) {
             return idx;
         }
         let idx = self.inputs.len();
-        self.inputs.push(ExternalInput {
-            node_id: view.base,
-            meta: view.meta.clone(),
-        });
+        self.inputs.push(ExternalInput { node_id, meta, pad });
         self.input_map.insert(key, idx);
         idx
     }
@@ -2851,6 +2927,36 @@ impl<'a, 'g> ScalarDagBuilder<'a, 'g> {
                     output_dtype,
                     scale,
                 })
+            }
+            Op::Pad {
+                input,
+                ref padding,
+                value,
+            } => {
+                let (node_id, meta) = if let Some(&synth_id) = self.pad_const_overrides.get(&input) {
+                    (
+                        synth_id,
+                        TensorMeta::contiguous(self.ctx.meta(input).shape.clone(), DType::F32),
+                    )
+                } else {
+                    let v = &self.ctx.views[input.0];
+                    (v.base, v.meta.clone())
+                };
+                let pad_spec = PadSpec {
+                    padding: padding.clone(),
+                    in_shape: meta.shape.clone(),
+                    value,
+                };
+                let input_idx = self.intern_input_with_pad(node_id, meta, Some(pad_spec));
+                let load_ssa = self.push_op(ScalarOp::Load { input_idx });
+                if self.ctx.meta(id).dtype == DType::I8 {
+                    self.push_op(ScalarOp::Cast {
+                        src: load_ssa,
+                        to: DType::I8,
+                    })
+                } else {
+                    load_ssa
+                }
             }
             _ => unreachable!("non-elementwise op inside absorbed set"),
         };

@@ -418,6 +418,20 @@ impl GraphBuilder {
         self.push_inferred(Op::Broadcast { input, shape })
     }
 
+    /// Constant padding along each axis `(before, after)` with `value` (exact adjoint of `Slice`).
+    pub fn pad(
+        &mut self,
+        input: NodeId,
+        padding: Vec<(usize, usize)>,
+        value: f32,
+    ) -> Result<NodeId> {
+        self.push_inferred(Op::Pad {
+            input,
+            padding,
+            value,
+        })
+    }
+
     /// Pipeline-stage boundary compression op.
     pub fn boundary_export(
         &mut self,
@@ -713,6 +727,45 @@ fn infer_op_meta(
         Op::Permute { input, dims } => nodes[input.0].meta.permute(dims),
         Op::Slice { input, ranges } => nodes[input.0].meta.slice(ranges),
         Op::Broadcast { input, shape } => nodes[input.0].meta.broadcast_to(shape.clone()),
+        Op::Pad {
+            input,
+            padding,
+            value,
+        } => {
+            let in_meta = &nodes[input.0].meta;
+            if in_meta.dtype.is_q4() {
+                return Err(IrError::UnsupportedDType {
+                    op: "Pad",
+                    dtype: in_meta.dtype,
+                });
+            }
+            if padding.len() != in_meta.rank() {
+                return Err(IrError::InvalidShape {
+                    reason: format!(
+                        "pad requires {} padding pairs for rank-{}, got {}",
+                        in_meta.rank(),
+                        in_meta.rank(),
+                        padding.len()
+                    ),
+                });
+            }
+            if !value.is_finite() {
+                return Err(IrError::ValidationError(format!(
+                    "pad value must be finite, got {value}"
+                )));
+            }
+            let mut out_shape = Vec::with_capacity(in_meta.rank());
+            for (&dim, &(before, after)) in in_meta.shape.iter().zip(padding.iter()) {
+                let new_dim = before
+                    .checked_add(dim)
+                    .and_then(|v| v.checked_add(after))
+                    .ok_or_else(|| IrError::InvalidShape {
+                        reason: format!("pad dimension overflow on ({before} + {dim} + {after})"),
+                    })?;
+                out_shape.push(new_dim);
+            }
+            Ok(TensorMeta::contiguous(out_shape, in_meta.dtype))
+        }
         Op::BoundaryExport {
             input,
             compress_to,

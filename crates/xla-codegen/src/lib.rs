@@ -30,7 +30,7 @@ pub use executor::{CompiledGraph, CompiledKernelStat};
 pub use fusion::{
     fuse_graph, CrossEntropyStage, ElementwiseOutput, ExternalInput, FusedElementwiseStage,
     FusedPlan, FusedStage, GemmStage, GeneralReductionStage, LogSoftmaxStage, OutputEpilogue,
-    Q4DequantizeStage, Q4QuantizeStage, ReduceKind, ResolvedView, RmsNormStage, ScalarDag,
+    PadSpec, Q4DequantizeStage, Q4QuantizeStage, ReduceKind, ResolvedView, RmsNormStage, ScalarDag,
     ScalarOp, SoftmaxStage,
 };
 pub use gemm_f32::{

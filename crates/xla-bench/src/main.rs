@@ -1,10 +1,10 @@
-//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, and `phase4`).
+//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, `phase4`, and `phase5`).
 //!
 //! Uses `xla-runtime::TimingEvent` on `StreamKind::Compute` with warmup iterations and
 //! zero host synchronization inside the timed measurement window, plus a single upfront
 //! `VramArena` allocation (zero hot-loop `cudaMalloc`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::process;
 
@@ -12,7 +12,10 @@ use xla_codegen::{
     compute_occupancy, CompiledGraph, EpilogueKind, FusedStage, GemmF32Config, GemmF32Kernel,
     GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, TargetArch,
 };
-use xla_ir::{q4_layout, DType, GraphBuilder, NodeId};
+use xla_ir::{
+    differentiate, q4_layout, AutogradConfig, DType, DecoupleStrategy, GemmEpilogue, Graph,
+    GraphBuilder, NodeId, Op,
+};
 use xla_runtime::{BufferSlice, DeviceContext, JitStats, StreamKind, TimingEvent, VramArena};
 
 /// GTX 1080 base FP32 peak TFLOPS (2560 cores * 1.733 GHz * 2 FMA).
@@ -73,7 +76,7 @@ fn parse_args() -> CliArgs {
         match arg.as_str() {
             "--filter" => {
                 cfg.filter = args.next().unwrap_or_else(|| {
-                    eprintln!("--filter requires a value (f32, q4, phase4, all, or substring)");
+                    eprintln!("--filter requires a value (f32, q4, phase4, phase5, all, or substring)");
                     process::exit(2);
                 });
             }
@@ -114,7 +117,7 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xla-bench [--filter f32|q4|phase4|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
+                    "Usage: xla-bench [--filter f32|q4|phase4|phase5|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
                 );
                 process::exit(0);
             }
@@ -1148,6 +1151,906 @@ fn is_phase4_filter(filter: &str) -> bool {
         || f.contains("sum_")
 }
 
+fn is_phase5_filter(filter: &str) -> bool {
+    let f = filter.to_ascii_lowercase();
+    f == "phase5"
+        || f.contains("phase5")
+        || f.contains("autograd")
+        || f.contains("pretrain_ste")
+        || f.contains("qlora")
+        || f.contains("pipeline_stage")
+}
+
+// ============================================================================
+// Phase 5: Decoupled Reverse-Mode Autograd Benchmarks (Zero-Bubble F / B / W)
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+struct StageTypeStat {
+    count: usize,
+    max_regs: u32,
+    min_occ_pct: f64,
+    total_spills: u32,
+    max_stack: u32,
+    max_smem: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Phase5Row {
+    benchmark: String,
+    phase_part: &'static str,
+    shape: String,
+    raw_ir_nodes: usize,
+    dce_ir_nodes: usize,
+    num_kernels: usize,
+    q4_gemms: usize,
+    f32_gemms: usize,
+    q4_dequants: usize,
+    boundary_fused: usize,
+    median_ms: f64,
+    gflops: f64,
+    tflops: f64,
+    pct_peak: f64,
+    vram_mb: f64,
+    max_regs: u32,
+    min_occ_pct: f64,
+    total_spills: u32,
+    note: String,
+}
+
+#[derive(Debug, Clone)]
+struct Phase5BenchSummary {
+    name: String,
+    stage_stats: BTreeMap<&'static str, StageTypeStat>,
+    stage_list_fwd: Vec<String>,
+    stage_list_dx: Vec<String>,
+    stage_list_dw: Vec<String>,
+}
+
+fn median_ms(samples: &mut [f64]) -> f64 {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        0.5 * (samples[n / 2 - 1] + samples[n / 2])
+    }
+}
+
+fn build_rmsnorm(
+    gb: &mut GraphBuilder,
+    x: NodeId,
+    gamma: NodeId,
+    d: usize,
+) -> Result<NodeId, Box<dyn std::error::Error>> {
+    let sq = gb.mul(x, x)?;
+    let sum_sq = gb.sum(sq, vec![1], true)?;
+    let inv_d = gb.constant(1.0 / (d as f32));
+    let mean = gb.mul(sum_sq, inv_d)?;
+    let eps = gb.constant(1e-5);
+    let mean_eps = gb.add(mean, eps)?;
+    let inv_rms = gb.rsqrt(mean_eps)?;
+    let normed = gb.mul(x, inv_rms)?;
+    let out = gb.mul(normed, gamma)?;
+    Ok(out)
+}
+
+fn build_silu(gb: &mut GraphBuilder, x: NodeId) -> Result<NodeId, Box<dyn std::error::Error>> {
+    let neg_x = gb.neg(x)?;
+    let exp_nx = gb.exp(neg_x)?;
+    let one = gb.constant(1.0);
+    let denom = gb.add(exp_nx, one)?;
+    let sig = gb.recip(denom)?;
+    let out = gb.mul(x, sig)?;
+    Ok(out)
+}
+
+fn bind_graph_feeds(
+    graph: &Graph,
+    named: &HashMap<String, BufferSlice>,
+) -> Result<HashMap<NodeId, BufferSlice>, Box<dyn std::error::Error>> {
+    let mut out = HashMap::new();
+    for node in graph.nodes() {
+        if let Op::Input { name } | Op::Parameter { name, .. } = &node.op {
+            let slice = named.get(name).copied().ok_or_else(|| {
+                format!("missing device feed for '{}' (node {:?})", name, node.id)
+            })?;
+            out.insert(node.id, slice);
+        }
+    }
+    Ok(out)
+}
+
+fn compiled_gemm_gflops(compiled: &CompiledGraph) -> f64 {
+    let mut flops = 0.0f64;
+    for stage in compiled.plan().stages() {
+        if let FusedStage::Gemm(g) = stage {
+            flops += 2.0 * f64::from(g.batch) * f64::from(g.m) * f64::from(g.n) * f64::from(g.k);
+        }
+    }
+    flops / 1e9
+}
+
+fn collect_compiled_stats(
+    compiled: &CompiledGraph,
+    per_type: &mut BTreeMap<&'static str, StageTypeStat>,
+) -> (u32, f64, u32, usize, usize, usize) {
+    let mut max_regs = 0u32;
+    let mut min_occ = 100.0f64;
+    let mut total_spills = 0u32;
+
+    for st in compiled.kernel_stats() {
+        let (regs, spills, stack, smem, occ) =
+            summarize_jit(&st.jit_stats, st.threads_per_block, st.smem_bytes);
+        max_regs = max_regs.max(regs);
+        min_occ = min_occ.min(occ);
+        total_spills += spills + stack;
+
+        let entry = per_type.entry(st.kind).or_insert_with(|| StageTypeStat {
+            count: 0,
+            max_regs: 0,
+            min_occ_pct: 100.0,
+            total_spills: 0,
+            max_stack: 0,
+            max_smem: 0,
+        });
+        entry.count += 1;
+        entry.max_regs = entry.max_regs.max(regs);
+        entry.min_occ_pct = entry.min_occ_pct.min(occ);
+        entry.total_spills += spills;
+        entry.max_stack = entry.max_stack.max(stack);
+        entry.max_smem = entry.max_smem.max(smem);
+    }
+
+    let q4_gemms = compiled
+        .plan()
+        .count_stages(|s| matches!(s, FusedStage::Gemm(g) if g.q4_group_size.is_some()));
+    let f32_gemms = compiled
+        .plan()
+        .count_stages(|s| matches!(s, FusedStage::Gemm(g) if g.q4_group_size.is_none()));
+    let q4_dequants = compiled
+        .plan()
+        .count_stages(|s| matches!(s, FusedStage::Q4Dequantize(_)));
+    (max_regs, min_occ, total_spills, q4_gemms, f32_gemms, q4_dequants)
+}
+
+fn describe_stages(compiled: &CompiledGraph) -> Vec<String> {
+    compiled
+        .plan()
+        .stages()
+        .iter()
+        .zip(compiled.kernel_stats().iter())
+        .map(|(st, ks)| {
+            let (regs, spills, _stack, _smem, occ) =
+                summarize_jit(&ks.jit_stats, ks.threads_per_block, ks.smem_bytes);
+            match st {
+                FusedStage::Gemm(g) => {
+                    let layout = match (g.transpose_lhs, g.transpose_rhs) {
+                        (false, false) => "NN",
+                        (false, true) => "NT",
+                        (true, false) => "TN",
+                        (true, true) => "TT",
+                    };
+                    format!(
+                        "{}({layout} {}x{}x{} ep={:?} {regs}r {occ:.1}% sp={spills})",
+                        ks.kind, g.m, g.n, g.k, g.epilogue
+                    )
+                }
+                FusedStage::Elementwise(ew) => format!(
+                    "EW(shape={:?} in={} out={} ops={} {regs}r {occ:.1}% sp={spills})",
+                    ew.shape,
+                    ew.inputs.len(),
+                    ew.outputs.len(),
+                    ew.ops.len()
+                ),
+                FusedStage::RmsNorm(rn) => format!(
+                    "RmsNorm({}x{} ep={:?} {regs}r {occ:.1}% sp={spills})",
+                    rn.num_rows, rn.row_len, rn.epilogue
+                ),
+                FusedStage::GeneralReduction(gr) => format!(
+                    "Reduce({:?} {:?}->{:?} {regs}r {occ:.1}% sp={spills})",
+                    gr.kind, gr.in_shape, gr.out_shape
+                ),
+                _ => format!("{}({regs}r {occ:.1}% sp={spills})", ks.kind),
+            }
+        })
+        .collect()
+}
+
+fn time_graph_median(
+    ctx: &DeviceContext,
+    arena: &mut VramArena,
+    compiled: &CompiledGraph,
+    feeds: &HashMap<NodeId, BufferSlice>,
+    cli: &CliArgs,
+) -> Result<(f64, f64), Box<dyn std::error::Error>> {
+    let stream = ctx.stream(StreamKind::Compute);
+    let iters = cli.iters as usize;
+    let mut events = Vec::with_capacity(iters + 1);
+    for _ in 0..=iters {
+        events.push(TimingEvent::new(ctx)?);
+    }
+
+    let exec_mark = arena.checkpoint();
+    compiled.execute(arena, stream, feeds)?;
+    let peak_vram_mb = arena.used() as f64 / (1024.0 * 1024.0);
+    for _ in 1..cli.warmup {
+        arena.restore(exec_mark);
+        compiled.execute(arena, stream, feeds)?;
+    }
+    stream.synchronize()?;
+
+    // Timed window: ZERO per-iteration host sync!
+    events[0].record(stream)?;
+    for ev in &events[1..] {
+        arena.restore(exec_mark);
+        compiled.execute(arena, stream, feeds)?;
+        ev.record(stream)?;
+    }
+    events[iters].synchronize()?;
+
+    let mut samples = Vec::with_capacity(iters);
+    for i in 0..iters {
+        samples.push(f64::from(TimingEvent::elapsed_ms(&events[i], &events[i + 1])?));
+    }
+    arena.restore(exec_mark);
+    Ok((median_ms(&mut samples), peak_vram_mb))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn benchmark_autograd_block(
+    ctx: &DeviceContext,
+    arena: &mut VramArena,
+    arch: TargetArch,
+    cli: &CliArgs,
+    bench_name: &str,
+    shape_desc: &str,
+    fwd_graph: &Graph,
+    cfg: AutogradConfig,
+    expected_dx_q4_gemms: usize,
+    expected_dw_q4_gemms: usize,
+    require_boundary_fused: bool,
+    rows: &mut Vec<Phase5Row>,
+    summaries: &mut Vec<Phase5BenchSummary>,
+) -> Result<f64, Box<dyn std::error::Error>> {
+    let stream = ctx.stream(StreamKind::Compute);
+
+    // 1. Differentiate with DCE disabled (for raw IR node count) and with DCE enabled (production).
+    let ag_raw = differentiate(fwd_graph, &cfg.clone().with_dce(false))?;
+    let ag = differentiate(fwd_graph, &cfg.with_dce(true))?;
+    let fwd_saved = ag.forward_with_saved_outputs(fwd_graph)?;
+
+    // Structural Zero-Bubble invariants:
+    // 0 dW GEMMs (transpose_lhs == true) in backward_input
+    let dx_dw_gemms = ag
+        .backward_input
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.op, Op::Gemm { transpose_lhs: true, .. }))
+        .count();
+    if dx_dw_gemms != 0 {
+        return Err(format!("[{bench_name}] backward_input has {dx_dw_gemms} dW GEMMs (expected 0)").into());
+    }
+    // 0 dX GEMMs (transpose_lhs == false) in backward_weight
+    let dw_dx_gemms = ag
+        .backward_weight
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.op, Op::Gemm { transpose_lhs: false, .. }))
+        .count();
+    if dw_dx_gemms != 0 {
+        return Err(format!("[{bench_name}] backward_weight has {dw_dx_gemms} dX GEMMs (expected 0)").into());
+    }
+
+    // 2. Compile fwd_saved, backward_input (dX), and backward_weight (dW).
+    let fwd_compiled = CompiledGraph::compile(ctx, &fwd_saved, arch)?;
+    let dx_compiled = CompiledGraph::compile(ctx, &ag.backward_input, arch)?;
+    let dw_compiled = CompiledGraph::compile(ctx, &ag.backward_weight, arch)?;
+
+    let mut stage_stats = BTreeMap::new();
+    let (fwd_max_r, fwd_min_occ, fwd_spills, fwd_q4, fwd_f32, fwd_dq) =
+        collect_compiled_stats(&fwd_compiled, &mut stage_stats);
+    let (dx_max_r, dx_min_occ, dx_spills, dx_q4, dx_f32, dx_dq) =
+        collect_compiled_stats(&dx_compiled, &mut stage_stats);
+    let (dw_max_r, dw_min_occ, dw_spills, dw_q4, dw_f32, dw_dq) =
+        collect_compiled_stats(&dw_compiled, &mut stage_stats);
+
+    if fwd_spills != 0 || dx_spills != 0 || dw_spills != 0 {
+        return Err(format!(
+            "[{bench_name}] non-zero spills/stack: fwd={fwd_spills} dx={dx_spills} dw={dw_spills}"
+        )
+        .into());
+    }
+    if dx_dq != 0 {
+        return Err(format!("[{bench_name}] dX has {dx_dq} Q4Dequantize stages (expected 0)").into());
+    }
+    if dx_q4 != expected_dx_q4_gemms {
+        return Err(format!(
+            "[{bench_name}] dX has {dx_q4} GemmQ4 stages (expected {expected_dx_q4_gemms})"
+        )
+        .into());
+    }
+    if dw_q4 != expected_dw_q4_gemms || dw_dq != 0 {
+        return Err(format!(
+            "[{bench_name}] dW has q4_gemms={dw_q4} (expected {expected_dw_q4_gemms}), q4_dequants={dw_dq}"
+        )
+        .into());
+    }
+    let fwd_boundary_fused = fwd_compiled.plan().num_boundary_exports_fused();
+    if require_boundary_fused && fwd_boundary_fused == 0 {
+        return Err(format!(
+            "[{bench_name}] BoundaryExport did not fuse into forward epilogue!"
+        )
+        .into());
+    }
+
+    // 3. Allocate all persistent input/parameter/seed/grad_acc buffers once in VramArena.
+    arena.reset();
+    let mut named_dev: HashMap<String, BufferSlice> = HashMap::new();
+    let mut alloc_named =
+        |arena: &mut VramArena, name: &str, dtype: DType, numel: usize| -> Result<(), Box<dyn std::error::Error>> {
+            if named_dev.contains_key(name) {
+                return Ok(());
+            }
+            let host_bytes = match dtype {
+                DType::Q4Block { group_size } => fill_q4_bytes(numel, group_size),
+                DType::F32 => fill_f32_bytes(numel, 0.03125f32),
+                DType::F16 => vec![0u8; numel * 2],
+                DType::I8 => vec![1u8; numel],
+            };
+            let slice = arena.alloc_aligned(host_bytes.len().max(4))?;
+            if !host_bytes.is_empty() {
+                unsafe {
+                    arena.copy_htod_async(slice, &host_bytes, stream)?;
+                }
+            }
+            named_dev.insert(name.to_string(), slice);
+            Ok(())
+        };
+
+    for g in [&fwd_saved, &ag.backward_input, &ag.backward_weight] {
+        for node in g.nodes() {
+            if let Op::Input { name } | Op::Parameter { name, .. } = &node.op {
+                if name.starts_with("__saved_") || name.starts_with("__bridge_grad_") {
+                    continue;
+                }
+                alloc_named(arena, name, node.meta.dtype, node.meta.numel())?;
+            }
+        }
+    }
+    stream.synchronize()?;
+
+    // 4. Time `fwd` individually (restoring arena each iter).
+    let fwd_feeds = bind_graph_feeds(&fwd_saved, &named_dev)?;
+    let (fwd_ms, fwd_vram_mb) = time_graph_median(ctx, arena, &fwd_compiled, &fwd_feeds, cli)?;
+
+    // Run `fwd` once persistently so saved activations live in `arena` for `dX` and `dW`.
+    let after_inputs_mark = arena.checkpoint();
+    let fwd_outs = fwd_compiled.execute_outputs(arena, stream, &fwd_feeds)?;
+    let mut fwd_out_map: HashMap<NodeId, BufferSlice> = HashMap::new();
+    for (&oid, &slice) in fwd_saved.outputs().iter().zip(fwd_outs.iter()) {
+        fwd_out_map.insert(oid, slice);
+    }
+    for s in &ag.saved_tensors {
+        if let Some(&slice) = fwd_out_map.get(&s.forward_id) {
+            named_dev.insert(s.backward_name.clone(), slice);
+        }
+    }
+    stream.synchronize()?;
+
+    // 5. Time `dX` individually.
+    let dx_feeds = bind_graph_feeds(&ag.backward_input, &named_dev)?;
+    let (dx_ms, dx_vram_mb) = time_graph_median(ctx, arena, &dx_compiled, &dx_feeds, cli)?;
+
+    // Run `dX` once persistently so bridge gradients live in `arena` for `dW`.
+    let dx_outs = dx_compiled.execute_outputs(arena, stream, &dx_feeds)?;
+    for bg in &ag.bridge_grads {
+        named_dev.insert(bg.bridge_name.clone(), dx_outs[bg.dx_output_idx]);
+    }
+    stream.synchronize()?;
+
+    // 6. Time `dW` individually.
+    let dw_feeds = bind_graph_feeds(&ag.backward_weight, &named_dev)?;
+    let (dw_ms, dw_vram_mb) = time_graph_median(ctx, arena, &dw_compiled, &dw_feeds, cli)?;
+
+    // 7. Time full end-to-end chained `F+B+W` step (zero host sync inside timed window!).
+    // Pre-build static feed templates and NodeId wiring indices so zero HashMap string lookups run in the timed loop.
+    let mut saved_dx_wiring: Vec<(usize, NodeId)> = Vec::new();
+    let mut saved_dw_wiring: Vec<(usize, NodeId)> = Vec::new();
+    let mut bridge_dw_wiring: Vec<(usize, NodeId)> = Vec::new();
+
+    let fwd_out_index: HashMap<NodeId, usize> = fwd_saved
+        .outputs()
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
+    let dx_name_to_id: HashMap<&str, NodeId> = ag
+        .backward_input
+        .nodes()
+        .iter()
+        .filter_map(|n| match &n.op {
+            Op::Input { name } | Op::Parameter { name, .. } => Some((name.as_str(), n.id)),
+            _ => None,
+        })
+        .collect();
+    let dw_name_to_id: HashMap<&str, NodeId> = ag
+        .backward_weight
+        .nodes()
+        .iter()
+        .filter_map(|n| match &n.op {
+            Op::Input { name } | Op::Parameter { name, .. } => Some((name.as_str(), n.id)),
+            _ => None,
+        })
+        .collect();
+
+    for s in &ag.saved_tensors {
+        if let Some(&fwd_idx) = fwd_out_index.get(&s.forward_id) {
+            if let Some(&dx_id) = dx_name_to_id.get(s.backward_name.as_str()) {
+                saved_dx_wiring.push((fwd_idx, dx_id));
+            }
+            if let Some(&dw_id) = dw_name_to_id.get(s.backward_name.as_str()) {
+                saved_dw_wiring.push((fwd_idx, dw_id));
+            }
+        }
+    }
+    for bg in &ag.bridge_grads {
+        bridge_dw_wiring.push((bg.dx_output_idx, bg.dw_input_id));
+    }
+
+    let mut step_dx_feeds = dx_feeds.clone();
+    let mut step_dw_feeds = dw_feeds.clone();
+
+    let mut run_fbw_once = |arena: &mut VramArena| -> Result<f64, Box<dyn std::error::Error>> {
+        arena.restore(after_inputs_mark);
+        let f_outs = fwd_compiled.execute_outputs(arena, stream, &fwd_feeds)?;
+        for &(f_idx, dx_id) in &saved_dx_wiring {
+            step_dx_feeds.insert(dx_id, f_outs[f_idx]);
+        }
+        for &(f_idx, dw_id) in &saved_dw_wiring {
+            step_dw_feeds.insert(dw_id, f_outs[f_idx]);
+        }
+        let b_outs = dx_compiled.execute_outputs(arena, stream, &step_dx_feeds)?;
+        for &(b_idx, dw_id) in &bridge_dw_wiring {
+            step_dw_feeds.insert(dw_id, b_outs[b_idx]);
+        }
+        let _w_outs = dw_compiled.execute_outputs(arena, stream, &step_dw_feeds)?;
+        Ok(arena.used() as f64 / (1024.0 * 1024.0))
+    };
+
+    let iters = cli.iters as usize;
+    let mut fbw_events = Vec::with_capacity(iters + 1);
+    for _ in 0..=iters {
+        fbw_events.push(TimingEvent::new(ctx)?);
+    }
+    let fbw_vram_mb = run_fbw_once(arena)?;
+    for _ in 1..cli.warmup {
+        let _ = run_fbw_once(arena)?;
+    }
+    stream.synchronize()?;
+
+    fbw_events[0].record(stream)?;
+    for ev in &fbw_events[1..] {
+        let _ = run_fbw_once(arena)?;
+        ev.record(stream)?;
+    }
+    fbw_events[iters].synchronize()?;
+    let mut fbw_samples = Vec::with_capacity(iters);
+    for i in 0..iters {
+        fbw_samples.push(f64::from(TimingEvent::elapsed_ms(
+            &fbw_events[i],
+            &fbw_events[i + 1],
+        )?));
+    }
+    let fbw_ms = median_ms(&mut fbw_samples);
+
+    let fwd_gflops = compiled_gemm_gflops(&fwd_compiled);
+    let dx_gflops = compiled_gemm_gflops(&dx_compiled);
+    let dw_gflops = compiled_gemm_gflops(&dw_compiled);
+    let fbw_gflops = fwd_gflops + dx_gflops + dw_gflops;
+
+    let to_tflops = |gflops: f64, ms: f64| -> f64 { gflops / ms }; // GFLOP / ms == TFLOP / s
+    let fwd_tflops = to_tflops(fwd_gflops, fwd_ms);
+    let dx_tflops = to_tflops(dx_gflops, dx_ms);
+    let dw_tflops = to_tflops(dw_gflops, dw_ms);
+    let fbw_tflops = to_tflops(fbw_gflops, fbw_ms);
+
+    let fwd_note = format!(
+        "Q4={fwd_q4} F32={fwd_f32} deq={fwd_dq} bnd_fused={fwd_boundary_fused} saved={}",
+        ag.saved_tensors.len()
+    );
+    let dx_note = format!(
+        "Q4={dx_q4} F32={dx_f32} deq={dx_dq} dW_gemm={dx_dw_gemms} bridges={}",
+        ag.bridge_grads.len()
+    );
+    let dw_note = format!(
+        "Q4={dw_q4} F32={dw_f32} deq={dw_dq} dX_gemm={dw_dx_gemms} params={}",
+        ag.weight_grads.len()
+    );
+    let fbw_note = format!(
+        "sum={:.3}ms (chained={fbw_ms:.3}ms) 0-spills",
+        fwd_ms + dx_ms + dw_ms
+    );
+
+    rows.push(Phase5Row {
+        benchmark: bench_name.to_string(),
+        phase_part: "fwd",
+        shape: shape_desc.to_string(),
+        raw_ir_nodes: fwd_saved.nodes().len(),
+        dce_ir_nodes: fwd_saved.nodes().len(),
+        num_kernels: fwd_compiled.plan().num_kernels(),
+        q4_gemms: fwd_q4,
+        f32_gemms: fwd_f32,
+        q4_dequants: fwd_dq,
+        boundary_fused: fwd_boundary_fused,
+        median_ms: fwd_ms,
+        gflops: fwd_gflops,
+        tflops: fwd_tflops,
+        pct_peak: (fwd_tflops / GTX1080_PEAK_TFLOPS) * 100.0,
+        vram_mb: fwd_vram_mb,
+        max_regs: fwd_max_r,
+        min_occ_pct: fwd_min_occ,
+        total_spills: fwd_spills,
+        note: fwd_note,
+    });
+    rows.push(Phase5Row {
+        benchmark: bench_name.to_string(),
+        phase_part: "dX",
+        shape: shape_desc.to_string(),
+        raw_ir_nodes: ag_raw.backward_input.nodes().len(),
+        dce_ir_nodes: ag.backward_input.nodes().len(),
+        num_kernels: dx_compiled.plan().num_kernels(),
+        q4_gemms: dx_q4,
+        f32_gemms: dx_f32,
+        q4_dequants: dx_dq,
+        boundary_fused: 0,
+        median_ms: dx_ms,
+        gflops: dx_gflops,
+        tflops: dx_tflops,
+        pct_peak: (dx_tflops / GTX1080_PEAK_TFLOPS) * 100.0,
+        vram_mb: dx_vram_mb,
+        max_regs: dx_max_r,
+        min_occ_pct: dx_min_occ,
+        total_spills: dx_spills,
+        note: dx_note,
+    });
+    rows.push(Phase5Row {
+        benchmark: bench_name.to_string(),
+        phase_part: "dW",
+        shape: shape_desc.to_string(),
+        raw_ir_nodes: ag_raw.backward_weight.nodes().len(),
+        dce_ir_nodes: ag.backward_weight.nodes().len(),
+        num_kernels: dw_compiled.plan().num_kernels(),
+        q4_gemms: dw_q4,
+        f32_gemms: dw_f32,
+        q4_dequants: dw_dq,
+        boundary_fused: 0,
+        median_ms: dw_ms,
+        gflops: dw_gflops,
+        tflops: dw_tflops,
+        pct_peak: (dw_tflops / GTX1080_PEAK_TFLOPS) * 100.0,
+        vram_mb: dw_vram_mb,
+        max_regs: dw_max_r,
+        min_occ_pct: dw_min_occ,
+        total_spills: dw_spills,
+        note: dw_note,
+    });
+    rows.push(Phase5Row {
+        benchmark: bench_name.to_string(),
+        phase_part: "F+B+W",
+        shape: shape_desc.to_string(),
+        raw_ir_nodes: fwd_saved.nodes().len()
+            + ag_raw.backward_input.nodes().len()
+            + ag_raw.backward_weight.nodes().len(),
+        dce_ir_nodes: fwd_saved.nodes().len()
+            + ag.backward_input.nodes().len()
+            + ag.backward_weight.nodes().len(),
+        num_kernels: fwd_compiled.plan().num_kernels()
+            + dx_compiled.plan().num_kernels()
+            + dw_compiled.plan().num_kernels(),
+        q4_gemms: fwd_q4 + dx_q4 + dw_q4,
+        f32_gemms: fwd_f32 + dx_f32 + dw_f32,
+        q4_dequants: fwd_dq + dx_dq + dw_dq,
+        boundary_fused: fwd_boundary_fused,
+        median_ms: fbw_ms,
+        gflops: fbw_gflops,
+        tflops: fbw_tflops,
+        pct_peak: (fbw_tflops / GTX1080_PEAK_TFLOPS) * 100.0,
+        vram_mb: fbw_vram_mb,
+        max_regs: fwd_max_r.max(dx_max_r).max(dw_max_r),
+        min_occ_pct: fwd_min_occ.min(dx_min_occ).min(dw_min_occ),
+        total_spills: fwd_spills + dx_spills + dw_spills,
+        note: fbw_note,
+    });
+
+    summaries.push(Phase5BenchSummary {
+        name: bench_name.to_string(),
+        stage_stats,
+        stage_list_fwd: describe_stages(&fwd_compiled),
+        stage_list_dx: describe_stages(&dx_compiled),
+        stage_list_dw: describe_stages(&dw_compiled),
+    });
+
+    Ok(dw_ms)
+}
+
+fn run_phase5_benchmarks(
+    ctx: &DeviceContext,
+    arena: &mut VramArena,
+    arch: TargetArch,
+    cli: &CliArgs,
+    rows: &mut Vec<Phase5Row>,
+    summaries: &mut Vec<Phase5BenchSummary>,
+) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    let mut pretrain_dw_ms: Option<f64> = None;
+    let mut qlora_dw_ms: Option<f64> = None;
+
+    // ------------------------------------------------------------------------
+    // Benchmark 1 — 4-bit Pretrain STE Transformer FFN Block
+    // RMSNorm + SwiGLU [B=4, S=256 => M=1024, D=2048 -> FFN=5504 -> 2048], Q4Block g32
+    // ------------------------------------------------------------------------
+    if matches_filter(&cli.filter, "phase5", "pretrain_ste_ffn") {
+        let (m, d, ffn, gs) = (1024usize, 2048usize, 5504usize, 32usize);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", vec![m, d], DType::F32)?;
+        let gamma = gb.parameter("gamma", vec![d], DType::F32, true)?;
+        let w_gate = gb.parameter("w_gate_q4", vec![ffn, d], DType::q4(gs)?, true)?;
+        let w_up = gb.parameter("w_up_q4", vec![ffn, d], DType::q4(gs)?, true)?;
+        let w_down = gb.parameter("w_down_q4", vec![d, ffn], DType::q4(gs)?, true)?;
+
+        let h = build_rmsnorm(&mut gb, x, gamma, d)?;
+        let gate_pre = gb.gemm(h, w_gate, false, true, GemmEpilogue::None)?;
+        let up = gb.gemm(h, w_up, false, true, GemmEpilogue::None)?;
+        let gate = build_silu(&mut gb, gate_pre)?;
+        let swiglu = gb.mul(gate, up)?;
+        let down = gb.gemm(swiglu, w_down, false, true, GemmEpilogue::None)?;
+        let out = gb.add(x, down)?;
+        let fwd = gb.build(vec![out])?;
+
+        let cfg = AutogradConfig::pretrain_q4_ste(out)
+            .with_decouple(DecoupleStrategy::ZeroBubbleBridged)
+            .with_seed_input("d_out")
+            .with_accumulate_weight_grads(true)
+            .with_target_inputs(vec![x]);
+
+        let dw_ms = benchmark_autograd_block(
+            ctx,
+            arena,
+            arch,
+            cli,
+            "pretrain_ste_ffn",
+            "1024x2048->5504",
+            &fwd,
+            cfg,
+            3,
+            0,
+            false,
+            rows,
+            summaries,
+        )?;
+        pretrain_dw_ms = Some(dw_ms);
+    }
+
+    // ------------------------------------------------------------------------
+    // Benchmark 2 — QLoRA Transformer FFN Block
+    // Same shape [1024, 2048 -> 5504 -> 2048], frozen Q4Block g32 base + F32 rank-16 LoRA A,B
+    // on gate/up/down + trainable RMSNorm gamma, ZeroBubbleBridged
+    // ------------------------------------------------------------------------
+    if matches_filter(&cli.filter, "phase5", "qlora_ffn_r16") {
+        let (m, d, ffn, r, gs) = (1024usize, 2048usize, 5504usize, 16usize, 32usize);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", vec![m, d], DType::F32)?;
+        let gamma = gb.parameter("gamma", vec![d], DType::F32, true)?;
+        let w_gate = gb.parameter("w_gate_q4", vec![ffn, d], DType::q4(gs)?, false)?;
+        let a_gate = gb.parameter("a_gate", vec![r, d], DType::F32, true)?;
+        let b_gate = gb.parameter("b_gate", vec![ffn, r], DType::F32, true)?;
+        let w_up = gb.parameter("w_up_q4", vec![ffn, d], DType::q4(gs)?, false)?;
+        let a_up = gb.parameter("a_up", vec![r, d], DType::F32, true)?;
+        let b_up = gb.parameter("b_up", vec![ffn, r], DType::F32, true)?;
+        let w_down = gb.parameter("w_down_q4", vec![d, ffn], DType::q4(gs)?, false)?;
+        let a_down = gb.parameter("a_down", vec![r, ffn], DType::F32, true)?;
+        let b_down = gb.parameter("b_down", vec![d, r], DType::F32, true)?;
+
+        let h = build_rmsnorm(&mut gb, x, gamma, d)?;
+
+        let gate_base = gb.gemm(h, w_gate, false, true, GemmEpilogue::None)?;
+        let gate_la = gb.gemm(h, a_gate, false, true, GemmEpilogue::None)?;
+        let gate_lb = gb.gemm(gate_la, b_gate, false, true, GemmEpilogue::None)?;
+        let gate_pre = gb.add(gate_base, gate_lb)?;
+
+        let up_base = gb.gemm(h, w_up, false, true, GemmEpilogue::None)?;
+        let up_la = gb.gemm(h, a_up, false, true, GemmEpilogue::None)?;
+        let up_lb = gb.gemm(up_la, b_up, false, true, GemmEpilogue::None)?;
+        let up = gb.add(up_base, up_lb)?;
+
+        let gate = build_silu(&mut gb, gate_pre)?;
+        let swiglu = gb.mul(gate, up)?;
+
+        let dn_base = gb.gemm(swiglu, w_down, false, true, GemmEpilogue::None)?;
+        let dn_la = gb.gemm(swiglu, a_down, false, true, GemmEpilogue::None)?;
+        let dn_lb = gb.gemm(dn_la, b_down, false, true, GemmEpilogue::None)?;
+        let down = gb.add(dn_base, dn_lb)?;
+
+        let out = gb.add(x, down)?;
+        let fwd = gb.build(vec![out])?;
+
+        let cfg = AutogradConfig::qlora(out)
+            .with_decouple(DecoupleStrategy::ZeroBubbleBridged)
+            .with_seed_input("d_out")
+            .with_accumulate_weight_grads(true)
+            .with_target_inputs(vec![x]);
+
+        let dw_ms = benchmark_autograd_block(
+            ctx,
+            arena,
+            arch,
+            cli,
+            "qlora_ffn_r16",
+            "1024x2048->5504",
+            &fwd,
+            cfg,
+            3,
+            0,
+            false,
+            rows,
+            summaries,
+        )?;
+        qlora_dw_ms = Some(dw_ms);
+    }
+
+    // ------------------------------------------------------------------------
+    // Benchmark 3 — Pipeline-Boundary Stage Backward
+    // RMSNorm + Q4 Linear + BoundaryExport(I8) with SeedGrad::Input, [1024, 4096 -> 4096]
+    // ------------------------------------------------------------------------
+    if matches_filter(&cli.filter, "phase5", "pipeline_stage_i8") {
+        let (m, d, gs) = (1024usize, 4096usize, 32usize);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", vec![m, d], DType::F32)?;
+        let gamma = gb.parameter("gamma", vec![d], DType::F32, true)?;
+        let w_q4 = gb.parameter("w_q4", vec![d, d], DType::q4(gs)?, true)?;
+
+        let h = build_rmsnorm(&mut gb, x, gamma, d)?;
+        let y = gb.gemm(h, w_q4, false, true, GemmEpilogue::None)?;
+        // scale=1.0 folds BoundaryExport(I8) directly into GemmQ4's CastI8 epilogue (0 extra kernel!).
+        let stage_out = gb.boundary_export(y, DType::I8, 1.0)?;
+        let fwd = gb.build(vec![stage_out])?;
+
+        let cfg = AutogradConfig::pretrain_q4_ste(stage_out)
+            .with_decouple(DecoupleStrategy::ZeroBubbleBridged)
+            .with_seed_input("d_stage_out")
+            .with_accumulate_weight_grads(true)
+            .with_target_inputs(vec![x]);
+
+        let _ = benchmark_autograd_block(
+            ctx,
+            arena,
+            arch,
+            cli,
+            "pipeline_stage_i8",
+            "1024x4096->4096",
+            &fwd,
+            cfg,
+            1,
+            0,
+            true,
+            rows,
+            summaries,
+        )?;
+    }
+
+    let dw_speedup = match (pretrain_dw_ms, qlora_dw_ms) {
+        (Some(pre), Some(ql)) if ql > 0.0 => Some(pre / ql),
+        _ => None,
+    };
+    Ok(dw_speedup)
+}
+
+fn print_phase5_csv(rows: &[Phase5Row]) {
+    println!(
+        "benchmark,part,shape,raw_ir_nodes,dce_ir_nodes,num_kernels,q4_gemms,f32_gemms,q4_dequants,boundary_fused,median_ms,gflops,tflops,pct_peak,vram_mb,max_regs,min_occ_pct,spills_bytes,note"
+    );
+    for r in rows {
+        println!(
+            "{},{},{},{},{},{},{},{},{},{},{:.4},{:.3},{:.4},{:.2},{:.2},{},{:.1},{},\"{}\"",
+            r.benchmark,
+            r.phase_part,
+            r.shape,
+            r.raw_ir_nodes,
+            r.dce_ir_nodes,
+            r.num_kernels,
+            r.q4_gemms,
+            r.f32_gemms,
+            r.q4_dequants,
+            r.boundary_fused,
+            r.median_ms,
+            r.gflops,
+            r.tflops,
+            r.pct_peak,
+            r.vram_mb,
+            r.max_regs,
+            r.min_occ_pct,
+            r.total_spills,
+            r.note
+        );
+    }
+}
+
+fn print_phase5_table(
+    ctx: &DeviceContext,
+    arch: TargetArch,
+    cli: &CliArgs,
+    rows: &[Phase5Row],
+    summaries: &[Phase5BenchSummary],
+    dw_speedup: Option<f64>,
+) {
+    let props = ctx.props();
+    println!(
+        "XLA-for-1080 Phase 5 Autograd Benchmark | GPU: {} ({}, {} SMs, {:.1} GB VRAM) | target={} | warmup={} iters={}",
+        props.name,
+        props.target_arch(),
+        props.sm_count,
+        props.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        arch,
+        cli.warmup,
+        cli.iters
+    );
+    println!(
+        "{:<18} {:<5} {:<15} {:>6} {:>6} {:>3} {:>9} {:>7} {:>7} {:>6} {:>7} {:>4} {:>6} {:>5}  Notes",
+        "Benchmark",
+        "Part",
+        "Shape",
+        "RawIR",
+        "DceIR",
+        "K",
+        "Med(ms)",
+        "GFLOP",
+        "TFLOPS",
+        "%Peak",
+        "VRAM MB",
+        "MaxR",
+        "MinOcc",
+        "Spill"
+    );
+    println!("{}", "-".repeat(142));
+    for r in rows {
+        println!(
+            "{:<18} {:<5} {:<15} {:>6} {:>6} {:>3} {:>9.4} {:>7.2} {:>7.3} {:>5.1}% {:>7.1} {:>4} {:>5.1}% {:>5}  {}",
+            r.benchmark,
+            r.phase_part,
+            r.shape,
+            r.raw_ir_nodes,
+            r.dce_ir_nodes,
+            r.num_kernels,
+            r.median_ms,
+            r.gflops,
+            r.tflops,
+            r.pct_peak,
+            r.vram_mb,
+            r.max_regs,
+            r.min_occ_pct,
+            r.total_spills,
+            r.note
+        );
+    }
+    if let Some(sp) = dw_speedup {
+        println!("\nQLoRA r=16 vs 4-bit Pretrain STE dW Speedup: {sp:.2}x");
+    }
+
+    println!("\nPer-Stage-Type JIT Register / Occupancy / Spill Summary:");
+    for s in summaries {
+        println!("  [{}]", s.name);
+        for (kind, st) in &s.stage_stats {
+            println!(
+                "    {:<18} count={:<2} max_regs={:<3} min_occ={:>5.1}% spills={}B stack={}B max_smem={}B",
+                kind, st.count, st.max_regs, st.min_occ_pct, st.total_spills, st.max_stack, st.max_smem
+            );
+        }
+        println!("    fwd stages: {}", s.stage_list_fwd.join(" | "));
+        println!("    dX  stages: {}", s.stage_list_dx.join(" | "));
+        println!("    dW  stages: {}", s.stage_list_dw.join(" | "));
+    }
+}
+
 fn main() {
     let cli = parse_args();
     let ctx = DeviceContext::new(0).unwrap_or_else(|e| {
@@ -1157,6 +2060,36 @@ fn main() {
     let arch = cli
         .arch
         .unwrap_or_else(|| TargetArch::from_device_props(ctx.props()));
+
+    if is_phase5_filter(&cli.filter) {
+        // Single upfront 1024 MB VRAM arena (zero hot-loop cudaMalloc across F+B+W steps).
+        let mut arena = VramArena::new(&ctx, 1024 * 1024 * 1024).unwrap_or_else(|e| {
+            eprintln!("failed to allocate 1024 MB VramArena: {e}");
+            process::exit(1);
+        });
+        let mut p5_rows = Vec::new();
+        let mut p5_summaries = Vec::new();
+        let dw_speedup = match run_phase5_benchmarks(
+            &ctx,
+            &mut arena,
+            arch,
+            &cli,
+            &mut p5_rows,
+            &mut p5_summaries,
+        ) {
+            Ok(sp) => sp,
+            Err(e) => {
+                eprintln!("phase5 benchmark failed: {e}");
+                process::exit(1);
+            }
+        };
+        if cli.csv {
+            print_phase5_csv(&p5_rows);
+        } else {
+            print_phase5_table(&ctx, arch, &cli, &p5_rows, &p5_summaries, dw_speedup);
+        }
+        return;
+    }
 
     if is_phase4_filter(&cli.filter) {
         // Single upfront 576 MB VRAM arena (unfused 5-kernel 16M-elem chain needs 3*64 + 5*64 = 512 MiB)

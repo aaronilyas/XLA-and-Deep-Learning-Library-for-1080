@@ -498,6 +498,9 @@ enum VecInputKind {
 }
 
 fn classify_v4_input(inp: &ExternalInput, shape: &[usize]) -> Option<VecInputKind> {
+    if inp.pad.is_some() {
+        return None;
+    }
     let m = &inp.meta;
     if is_scalar_broadcast(m) {
         return Some(VecInputKind::Scalar);
@@ -854,13 +857,22 @@ fn emit_elementwise_strided_ptx(
     let num_ops = stage.ops.len();
     let rank = stage.shape.len();
 
-    let is_scalar: Vec<bool> = stage.inputs.iter().map(|i| is_scalar_broadcast(&i.meta)).collect();
-    let is_contig: Vec<bool> = stage.inputs.iter().map(|i| i.meta.is_contiguous()).collect();
-    let needs_coords = stage
+    let is_scalar: Vec<bool> = stage
         .inputs
         .iter()
-        .enumerate()
-        .any(|(i, _)| !is_scalar[i] && !is_contig[i]);
+        .map(|i| i.pad.is_none() && is_scalar_broadcast(&i.meta))
+        .collect();
+    let is_contig: Vec<bool> = stage
+        .inputs
+        .iter()
+        .map(|i| i.pad.is_none() && i.meta.is_contiguous())
+        .collect();
+    let needs_coords = rank > 0
+        && stage
+            .inputs
+            .iter()
+            .enumerate()
+            .any(|(i, inp)| inp.pad.is_some() || (!is_scalar[i] && !is_contig[i]));
 
     writeln!(out, ".version 7.8").unwrap();
     writeln!(out, ".target {}", target.ptx_target()).unwrap();
@@ -939,6 +951,55 @@ fn emit_elementwise_strided_ptx(
             continue;
         }
         let eb = fixed_elem_bytes(inp.meta.dtype);
+        if let Some(pad) = &inp.pad {
+            // Predicated bounds check: for every axis d, before <= c_d < before + in_dim.
+            writeln!(out, "    setp.eq.u32 %p2, %r_idx, %r_idx;").unwrap();
+            for (d, (&(before, after), &in_dim)) in
+                pad.padding.iter().zip(pad.in_shape.iter()).enumerate()
+            {
+                if before > 0 {
+                    writeln!(out, "    setp.ge.u32 %p3, %rc{d}, {};", before as u32).unwrap();
+                    writeln!(out, "    and.pred %p2, %p2, %p3;").unwrap();
+                }
+                if after > 0 || in_dim == 0 {
+                    let upper = (before + in_dim) as u32;
+                    writeln!(out, "    setp.lt.u32 %p3, %rc{d}, {upper};").unwrap();
+                    writeln!(out, "    and.pred %p2, %p2, %p3;").unwrap();
+                }
+            }
+            writeln!(out, "    @!%p2 bra PAD_MISS_{i};").unwrap();
+            writeln!(out, "    mov.u32 %r_off, {};", inp.meta.offset as u32).unwrap();
+            for (d, ((&(before, _), &in_dim), &stride)) in pad
+                .padding
+                .iter()
+                .zip(pad.in_shape.iter())
+                .zip(inp.meta.strides.iter())
+                .enumerate()
+            {
+                if in_dim <= 1 || stride == 0 {
+                    continue;
+                }
+                let s = stride as u32;
+                let coord_reg = if before == 0 {
+                    format!("%rc{d}")
+                } else {
+                    writeln!(out, "    sub.u32 %r_rem, %rc{d}, {};", before as u32).unwrap();
+                    "%r_rem".to_string()
+                };
+                if s == 1 {
+                    writeln!(out, "    add.u32 %r_off, %r_off, {coord_reg};").unwrap();
+                } else {
+                    writeln!(out, "    mad.lo.u32 %r_off, {coord_reg}, {s}, %r_off;").unwrap();
+                }
+            }
+            emit_byte_addr_from_u32(&mut out, &format!("%rd_in{i}"), "%r_off", eb, "%rd_addr");
+            emit_load_scalar_f32(&mut out, inp.meta.dtype, "%rd_addr", &format!("%fin{i}"), "%h0", "%s0");
+            writeln!(out, "    bra PAD_DONE_{i};").unwrap();
+            writeln!(out, "PAD_MISS_{i}:").unwrap();
+            writeln!(out, "    mov.f32 %fin{i}, {};", f32_hex(pad.value)).unwrap();
+            writeln!(out, "PAD_DONE_{i}:").unwrap();
+            continue;
+        }
         if is_contig[i] {
             if inp.meta.offset == 0 {
                 emit_byte_addr_from_u32(&mut out, &format!("%rd_in{i}"), "%r_idx", eb, "%rd_addr");

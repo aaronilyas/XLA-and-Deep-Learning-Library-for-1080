@@ -1,12 +1,19 @@
 //! Intermediate Representation (IR), shape/stride metadata, canonical `Q4Block` layout,
 //! and static DAG construction/validation for XLA-for-1080.
 
+pub mod autograd;
+pub mod dce;
 pub mod dtype;
 pub mod error;
 pub mod graph;
 pub mod op;
 pub mod tensor;
 
+pub use autograd::{
+    differentiate, AutogradConfig, AutogradGraphs, AutogradMode, BridgeGradSpec, DecoupleStrategy,
+    GradOutputSpec, SavedTensorSpec, SeedGrad,
+};
+pub use dce::{eliminate_dead_code, DceResult};
 pub use dtype::{align_up, q4_layout, DType, Q4Layout, Q4_SCALES_ALIGN};
 pub use error::{IrError, Result};
 pub use graph::{Graph, GraphBuilder};
