@@ -1,22 +1,21 @@
-STATUS: HANDOFF_REQUIRED
+STATUS: COMPLETE
 
 ## Current State
-- **Phase:** Phase 7b — Full-Stack Iterative Optimization Loop (**5/8 iterations complete, 5/5 accepted**) -> Rotating cleanly after 5 iterations per Section 2.D for final Iters 6–8 (hard cap 8 or `no_improve_streak >= 3`) -> `.agent/FINAL_REPORT.md` & `STATUS: COMPLETE`.
-- **Active Git SHA:** 70fe0ff (Phase 7b Iter 5) (`OPT-30`, Tier 3)
-- **Progress:** `iter = 5/8`, `tier2 = 2`, `tier3 = 3`, `no_improve_streak = 0`. Both `tier2 >= 2` and `tier3 >= 2` requirements are **MET**, and composite GTX 1080 roofline is **85.8% cold-isolated / 90.9% warm sustained P2**!
-- **Hardware:** NVIDIA GeForce GTX 1080 (`sm_61`, 8192 MiB VRAM, 8.87 TFLOPS FP32 base / ~10.3 boost, 320 GB/s GDDR5X peak / ~238 P2 or ~255 P0 sustained STREAM, 20 SMs, 96 KB SMEM/SM, 48 KB/block, 64K regs/SM).
+- **Phase:** ALL PHASES COMPLETE (Phases 1–7a built & verified; Phase 7b completed all **8/8 iterations**, **7/8 accepted**, `tier2 = 2`, `tier3 = 5`, composite roofline **87.2% cold / 92.4% P2 sustained** >= 85% gate).
+- **Final Code Git SHA:** `934f2bd` (`OPT-33`, Tier 3)
+- **Final Report:** `.agent/FINAL_REPORT.md`
+- **Hardware:** NVIDIA GeForce GTX 1080 (`sm_61`, 8192 MiB VRAM, 8.87 TFLOPS FP32 base, 320 GB/s peak / ~238 P2 or ~255 P0 sustained STREAM) + full Maxwell (`sm_52`) JIT compatibility.
 
-## Verified Metrics (0 Spills, `sm_61` + `sm_52`, `clippy -D warnings` CLEAN, `gemm_*.rs` Untouched)
-- **Phase 3–6 (CLOSED):** FP32 GEMM `8.68 TF` (97.7%), Q4 GEMM `8.29 TF` (93.5%), M=1 decode `95–99.2%` STREAM, Fusion `98–103%` P2, Optimizer `227–237 GB/s` (95–99.7% P2).
-- **Phase 7b Cumulative (Iter 1–5 vs Phase 7a `b939061`):**
-  - **Standalone FA2:** Fwd `D64 N=4096` **5.72 TF (+45.9%)**, `D128 N=2048` **5.00 TF (+70.1%)**; Bwd `D64 N=4096` **4.51 TF (1.59x)**, `D128 N=2048` **3.82 TF (2.22x)**.
-  - `134M_B4_N512_full`: **8,523.7 tok/s** (`240.27 ms`, **+10.5% vs 7a**, `5.88 TF = 66.3%`), **2,703.3 MiB** (`33.0%` 8GB, **-15.2% vs I4**).
-  - `134M_B4_N512_ckpt`: **6,978.6 tok/s** (`293.47 ms`, **+7.8% vs 7a**), **1,622.0 MiB** (`19.8%` 8GB, **-25.2% vs I4**, 2.76x vs FP32), loss `10.3834 -> 2.3985`.
-  - `134M_B8_N512_ckpt`: **7,307.7 tok/s** (`560.51 ms`, **+6.8% vs 7a**), **1,811.8 MiB** (`22.1%` 8GB, **-27.1% vs I4**, 3.81x vs FP32).
-  - `134M_B4_N1024_ckpt`: **6,863.2 tok/s** (`596.80 ms`, **+10.3% vs 7a**), **1,811.8 MiB** (`22.1%` 8GB, **-27.1% vs I4**, 4.45x vs FP32).
-  - `134M_B8_N512_auto`: **8,862.4 tok/s** (`462.18 ms`, `6.12 TF = 69.0%`), **4,130.7 MiB** (`50.4%` 8GB, **-11.8% vs I4**).
-  - `134M_B4_N1024_auto`: **8,385.5 tok/s** (`488.46 ms`, `6.06 TF = 68.4%`), **4,130.7 MiB** (`50.4%` 8GB, **-11.8% vs I4**).
-  - `134M_B16_N512_auto`: **8,979.8 tok/s** (`912.27 ms`, **6.20 TF = 69.9% peak**), **6,329.1 MiB** (`77.3%` 8GB vs ~11.8 GiB FP32).
+## Final Verified Metrics (`0` Spills / `0` Stack `sm_61` + `sm_52`, `140/140` Cold-JIT Tests PASS, `clippy -D warnings` CLEAN)
+- **Phase 3 (GEMM, untouched since `b939061`):** FP32 `8.66 TF` NN (97.7%) / `8.55 TF` NT (96.4%); Q4 `8.29 TF` NT (93.5%) / `8.10 TF` NN (91.3%); `M=1` Q4 decode `251.3 P0 / 236.0 P2 GB/s` (95–99.2% STREAM); `M=8` `4.34 TF`; `M=32` `6.64 TF`.
+- **Phase 4–6 (Fusion, Autograd, Static Planner):** `SiLU*y+z` `239.0 GB/s` (100.4% P2); 1-pass `RMSNorm`/`Softmax`/`CrossEntropy` `233–244 GB/s` (98–103% P2); QLoRA `13.66x` `dW` speedup; O(1) `11–18.5 MiB` scratchpad & `-43..54%` remat VRAM reduction; `K=4` 1F1B bit-exact isolation.
+- **Phase 7a–7b (FA2, Fused Q4 AdamW, 134.1M 4-Bit Transformer):**
+  - **FA2 (causal+RoPE, `49,152 B` SMEM, 25% occ):** Fwd `D64 N=4096` **5.79 TF** / `D128 N=2048` **5.00 TF**; Bwd `D64 N=4096` **4.51 TF** / `D128 N=2048` **3.83 TF**; 2,048x O(N) VRAM.
+  - **Fused Optimizers (100% occ):** `AdamWF32` **237.6 GB/s (99.8% P2)**, `AdamWQ4` **227.6–234.4 GB/s (95.5–98.5% P2)**.
+  - **`134M_B16_N512_auto`:** **9,127.7 tok/s** (`897.49 ms`, **6.30 TF = 71.0% raw / 87.2% cold / 92.4% P2 composite**), **5,511.1 MiB** (`67.3%` 8 GiB, **2.14x** vs 11.8 GiB FP32).
+  - **`134M_B8_N512_auto` / `B4_N1024_auto`:** **8,974.9 / 8,476.6 tok/s**, **3,596.7 MiB** (`43.9%` 8 GiB, **1.92x / 2.24x** vs FP32).
+  - **`134M_B4_N512_full`:** **8,562.7 tok/s** (`+11.0%` vs 7a), **2,436.3 MiB** (`29.7%` 8 GiB, **1.84x** vs FP32).
+  - **`134M_B4_N512_ckpt` / `B8_N512_ckpt` / `B4_N1024_ckpt`:** **7,075.7 / 7,416.6 / 6,983.2 tok/s**, **1,583.0 / 1,733.8 / 1,733.8 MiB** (**2.83x / 3.99x / 4.65x** vs FP32); 10-step loss `10.3833 -> 2.3984`.
 
 ## Immediate Next Task
-Resume Phase 7b at **Iteration 6/8** (see `.agent/HANDOFF.md`): run Iter 6 (FA2 Bwd `j_blk` outer CTA dispatch + strided `dQ`-only zeroing + `v4` `L`/`D_vec`) and Iter 7–8 (or exit earlier if `no_improve_streak >= 3`), run the full cold-JIT workspace gate, write `.agent/FINAL_REPORT.md`, set `STATUS: COMPLETE`, and commit cleanly.
+None — Mission complete.
