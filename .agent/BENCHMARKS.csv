@@ -900,3 +900,12 @@ timestamp,commit,phase,kernel_or_model,metric_name,value,baseline_value,vram_mb,
 2026-12-25T03:01:00Z,b939061,phase7a,134M_B4_N1024_ckpt,achieved_tflops,4.50,8.870,2361.0,baseline
 2026-12-25T03:01:00Z,b939061,phase7a,134M_B4_N1024_ckpt,vram_total_mib,2361.0,8062.3,2361.0,baseline
 2026-12-25T03:01:00Z,b939061,phase7a,phase7a_all_configs,spills_bytes,0,0,0.00,baseline
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B4_N512_full,step_ms,255.53,265.39,2820.0,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B4_N512_full,tok_per_sec,8014.7,7716.9,2820.0,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B4_N512_full,achieved_tflops,5.53,8.870,2820.0,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B4_N512_ckpt,step_ms,305.21,316.30,2136.8,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B4_N512_ckpt,tok_per_sec,6710.1,6474.8,2136.8,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B8_N512_ckpt,step_ms,585.05,598.43,2361.0,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B8_N512_ckpt,tok_per_sec,7001.1,6844.5,2361.0,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B4_N1024_ckpt,step_ms,641.25,658.15,2361.0,accepted
+2026-12-25T03:45:00Z,4c54271,phase7b_iter1,134M_B4_N1024_ckpt,tok_per_sec,6387.5,6223.5,2361.0,accepted
