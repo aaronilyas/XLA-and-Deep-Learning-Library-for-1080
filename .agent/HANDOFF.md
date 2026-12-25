@@ -1,44 +1,38 @@
-# Handoff: Phase 6 COMPLETE & VERIFIED -> Begin Phase 7a (SIMT FlashAttention, Fused 4-Bit AdamW & 100M Transformer Benchmark)
+# Handoff: Phase 7a COMPLETE & VERIFIED (`b939061`) -> Begin Phase 7b (Full-Stack Optimization Loop -> `STATUS: COMPLETE`)
 
 ## 1. Current Phase & Git SHA
-- **Completed:** Phases 1 (`xla-runtime`), 2 (`xla-ir`, `xla-cpu-ref`), 3 (`gemm_f32` & `gemm_q4_f32` — CLOSED at peak GTX 1080 roofline), 4 (`xla-codegen` graph fusion & warp-shuffle reductions), 5 (decoupled `dX`/`dW` autograd, QLoRA & 4-bit STE), and **Phase 6 (`bc2ea1b`: static `[first_write, last_read]` interval packing, single-alloc 3-region `K`-slot `ThreeRegionArena`, CSE-preserving budget-driven auto-remat, immutable-arena `CompiledGraph::execute_planned` with verified in-place `grad_acc` aliasing, consumer-first LIFO stage scheduling, and `PlannedTrainingStep`)**.
-- **Active Git SHA:** `bc2ea1b` (Phase 6 commit; `.agent/*` handoff commit immediately follows).
-- **Thread Rotation Trigger:** Full architectural phase (Phase 6) completed, independently verified (`112/112` cold-JIT `--release` tests), and profiled.
-- **Schedule & Safety Rules (`MASTER_PROMPT.md` Section 4):** Complete Phase 7a & 7b at full GTX 1080 quality/accuracy/efficiency; ALWAYS run heavy suites with **`cargo test --release`** + `cargo clippy --workspace --all-targets -- -D warnings`; **NEVER modify `gemm_f32.rs` or `gemm_q4_f32.rs`**.
+- **Completed:** Phases 1–6 + **Phase 7a (`b939061`)**: SIMT FlashAttention-2 fwd/bwd (`flash_attention.rs`), single-pass fused `AdamWF32` & `AdamWQ4Stochastic` (`optimizer.rs`), 134.1M-param 4-bit Llama Transformer (`transformer.rs`) on `ThreeRegionArena`, and `xla-bench --filter phase7`.
+- **Active Git SHA:** `b939061` (plus `.agent/*` handoff commit immediately following).
+- **Gates:** `130/130` cold-JIT (`CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`) PASS, `clippy --workspace --all-targets -- -D warnings` CLEAN, `0` spills / `0` stack across `sm_61` & `sm_52`, `gemm_f32.rs` & `gemm_q4_f32.rs` 100% untouched.
+- **Rules:** NEVER modify `gemm_f32.rs` or `gemm_q4_f32.rs`. Always run heavy tests with **`cargo test --release`** + `clippy -D warnings`. Commit accepted wins (`>= +1.0%` tok/s or `>= -3.0%` VRAM with 0 regression/accuracy loss); `git reset --hard` regressions.
 
-## 2. Environment & Verified Workspace Status (Do Not Re-Probe)
-- **GPU:** GTX 1080 (`sm_61`, 8192 MiB VRAM, 20 SMs, 8.87 TF FP32 base / ~10.3 boost, 320 GB/s peak / ~238 GB/s P2 or ~255 GB/s P0 sustained STREAM, 96 KB SMEM/SM, 48 KB/block, 64K regs/SM). Driver 580.196.11 (NO nvcc/ptxas/cuBLAS/PyTorch). Rust 1.99.1.
-- **Gates:** `112/112` cold-JIT (`CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`) PASS, OOB canaries 0 corrupted, `sm_61` & `sm_52` JIT PASS (`206` Phase 6 kernels, `0B` spills / `0B` stack), `clippy -D warnings` CLEAN.
+## 2. Verified Phase 7a Baseline & Exact Component Breakdown (`b939061`, GTX 1080 `sm_61`)
+- **Fused Optimizers (DONE — already at 95–99.3% P2 STREAM ceiling, 100% occ, 0 spills):**
+  - `AdamWF32`: `236.2 GB/s` (99.3% P2); `AdamWQ4` `g32/g64/g128`: `226.9 / 227.5 / 234.4 GB/s` (95.3–98.5% P2). Do NOT waste iterations optimizing `optimizer.rs`.
+- **FlashAttention (causal+RoPE, `Bnhd`, 0 spills, 25% occ):**
+  - `D64 B4_H12`: `N=512` Fwd `0.570ms/2.82TF` Bwd `1.867ms/2.16TF`; `N=1024` Fwd `2.030ms/3.17TF` Bwd `6.077ms/2.65TF`; `N=2048` Fwd `6.749ms/3.82TF` Bwd `24.158ms/2.67TF`; `N=4096` Fwd `26.796ms/3.85TF (43.4%)` Bwd `100.302ms/2.57TF (29.0%)`, `1.50 vs 3072 MiB (2048x)`.
+  - `D128 B4_H8`: `N=1024` Fwd `3.049ms/2.82TF` Bwd `12.876ms/1.67TF`; `N=2048` Fwd `11.999ms/2.86TF (32.3%)` Bwd `50.909ms/1.69TF (19.0%)`.
+- **134.1M 4-Bit Transformer (`12L, D=768, H_ffn=2048, 12Hx64D, V=32k, Q4 g32`):**
+  - `134M_B4_N512_full`: **`265.39 ms` | `7,716.9 tok/s` | `5.33 TF` (60.0%)** | `2,820.0 MiB` (`34.4%` 8GB vs `4,478` FP32).
+    - Breakdown (`264.6 ms`): `bwd_dx` **68.0ms (26%)**, `bwd_dw` **63.2ms (24%)**, `fwd_gemm` **52.3ms (20%)**, `bwd_attn` **22.1ms (8%)**, `norms_swi` **21.6ms (8%)**, `lm_head_ce` **17.5ms (7%)**, `optimizer` **13.2ms (5%)**, `fwd_attn` **6.7ms (3%)**.
+  - `134M_B4_N512_ckpt`: `316.30 ms` | `6,474.8 tok/s` | `4.47 TF` (50.4%) | `2,136.8 MiB` (`26.1%` 8GB); 10-step loss `10.3834 -> 2.3997`.
+  - `134M_B8_N512_ckpt`: `598.43 ms` | `6,844.5 tok/s` | `4.72 TF` (53.3%) | `2,361.0 MiB` (`28.8%` 8GB vs `6,910` FP32).
+  - `134M_B4_N1024_ckpt`: `658.15 ms` | `6,223.5 tok/s` | `4.50 TF` (50.7%) | `2,361.0 MiB` (`28.8%` 8GB vs `8,062` FP32 = 3.41x).
+    - Breakdown (`659.8 ms`): `fwd_gemm` **181.7ms (28%)**, `bwd_dx` **131.3ms (20%)**, `bwd_dw` **123.3ms (19%)**, `bwd_attn` **81.5ms (12%)**, `fwd_attn` **47.4ms (7%)**, `norms_swi` **45.6ms (7%)**, `lm_head_ce` **35.8ms (5%)**, `optimizer` **13.2ms (2%)**.
 
-## 3. Verified Phase 6 Metrics (`bc2ea1b`, `xla-bench --filter phase6`)
-- **O(1) Transient Scratchpad:** `11.0–18.5 MiB` across `L=6..12`, `K=1..4` (down from 396 MiB via LIFO scheduling).
-- **Cheap-Remat (`0.25`):** Restores 100% 1-pass `RmsNorm` (`RmsK==L`, Fwd K `-43%`), cuts VRAM **-42.3%..-43.4%** (`1552->878.5 MiB` on `L=12`) at **+0.5% latency** (`0.17%` recmp FLOPs).
-- **Tight Budget `L=6, K=4` 1F1B Pipeline:** `1827.1 -> 839.5 MiB` (**-54.1% vs naive / -48.8% vs packed**, `-800.5 MiB`) at `+9.7% ms` (`5.014 TF`); bit-exact `0.0` multi-slot isolation across 5 interleaved microbatches; `100%` in-place `grad_acc` aliasing.
+## 3. Concrete Next Action: Phase 7b Full-Stack Optimization Loop
+Execute high-ROI **Tier 2 & Tier 3** full-stack iterations (starting at `no_improve_streak = 0`, hard cap **8 iterations**, stopping when `(no_improve_streak >= 3 || iter == 8) && tier2 >= 2 && tier3 >= 2 && roofline & verify gates met`):
 
-## 4. Concrete Next Action (Phase 7a — SIMT FlashAttention, Fused 4-Bit AdamW & 100M Transformer Benchmark)
-Implement, verify, and benchmark **Phase 7a** with roofline-first GTX 1080 PTX design (so Phase 7b can jump straight into Tier 2/3 full-stack optimization):
-
-1. **SIMT FlashAttention Forward & Backward (`crates/xla-codegen/src/flash_attention.rs`):**
-   - Pure PTX (`.version 7.8`, `sm_61` + `sm_52`), tiled strictly inside `<= 48 KB` SMEM (`<= 64` or `<= 128` regs, `0B` spills, `0B` stack, coalesced `v4` global loads, bank-conflict-free SMEM).
-   - **Forward:** Online softmax (`m`, `l` running stats), writes `O` `[B, H_q, N, D]` + compact logsumexp `L = m + log(l)` `[B, H_q, N]` (`O(N)` VRAM — NEVER materializes `[B, H, N, N]`!).
-     - **Causal masking with block skip** (`if causal && k_start > q_end { break; }` -> ~2x FLOP/BW savings!).
-     - **Fused in-register RoPE** (optional `apply_rope: bool`, `rope_theta: f32`, `pos_offset: u32`, rotating `(x_{2i}, x_{2i+1})` pairs in registers on `Q`/`K` tiles right after load!).
-     - Support `head_dim = 64` and `128`, MHA & GQA (`H_q % H_kv == 0`), and arbitrary/non-power-of-two `N` (e.g. `N = 37, 131, 512, 1024, 2048, 4096`).
-   - **Backward:** Computes `dQ`, `dK`, `dV` in `O(N)` VRAM by recomputing `P = exp(S - L)` on the fly from `Q, K, V, O, dO, L` (with precomputed `D_i = sum_d(dO_id * O_id)` row-wise, causal block skip, and inverse RoPE rotation on `dQ`/`dK` when `apply_rope` is enabled!).
-
-2. **Single-Pass Fused `AdamW` + `Q4StochasticUpdate` (`crates/xla-codegen/src/optimizer.rs`):**
-   - **`AdamWF32Kernel`:** Single-pass fused FP32 AdamW updating `(w, m, v)` in-place with decoupled weight decay, bias correction (`1 - beta1^t`, `1 - beta2^t`), `v4` vectorized loads/stores (`<= 32` regs, 100% occ, targeting `>= 90%` sustained STREAM BW).
-   - **`AdamWQ4StochasticKernel`:** Single-pass fused `AdamW + Q4StochasticUpdate` for `DType::Q4Block { group_size }` (`g=32, 64, 128`, arbitrary odd `numel`):
-     - Reads packed 4-bit nibbles + per-group scale + FP32 `grad` + FP32 `m`/`v` (stored in Region 1 `optimizer_region`), computes the FP32 AdamW updated block weights *inside registers*, recomputes the new group scale `s_new = max(|w_new|) / 7.0` via warp shuffle (`shfl.sync`), applies **hardware-fast xorshift32 PRNG stochastic rounding** (`u in [0, 1)`, `q = clamp(floor(w_new / s_new + u), -7, 7)` or round-to-nearest-stochastic unbiased `E[q * s_new] == w_new`), and writes updated nibbles + `s_new` + `(m, v)` in-place in a single pass — **zero FP32 weight materialization in VRAM**!
-
-3. **End-to-End ~100M-Parameter 4-Bit Transformer Training Benchmark (`crates/xla-bench/src/main.rs --filter phase7`):**
-   - Assemble a full ~100M-param Llama-style 4-bit Transformer (e.g. `12 layers, D=768, H_ffn=2048, n_heads=12, head_dim=64, vocab=32000` ~ 109M params, Q4 g32 linear weights + SIMT FlashAttention w/ RoPE + SwiGLU FFN + 1-pass RMSNorm + 1-pass CrossEntropy + Phase 6 3-region `VramArena` + auto-remat + fused `AdamW` & `Q4StochasticUpdate`).
-   - Benchmark & log to `.agent/BENCHMARKS.csv`:
-     - FlashAttention fwd & bwd standalone TFLOPS / effective GB/s and **O(N) VRAM scaling (`N = 512, 1024, 2048, 4096`)**.
-     - `AdamWF32` & `AdamWQ4Stochastic` standalone sustained GB/s (`% STREAM`).
-     - End-to-end 100M 4-bit Transformer training: **tokens/sec**, **TFLOPS (% peak)**, **peak VRAM breakdown (strictly << 8 GB!)**, and **multi-step decreasing training loss curve** on synthetic next-token task!
-
-4. **Verification & Clean Handoff to Phase 7b:**
-   - `Verify-SubAgent`: exact CPU reference comparison + central finite-difference gradient checks for FlashAttention fwd/bwd (causal + non-causal + RoPE + GQA + odd `N`), O(N) VRAM proof, `AdamWF32` exact match, `Q4StochasticUpdate` statistical unbiasedness (`|E[Q] - x| < tol`) & multi-step loss convergence on 4-bit Transformer, OOB canaries, `sm_52`+`sm_61` JIT, 0 spills, `CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`, `clippy -D warnings`.
-   - `Profile-SubAgent`: run `xla-bench --filter phase7`, append to `.agent/BENCHMARKS.csv`, identify top Phase 7b full-stack bottlenecks (e.g., fused QKV & Gate+Up projections, FlashAttention register tiling, layout propagation, optimal remat budget for max tokens/sec under 8 GB).
-   - Commit Phase 7a cleanly and programmatically spawn the fresh **Phase 7b (Full-Stack Iterative Optimization Loop -> `STATUS: COMPLETE`)** thread via `t3_thread_launch`!
+1. **Iter 1 (Tier 3 — Fused QKV & Fused Gate+Up Projections in `transformer.rs`):**
+   - Pack `W_qkv [3*D, D]` and `W_gate_up [2*H, D]` as single Q4 matrices per layer (collapsing 7 linear GEMMs -> **4 wide GEMMs** in fwd, dX, and dW!).
+   - Eliminates `dX_q + dX_k + dX_v` and `dX_gate + dX_up` (`36` fewer GEMMs + `36` fewer `add_inplace` per step!) AND widens GEMM `N` (`768->2304`, `2048->4096`) to hit ~8.1–8.5 TF!
+   - Support fused `Bnhd` QKV strided view directly in `FlashAttnFwd`/`FlashAttnBwd` (zero split/concat copy!) and fused `SwiGLU` directly on `[T, 2*H]` `[gate|up]` layout (zero split/concat copy!).
+2. **Iter 2 (Tier 2 — SIMT FlashAttention-2 Forward Overhaul in `flash_attention.rs`):**
+   - Boost `D=64` & `D=128` forward (`3.17–3.85 TF -> 5.5–7.0+ TF`): widen register blocking / `v4` LDS density, cut redundant barriers/branches in causal full-unmasked blocks (fast unmasked inner loop for `k_block < diag_block` — zero per-element causal compare inside the bulk of the triangle!), precompute/hoist RoPE `cos/sin` or `freq` per thread, eliminate SMEM bank conflicts, target `<= 32 KB` SMEM (3 CTAs/SM = 37.5% occ) or `8x8`-class FMA/LDS ratio!
+3. **Iter 3 (Tier 2 — SIMT FlashAttention-2 Backward Overhaul in `flash_attention.rs`):**
+   - Boost `D=64` & `D=128` backward (`2.16–2.67 TF -> 4.5–6.0+ TF`): split into atomic-free `dK/dV` kernel + atomic-free `dQ` kernel (eliminating `red.global.add.f32` global atomic stalls!) OR optimize SMEM/register tiling (`<= 32 KB` SMEM / 3 CTAs/SM) + fast unmasked inner loop for strictly below-diagonal blocks `i > j`!
+4. **Iter 4 (Tier 3 — Fused `Residual + RMSNorm` Fwd/Bwd + Selective/Budget-Aware Checkpointing under 8 GB VRAM):**
+   - Fuse `x_mid = x_in + attn_out` directly into `RmsNormFwdInv` (and fuse residual grad pass-through into `RmsNormBwd`), cutting `norms_swi` by ~40–50%.
+   - Add budget-aware selective checkpointing (`checkpoint_every_k` / cheap-remat discarding only `x_norm`/`swiglu` while keeping QKV/O/GateUp inside `4–6 GiB << 8 GB`!) so `134M_B8_N512` and `134M_B4_N1024` run at **~70–85%+ roofline (~10,000+ tok/s!)** well under 8 GB VRAM while preserving the ultra-low-VRAM `ckpt` mode!
+5. **Iter 5+ (if needed):** Profile remaining bottlenecks (e.g., `lm_head_ce` chunk overlap/fusing `d_w` accumulation, `B=8, N=512` peak throughput config, launch-overhead reduction) until stopping criterion is met.
+6. **Final Completion:** Run full `Verify-SubAgent` (`CUDA_CACHE_DISABLE=1 cargo test --release --workspace -- --test-threads=1`, `clippy -D warnings`, `sm_52`+`sm_61` 0 spills) + `Profile-SubAgent`, write comprehensive `.agent/FINAL_REPORT.md`, set `.agent/STATE.md` Line 1 to `STATUS: COMPLETE`, commit cleanly, and terminate!
