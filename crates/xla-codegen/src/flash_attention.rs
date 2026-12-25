@@ -4971,19 +4971,194 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     }
 }
 
-/// Compiled FlashAttention-2 Backward kernel pair (`preprocess_d` + main `bwd`).
+/// Canonical zero-strided-dQ helper kernel entry name.
+const ZERO_STRIDED_DQ_NAME: &str = "flash_attn_zero_strided_dq";
+
+/// Emits PTX `.version 7.8` source for [`ZeroStridedDqKernel`]: zeroes ONLY the `[0..row_elems)`
+/// `u32`/`f32` columns of each token row in a strided `dQ` buffer (e.g., packed `[dQ | dK | dV]`),
+/// leaving interleaved `dK`/`dV` and any padding columns completely untouched.
+///
+/// Uses coalesced `st.global.v4.u32` (16 B/thread) when aligned and `row_elems % 4 == 0`, with
+/// exact scalar `st.global.u32` fallback otherwise. Targets `<= 16` regs, `0 B` SMEM, `100%` occ,
+/// `0` spills / `0` stack on both `sm_61` and `sm_52`.
+pub fn emit_zero_strided_dq_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(1536);
+    writeln!(out, ".version 7.8").unwrap();
+    writeln!(out, ".target {}", target.ptx_target()).unwrap();
+    writeln!(out, ".address_size 64").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, ".visible .entry {ZERO_STRIDED_DQ_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_dq,").unwrap();
+    writeln!(out, "    .param .u32 p_row_elems,").unwrap();
+    writeln!(out, "    .param .u32 p_row_stride_bytes,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_c, %r_lim, %r_row, %r_stride, %r_v4, %r_z;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .u64 %rd_ptr, %rd_off;").unwrap();
+    writeln!(out, "    .reg .pred %p0;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %ctaid.y;").unwrap();
+    writeln!(out, "    mov.u32 %r_lim, %tid.x;").unwrap();
+    writeln!(
+        out,
+        "    mad.lo.u32 %r_c, %r_c, {FLASH_ATTN_THREADS}, %r_lim;"
+    )
+    .unwrap();
+    writeln!(out, "    ld.param.u32 %r_lim, [p_row_elems];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_lim, %r_lim, 2;").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_lim;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_stride, [p_row_stride_bytes];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_ptr, [p_dq];").unwrap();
+    writeln!(out, "    mad.wide.u32 %rd_ptr, %r_row, %r_stride, %rd_ptr;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_ptr, %rd_ptr, %rd_off;").unwrap();
+    writeln!(out, "    mov.u32 %r_z, 0;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.u32 [%rd_ptr], {{%r_z, %r_z, %r_z, %r_z}};"
+    )
+    .unwrap();
+    writeln!(out, "    bra DONE;").unwrap();
+
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_lim;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_stride, [p_row_stride_bytes];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_ptr, [p_dq];").unwrap();
+    writeln!(out, "    mad.wide.u32 %rd_ptr, %r_row, %r_stride, %rd_ptr;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_ptr, %rd_ptr, %rd_off;").unwrap();
+    writeln!(out, "    st.global.u32 [%rd_ptr], 0;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled strided `dQ`-only zeroing helper kernel (`<= 16` regs, `0 B` SMEM, `100%` occ).
+#[derive(Debug, Clone)]
+pub struct ZeroStridedDqKernel {
+    target: TargetArch,
+    ptx: String,
+    kernel: PtxKernel,
+}
+
+impl ZeroStridedDqKernel {
+    /// Generates PTX and JIT-compiles [`ZeroStridedDqKernel`] for `target`.
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_zero_strided_dq_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(ZERO_STRIDED_DQ_NAME)?;
+        Ok(Self {
+            target,
+            ptx,
+            kernel,
+        })
+    }
+
+    #[inline]
+    pub fn ptx(&self) -> &str {
+        &self.ptx
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(self.target, FLASH_ATTN_THREADS, self.jit_stats(), 0)
+    }
+
+    /// Zeroes `row_elems` 4-byte elements per row across `num_tokens` rows spaced by
+    /// `row_stride_bytes` asynchronously on `stream`.
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        dq: BufferSlice,
+        num_tokens: u32,
+        row_elems: u32,
+        row_stride_bytes: u32,
+    ) -> Result<()> {
+        if num_tokens == 0 || row_elems == 0 {
+            return Ok(());
+        }
+        let row_bytes = (row_elems as usize)
+            .checked_mul(4)
+            .ok_or_else(|| CodegenError::InvalidLaunch("zero_strided_dq row_bytes overflow".into()))?;
+        if (row_stride_bytes as usize) < row_bytes {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "zero_strided_dq row_stride_bytes ({row_stride_bytes}) < row_bytes ({row_bytes})"
+            )));
+        }
+        let req_bytes = ((num_tokens - 1) as usize)
+            .checked_mul(row_stride_bytes as usize)
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| CodegenError::InvalidLaunch("zero_strided_dq size overflow".into()))?;
+        check_slice_len("dq", dq, req_bytes)?;
+
+        let mut p_dq = arena.device_ptr(dq)?;
+        let mut row_elems_val = row_elems;
+        let mut stride_val = row_stride_bytes;
+        let mut use_v4: u32 = u32::from(
+            row_elems.is_multiple_of(4)
+                && row_stride_bytes.is_multiple_of(16)
+                && p_dq.is_multiple_of(16),
+        );
+        let work_per_row = if use_v4 != 0 {
+            row_elems / 4
+        } else {
+            row_elems
+        };
+        let tiles_y = work_per_row.div_ceil(FLASH_ATTN_THREADS).max(1);
+
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_dq as *mut u64).cast(),
+            (&mut row_elems_val as *mut u32).cast(),
+            (&mut stride_val as *mut u32).cast(),
+            (&mut use_v4 as *mut u32).cast(),
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [num_tokens, tiles_y, 1],
+                [FLASH_ATTN_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Compiled FlashAttention-2 Backward kernel suite (`zero_strided_dq` + `preprocess_d` + main `bwd`).
 #[derive(Debug, Clone)]
 pub struct FlashAttnBwdKernel {
     config: FlashAttnConfig,
     preprocess_ptx: String,
     bwd_ptx: String,
+    zero_dq_kernel: ZeroStridedDqKernel,
     preprocess_kernel: PtxKernel,
     bwd_kernel: PtxKernel,
     smem_bytes: u32,
 }
 
 impl FlashAttnBwdKernel {
-    /// Generates PTX and JIT-compiles both `preprocess_d` and main `bwd` kernels.
+    /// Generates PTX and JIT-compiles `zero_strided_dq`, `preprocess_d`, and main `bwd` kernels.
     pub fn compile(ctx: &DeviceContext, config: FlashAttnConfig) -> Result<Self> {
         config.validate()?;
         let pre_name = config.bwd_preprocess_kernel_name();
@@ -4991,6 +5166,7 @@ impl FlashAttnBwdKernel {
         let preprocess_ptx = emit_flash_attn_bwd_preprocess_ptx(config, &pre_name)?;
         let bwd_ptx = emit_flash_attn_bwd_ptx(config, &bwd_name)?;
 
+        let zero_dq_kernel = ZeroStridedDqKernel::compile(ctx, config.arch)?;
         let pre_mod = PtxModule::load(ctx, &preprocess_ptx, None)?;
         let preprocess_kernel = pre_mod.kernel(&pre_name)?;
         let bwd_mod = PtxModule::load(ctx, &bwd_ptx, None)?;
@@ -5004,6 +5180,7 @@ impl FlashAttnBwdKernel {
             config,
             preprocess_ptx,
             bwd_ptx,
+            zero_dq_kernel,
             preprocess_kernel,
             bwd_kernel,
             smem_bytes,
@@ -5035,6 +5212,18 @@ impl FlashAttnBwdKernel {
     #[inline]
     pub fn preprocess_jit_stats(&self) -> &JitStats {
         self.preprocess_kernel.jit_stats()
+    }
+
+    /// JIT statistics for the strided `zero_dq` helper kernel.
+    #[inline]
+    pub fn zero_dq_jit_stats(&self) -> &JitStats {
+        self.zero_dq_kernel.jit_stats()
+    }
+
+    /// Theoretical SM occupancy for the strided `zero_dq` helper kernel.
+    #[inline]
+    pub fn zero_dq_occupancy(&self) -> Option<OccupancyInfo> {
+        self.zero_dq_kernel.occupancy()
     }
 
     #[inline]
@@ -5133,8 +5322,32 @@ impl FlashAttnBwdKernel {
         check_align16("dk", p_dk)?;
         check_align16("dv", p_dv)?;
 
-        // 0. Zero dQ before atomic accumulation
-        arena.memset_zero_async(args.dq, stream)?;
+        // 0. Zero dQ before atomic accumulation.
+        // When dQ is strided inside a wider buffer (e.g., packed [dQ | dK | dV]), zero ONLY the
+        // dQ columns per token row so dK/dV (overwritten non-atomically) and any gap bytes are
+        // never needlessly written.
+        let d_q_elems = args
+            .num_q_heads
+            .checked_mul(self.config.head_dim)
+            .ok_or_else(|| CodegenError::InvalidLaunch("FlashAttention D_q overflow".into()))?;
+        let d_q_bytes = d_q_elems
+            .checked_mul(4)
+            .ok_or_else(|| CodegenError::InvalidLaunch("FlashAttention D_q bytes overflow".into()))?;
+        if q_rstride_bytes > d_q_bytes {
+            let num_tokens = args.batch.checked_mul(args.seq_len).ok_or_else(|| {
+                CodegenError::InvalidLaunch("FlashAttention num_tokens overflow".into())
+            })?;
+            self.zero_dq_kernel.launch(
+                arena,
+                stream,
+                args.dq,
+                num_tokens,
+                d_q_elems,
+                q_rstride_bytes,
+            )?;
+        } else {
+            arena.memset_zero_async(args.dq, stream)?;
+        }
 
         // 1. Launch preprocess_d
         let mut num_q_heads = args.num_q_heads;
@@ -5712,6 +5925,22 @@ mod tests {
 
                             let bwd = FlashAttnBwdKernel::compile(&ctx, cfg)
                                 .unwrap_or_else(|e| panic!("bwd compile {cfg:?} failed: {e}"));
+                            assert_zero_spills(
+                                ZERO_STRIDED_DQ_NAME,
+                                bwd.zero_dq_jit_stats(),
+                                0,
+                            );
+                            let zdq_regs = bwd.zero_dq_jit_stats().registers.expect("zero_dq regs");
+                            let zdq_occ = bwd.zero_dq_occupancy().expect("zero_dq occ");
+                            assert!(
+                                zdq_regs <= 16,
+                                "zero_dq ({arch}) exceeded 16 regs: {zdq_regs}"
+                            );
+                            assert!(
+                                zdq_occ.percent() >= 99.9,
+                                "zero_dq ({arch}) occ below 100%: {:.1}%",
+                                zdq_occ.percent()
+                            );
                             assert_zero_spills(
                                 &cfg.bwd_preprocess_kernel_name(),
                                 bwd.preprocess_jit_stats(),
@@ -6653,6 +6882,205 @@ mod tests {
             assert_eq!(
                 dv_c, dv_p,
                 "case {ci}: packed dV must match contiguous bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_strided_dq_preserves_canaries_and_jit_budget() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let mut arena = VramArena::new(&ctx, 16 * 1024 * 1024).expect("arena");
+
+        // 1. Verify JIT budget on both sm_61 and sm_52: <= 16 regs, 0 SMEM, 0 spills, 0 stack, 100% occ
+        for arch in [TargetArch::Sm61, TargetArch::Sm52] {
+            let zdq = ZeroStridedDqKernel::compile(&ctx, arch).expect("compile zero_strided_dq");
+            assert_zero_spills("zero_strided_dq", zdq.jit_stats(), 0);
+            let regs = zdq.jit_stats().registers.expect("regs");
+            let occ = zdq.occupancy().expect("occ");
+            eprintln!(
+                "[JIT {arch}] zero_dq: regs={regs}, smem={} B, stack={}, spills={}/{}, occ={:.1}%",
+                zdq.jit_stats().smem_bytes.unwrap_or(0),
+                zdq.jit_stats().stack_frame_bytes.unwrap_or(0),
+                zdq.jit_stats().spill_stores_bytes.unwrap_or(0),
+                zdq.jit_stats().spill_loads_bytes.unwrap_or(0),
+                occ.percent()
+            );
+            assert!(regs <= 16, "zero_dq ({arch}) regs={regs} > 16");
+            assert!(
+                occ.percent() >= 99.9,
+                "zero_dq ({arch}) occ={:.1}% < 100%",
+                occ.percent()
+            );
+        }
+
+        // 2. Direct canary preservation test for BOTH v4-aligned and odd scalar fallback shapes
+        const CANARY: u8 = 0xA5;
+        const GUARD: usize = 256;
+        let zdq = ZeroStridedDqKernel::compile(&ctx, TargetArch::Sm61).unwrap();
+        let stream = ctx.compute_stream();
+
+        for &(num_tokens, row_elems, stride_elems) in &[
+            (17u32, 768u32, 2304u32), // exact 134M packed QKV (v4 path, 192 v4s)
+            (11u32, 1040u32, 2048u32), // multi-tile v4 path (260 v4s > 256)
+            (9u32, 131u32, 301u32),   // odd non-multiple-of-4 scalar fallback
+        ] {
+            let stride_bytes = stride_elems * 4;
+            let payload_bytes = (num_tokens as usize) * (stride_bytes as usize);
+            arena.reset();
+            let full = arena.alloc_aligned(GUARD + payload_bytes + GUARD).unwrap();
+            let inner = full.subslice(GUARD, payload_bytes).unwrap();
+            arena.memset_u8_async(full, CANARY, stream).unwrap();
+
+            zdq.launch(&arena, stream, inner, num_tokens, row_elems, stride_bytes)
+                .unwrap();
+
+            let mut host = vec![0u8; full.len];
+            unsafe {
+                arena.copy_dtoh_async(&mut host, full, stream).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            assert!(host[..GUARD].iter().all(|&b| b == CANARY), "leading guard corrupted");
+            assert!(
+                host[GUARD + payload_bytes..].iter().all(|&b| b == CANARY),
+                "trailing guard corrupted"
+            );
+            let row_bytes = (row_elems as usize) * 4;
+            let payload = &host[GUARD..GUARD + payload_bytes];
+            for r in 0..(num_tokens as usize) {
+                let r_off = r * (stride_bytes as usize);
+                assert!(
+                    payload[r_off..r_off + row_bytes].iter().all(|&b| b == 0),
+                    "row {r}: dQ region not zeroed (row_elems={row_elems}, stride={stride_elems})"
+                );
+                assert!(
+                    payload[r_off + row_bytes..r_off + stride_bytes as usize]
+                        .iter()
+                        .all(|&b| b == CANARY),
+                    "row {r}: dK/dV canary region corrupted (row_elems={row_elems}, stride={stride_elems})"
+                );
+            }
+        }
+
+        // 3. End-to-end FlashAttnBwdKernel::launch_with_strides preserves an explicit gap canary
+        //    between dQ and dK (proving memset_zero_async was NOT called on the whole strided buffer)
+        let cfg = FlashAttnConfig {
+            head_dim: 64,
+            causal: true,
+            apply_rope: true,
+            layout: FlashAttnLayout::Bnhd,
+            arch: TargetArch::Sm61,
+        };
+        let fwd = FlashAttnFwdKernel::compile(&ctx, cfg).unwrap();
+        let bwd = FlashAttnBwdKernel::compile(&ctx, cfg).unwrap();
+        let (batch, hq, hkv, seq_len) = (2u32, 4u32, 2u32, 37u32);
+        let tokens = (batch * seq_len) as usize;
+        let dq_dim = (hq * 64) as usize;
+        let dkv_dim = (hkv * 64) as usize;
+        let gap_dim = 64usize; // 256B canary gap between dQ and dK in every token row
+        let row_dim = dq_dim + gap_dim + 2 * dkv_dim;
+        let row_bytes = row_dim * 4;
+
+        let q_h = det_f32(tokens * dq_dim, 91, 0.7);
+        let k_h = det_f32(tokens * dkv_dim, 92, 0.7);
+        let v_h = det_f32(tokens * dkv_dim, 93, 0.7);
+        let do_h = det_f32(tokens * dq_dim, 94, 0.7);
+        let mut qkv_h = vec![0.0f32; tokens * row_dim];
+        for t in 0..tokens {
+            let dst = &mut qkv_h[t * row_dim..(t + 1) * row_dim];
+            dst[..dq_dim].copy_from_slice(&q_h[t * dq_dim..(t + 1) * dq_dim]);
+            dst[dq_dim + gap_dim..dq_dim + gap_dim + dkv_dim]
+                .copy_from_slice(&k_h[t * dkv_dim..(t + 1) * dkv_dim]);
+            dst[dq_dim + gap_dim + dkv_dim..]
+                .copy_from_slice(&v_h[t * dkv_dim..(t + 1) * dkv_dim]);
+        }
+
+        arena.reset();
+        let qkv_dev = arena.alloc_aligned(tokens * row_bytes).unwrap();
+        let dqkv_dev = arena.alloc_aligned(tokens * row_bytes).unwrap();
+        let do_dev = arena.alloc_aligned(tokens * dq_dim * 4).unwrap();
+        let o_dev = arena.alloc_aligned(tokens * dq_dim * 4).unwrap();
+        let lse_bytes = flash_attn_lse_bytes(batch, hq, seq_len);
+        let lse_dev = arena.alloc_aligned(lse_bytes).unwrap();
+        let dvec_dev = arena.alloc_aligned(lse_bytes).unwrap();
+
+        arena.memset_u8_async(dqkv_dev, CANARY, stream).unwrap();
+        unsafe {
+            arena.copy_htod_async(qkv_dev, f32_as_bytes(&qkv_h), stream).unwrap();
+            arena.copy_htod_async(do_dev, f32_as_bytes(&do_h), stream).unwrap();
+        }
+        let strides = FlashAttnQkvStrides {
+            q_row_stride_elems: row_dim as u32,
+            k_row_stride_elems: row_dim as u32,
+            v_row_stride_elems: row_dim as u32,
+        };
+        let k_off = (dq_dim + gap_dim) * 4;
+        let v_off = (dq_dim + gap_dim + dkv_dim) * 4;
+        let q_v = qkv_dev;
+        let k_v = qkv_dev.subslice(k_off, qkv_dev.len - k_off).unwrap();
+        let v_v = qkv_dev.subslice(v_off, qkv_dev.len - v_off).unwrap();
+        let dq_v = dqkv_dev;
+        let dk_v = dqkv_dev.subslice(k_off, dqkv_dev.len - k_off).unwrap();
+        let dv_v = dqkv_dev.subslice(v_off, dqkv_dev.len - v_off).unwrap();
+        let scale = 1.0 / (64.0f32).sqrt();
+
+        fwd.launch_with_strides(
+            &arena,
+            stream,
+            &FlashAttnFwdLaunchArgs {
+                q: q_v,
+                k: k_v,
+                v: v_v,
+                o: o_dev,
+                lse: lse_dev,
+                batch,
+                num_q_heads: hq,
+                num_kv_heads: hkv,
+                seq_len,
+                scale,
+                rope_theta: 10_000.0,
+                pos_offset: 5,
+            },
+            Some(strides),
+        )
+        .unwrap();
+        bwd.launch_with_strides(
+            &arena,
+            stream,
+            &FlashAttnBwdLaunchArgs {
+                q: q_v,
+                k: k_v,
+                v: v_v,
+                o: o_dev,
+                d_o: do_dev,
+                lse: lse_dev,
+                d_vec: dvec_dev,
+                dq: dq_v,
+                dk: dk_v,
+                dv: dv_v,
+                batch,
+                num_q_heads: hq,
+                num_kv_heads: hkv,
+                seq_len,
+                scale,
+                rope_theta: 10_000.0,
+                pos_offset: 5,
+            },
+            Some(strides),
+        )
+        .unwrap();
+
+        let mut dqkv_out = vec![0u8; dqkv_dev.len];
+        unsafe {
+            arena.copy_dtoh_async(&mut dqkv_out, dqkv_dev, stream).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for t in 0..tokens {
+            let gap_start = t * row_bytes + dq_dim * 4;
+            let gap_end = gap_start + gap_dim * 4;
+            assert!(
+                dqkv_out[gap_start..gap_end].iter().all(|&b| b == CANARY),
+                "token {t}: canary gap between dQ and dK was overwritten (dQ zeroing leaked!)"
             );
         }
     }

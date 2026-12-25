@@ -33,10 +33,11 @@ pub use error::{CodegenError, Result};
 pub use executor::{CompiledGraph, CompiledKernelStat, FusedMemoryPlan, FusedMemoryPlanOptions};
 pub use flash_attention::{
     emit_flash_attn_bwd_preprocess_ptx, emit_flash_attn_bwd_ptx, emit_flash_attn_fwd_ptx,
-    flash_attn_bwd_cpu_ref, flash_attn_fwd_cpu_ref, flash_attn_lse_bytes,
-    flash_attn_packed_qkv_views, flash_attn_workspace_bytes, FlashAttnBwdKernel,
-    FlashAttnBwdLaunchArgs, FlashAttnConfig, FlashAttnFwdKernel, FlashAttnFwdLaunchArgs,
-    FlashAttnLayout, FlashAttnQkvStrides, FLASH_ATTN_THREADS,
+    emit_zero_strided_dq_ptx, flash_attn_bwd_cpu_ref, flash_attn_fwd_cpu_ref,
+    flash_attn_lse_bytes, flash_attn_packed_qkv_views, flash_attn_workspace_bytes,
+    FlashAttnBwdKernel, FlashAttnBwdLaunchArgs, FlashAttnConfig, FlashAttnFwdKernel,
+    FlashAttnFwdLaunchArgs, FlashAttnLayout, FlashAttnQkvStrides, ZeroStridedDqKernel,
+    FLASH_ATTN_THREADS,
 };
 pub use fusion::{
     fuse_graph, CrossEntropyStage, ElementwiseOutput, ExternalInput, FusedElementwiseStage,
@@ -65,10 +66,11 @@ pub use splitk::{emit_splitk_reduce_ptx, splitk_reduce_kernel_name, splitk_works
 pub use transformer::{
     emit_add_inplace_ptx, emit_embedding_bwd_ptx, emit_embedding_fwd_ptx,
     emit_residual_rmsnorm_fwd_inv_ptx, emit_rmsnorm_bwd_ptx, emit_rmsnorm_fwd_inv_ptx,
-    emit_sparse_ce_fwd_bwd_ptx, emit_swiglu_bwd_ptx, emit_swiglu_fwd_ptx, quantize_q4_host,
-    AddInplaceKernel, EmbeddingBwdKernel, EmbeddingFwdKernel, RematPolicy,
-    ResidualRmsNormFwdInvKernel, RmsNormBwdKernel, RmsNormFwdInvKernel,
-    SparseCrossEntropyFwdBwdKernel, StepProfile, SwiGluBwdKernel, SwiGluFwdKernel,
+    emit_sparse_ce_fwd_bwd_ptx, emit_swiglu_bwd_f16_ptx, emit_swiglu_bwd_ptx,
+    emit_swiglu_fwd_f16_ptx, emit_swiglu_fwd_ptx, quantize_q4_host, AddInplaceKernel,
+    EmbeddingBwdKernel, EmbeddingFwdKernel, RematPolicy, ResidualRmsNormFwdInvKernel,
+    RmsNormBwdKernel, RmsNormFwdInvKernel, SparseCrossEntropyFwdBwdKernel, StepProfile,
+    SwiGluBwdF16Kernel, SwiGluBwdKernel, SwiGluFwdF16Kernel, SwiGluFwdKernel,
     Transformer4BitConfig, Transformer4BitEngine, TransformerKernelStat, TransformerVramStats,
     TRANSFORMER_HELPER_THREADS,
 };

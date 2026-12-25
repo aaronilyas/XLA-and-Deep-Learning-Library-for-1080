@@ -58,6 +58,8 @@ const RESIDUAL_RMS_FWD_NAME: &str = "transformer_residual_rmsnorm_fwd_inv";
 const RMS_BWD_NAME: &str = "transformer_rmsnorm_bwd";
 const SWIGLU_FWD_NAME: &str = "transformer_swiglu_fwd";
 const SWIGLU_BWD_NAME: &str = "transformer_swiglu_bwd";
+const SWIGLU_FWD_F16_NAME: &str = "transformer_swiglu_fwd_f16";
+const SWIGLU_BWD_F16_NAME: &str = "transformer_swiglu_bwd_f16";
 const ADD_INPLACE_NAME: &str = "transformer_add_inplace";
 const SPARSE_CE_NAME: &str = "transformer_sparse_ce_fwd_bwd";
 
@@ -2162,6 +2164,528 @@ impl SwiGluBwdKernel {
 }
 
 // ============================================================================
+// 6b. SwiGluFwdF16Kernel & SwiGluBwdF16Kernel (Fused F16 `gate_up [T, 2*F]`)
+// ============================================================================
+
+/// Emit PTX for [`SwiGluFwdF16Kernel`] reading IEEE 754 `F16` interleaved-row
+/// `gate_up [T, 2*F]` (`gate = [0..F)`, `up = [F..2*F)`) and writing FP32 `out [T, F]`:
+/// `out[t, c] = (gate[t, c] / (1 + exp(-gate[t, c]))) * up[t, c]`.
+///
+/// Fast vectorized path (`F % 4 == 0`, 256 threads/CTA, row grid-stride) loads 4 F16 elements
+/// (8 B/thread = 256 B/warp, 100% coalesced) via `ld.global.nc.v2.u32`, unpacks with
+/// `mov.b32 {%h0, %h1}, %r` + `cvt.f32.f16`, computes SiLU in FP32 (`ex2.approx.f32` +
+/// `rcp.approx.f32`), and stores via `st.global.v4.f32`. Scalar fallback handles arbitrary `F`.
+/// Targets `<= 32` regs, `0 B` SMEM, `100%` occupancy, `0` spills / `0` stack on `sm_61` & `sm_52`.
+pub fn emit_swiglu_fwd_f16_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(3072);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {SWIGLU_FWD_F16_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_gate_up,").unwrap();
+    writeln!(out, "    .param .u64 p_out,").unwrap();
+    writeln!(out, "    .param .u32 p_num_tokens,").unwrap();
+    writeln!(out, "    .param .u32 p_d_ffn,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_c, %r_row, %r_t, %r_step, %r_h, %r_v4, %r_p0, %r_p1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .b16 %h0, %h1;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_g, %rd_u, %rd_dst, %rd_hb2, %rd_step4, %rd_off;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %fg0, %fg1, %fg2, %fg3, %fu0, %fu1, %fu2, %fu3, %ft;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .pred %p0;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %ctaid.y;").unwrap();
+    writeln!(out, "    mov.u32 %r_row, %tid.x;").unwrap();
+    writeln!(
+        out,
+        "    mad.lo.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS}, %r_row;"
+    )
+    .unwrap();
+    writeln!(out, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_step, %nctaid.x;").unwrap();
+
+    writeln!(out, "    ld.param.u32 %r_t, [p_num_tokens];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_h, [p_d_ffn];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    // ---- Fast Vectorized Path (F % 4 == 0, 8 B/thread F16 load -> 16 B/thread F32 store) ----
+    writeln!(out, "    shr.u32 %r_v4, %r_h, 2;").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_v4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+
+    // Row stride for BOTH F16 gate_up (2*F*2 = 4*F B) and F32 out (F*4 = 4*F B) is 4*F B!
+    writeln!(out, "    mul.wide.u32 %rd_hb2, %r_h, 2;").unwrap();
+    writeln!(out, "    shl.b64 %rd_off, %rd_hb2, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_g, %r_row;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_step4, %r_step;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_step4, %rd_step4, %rd_off;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_dst, [p_out];").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_off;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_off, [p_gate_up];").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_off, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_g, %rd_hb2;").unwrap();
+
+    writeln!(out, "LOOP_V4:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_row, %r_t;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_g];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg3, %h1;").unwrap();
+    // Issue up load before SiLU SFU math to hide latency while reusing %r_p0/%r_p1
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_u];").unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %ft, %fg{i}, 0fBFB8AA3B;").unwrap();
+        writeln!(out, "    ex2.approx.f32 %ft, %ft;").unwrap();
+        writeln!(out, "    add.rn.f32 %ft, %ft, 0f3F800000;").unwrap();
+        writeln!(out, "    rcp.approx.f32 %ft, %ft;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %ft;").unwrap();
+    }
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu3, %h1;").unwrap();
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %fu{i};").unwrap();
+    }
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_dst], {{%fg0, %fg1, %fg2, %fg3}};"
+    )
+    .unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_u, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_step4;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_step;").unwrap();
+    writeln!(out, "    bra LOOP_V4;").unwrap();
+
+    // ---- Scalar Tail Fallback Path (F % 4 != 0 or unaligned) ----
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_h;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+
+    writeln!(out, "    mul.wide.u32 %rd_hb2, %r_h, 2;").unwrap();
+    writeln!(out, "    shl.b64 %rd_off, %rd_hb2, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_g, %r_row;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_step4, %r_step;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_step4, %rd_step4, %rd_off;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_dst, [p_out];").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_off;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_off, [p_gate_up];").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_off, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_g, %rd_hb2;").unwrap();
+
+    writeln!(out, "LOOP_SCALAR:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_row, %r_t;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h0, [%rd_g];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg0, %h0;").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h1, [%rd_u];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu0, %h1;").unwrap();
+    writeln!(out, "    mul.rn.f32 %ft, %fg0, 0fBFB8AA3B;").unwrap();
+    writeln!(out, "    ex2.approx.f32 %ft, %ft;").unwrap();
+    writeln!(out, "    add.rn.f32 %ft, %ft, 0f3F800000;").unwrap();
+    writeln!(out, "    rcp.approx.f32 %ft, %ft;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fg0, %fg0, %ft;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fg0, %fg0, %fu0;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_dst], %fg0;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_u, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_step4;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_step;").unwrap();
+    writeln!(out, "    bra LOOP_SCALAR;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled `SwiGluFwdF16Kernel` operating on F16 interleaved-row `gate_up [T, 2*F]` -> FP32 `out [T, F]`.
+#[derive(Debug, Clone)]
+pub struct SwiGluFwdF16Kernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+    sm_count: u32,
+}
+
+impl SwiGluFwdF16Kernel {
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_swiglu_fwd_f16_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(SWIGLU_FWD_F16_NAME)?;
+        let sm_count = ctx.props().sm_count.max(1) as u32;
+        Ok(Self {
+            kernel,
+            target,
+            sm_count,
+        })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(self.target, TRANSFORMER_HELPER_THREADS, self.jit_stats(), 0)
+    }
+
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        gate_up_f16: BufferSlice,
+        out_f32: BufferSlice,
+        num_tokens: u32,
+        d_ffn: u32,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_ffn == 0 {
+            return Ok(());
+        }
+        let mut p_gu = arena.device_ptr(gate_up_f16)?;
+        let mut p_o = arena.device_ptr(out_f32)?;
+        let mut t = num_tokens;
+        let mut h = d_ffn;
+        // F16 gate_up uses ld.global.nc.v2.u32 (8-byte aligned); FP32 out uses v4.f32 (16-byte aligned).
+        let mut use_v4: u32 =
+            u32::from(d_ffn.is_multiple_of(4) && (p_gu & 0x7) == 0 && (p_o & 0xF) == 0);
+        let work_per_row = if use_v4 != 0 { d_ffn / 4 } else { d_ffn };
+        let tiles_y = work_per_row.div_ceil(TRANSFORMER_HELPER_THREADS).max(1);
+        let grid_x = num_tokens.min(self.sm_count.saturating_mul(32)).max(1);
+
+        let mut params: [*mut c_void; 5] = [
+            &mut p_gu as *mut u64 as *mut c_void,
+            &mut p_o as *mut u64 as *mut c_void,
+            &mut t as *mut u32 as *mut c_void,
+            &mut h as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [grid_x, tiles_y, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Emit PTX for [`SwiGluBwdF16Kernel`]: single-pass fused FP32 `d_gate_up [T, 2*F]` backward
+/// directly from FP32 `d_out [T, F]` and IEEE 754 `F16` interleaved-row `gate_up [T, 2*F]`.
+///
+/// Targets `<= 32` regs, `0 B` SMEM, `100%` occupancy, `0` spills / `0` stack on `sm_61` & `sm_52`.
+pub fn emit_swiglu_bwd_f16_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(4096);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {SWIGLU_BWD_F16_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_dout,").unwrap();
+    writeln!(out, "    .param .u64 p_gate_up,").unwrap();
+    writeln!(out, "    .param .u64 p_d_gate_up,").unwrap();
+    writeln!(out, "    .param .u32 p_num_tokens,").unwrap();
+    writeln!(out, "    .param .u32 p_d_ffn,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_c, %r_row, %r_t, %r_step, %r_h, %r_v4, %r_p0, %r_p1;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .b16 %h0, %h1;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_do, %rd_g, %rd_dg, %rd_hb2, %rd_step4, %rd_tmp;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %fd0, %fd1, %fd2, %fd3, %fg0, %fg1, %fg2, %fg3, %fu0, %fu1, %fu2, %fu3, %fsig, %ft;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .pred %p0;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_c, %ctaid.y;").unwrap();
+    writeln!(out, "    mov.u32 %r_row, %tid.x;").unwrap();
+    writeln!(
+        out,
+        "    mad.lo.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS}, %r_row;"
+    )
+    .unwrap();
+    writeln!(out, "    mov.u32 %r_row, %ctaid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_step, %nctaid.x;").unwrap();
+
+    writeln!(out, "    ld.param.u32 %r_t, [p_num_tokens];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_h, [p_d_ffn];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    // ---- Fast Vectorized Path (F % 4 == 0) ----
+    writeln!(out, "    shr.u32 %r_v4, %r_h, 2;").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_v4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+
+    // Row stride for d_out (F*4) and F16 gate_up (2*F*2) is 4*F B; d_gate_up (2*F*4) is 8*F B.
+    writeln!(out, "    mul.wide.u32 %rd_hb2, %r_h, 2;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp, %rd_hb2, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_g, %r_row;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_g, %rd_g, %rd_tmp;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_step4, %r_step;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_step4, %rd_step4, %rd_tmp;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_do, [p_dout];").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_tmp;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_dg, [p_d_gate_up];").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_g;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_g;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_tmp;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_tmp, [p_gate_up];").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_tmp, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_c, 8;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_tmp;").unwrap();
+
+    writeln!(out, "LOOP_V4:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_row, %r_t;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_g];").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_do];"
+    )
+    .unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg3, %h1;").unwrap();
+
+    writeln!(out, "    add.u64 %rd_tmp, %rd_g, %rd_hb2;").unwrap();
+    writeln!(out, "    ld.global.nc.v2.u32 {{%r_p0, %r_p1}}, [%rd_tmp];").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu1, %h1;").unwrap();
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_p1;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu2, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu3, %h1;").unwrap();
+
+    for i in 0..4 {
+        writeln!(out, "    mul.rn.f32 %fsig, %fg{i}, 0fBFB8AA3B;").unwrap();
+        writeln!(out, "    ex2.approx.f32 %fsig, %fsig;").unwrap();
+        writeln!(out, "    add.rn.f32 %fsig, %fsig, 0f3F800000;").unwrap();
+        writeln!(out, "    rcp.approx.f32 %fsig, %fsig;").unwrap();
+        writeln!(out, "    sub.rn.f32 %ft, 0f3F800000, %fsig;").unwrap();
+        writeln!(out, "    fma.rn.f32 %ft, %fg{i}, %ft, 0f3F800000;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fu{i}, %fd{i}, %fu{i};").unwrap();
+        writeln!(out, "    mul.rn.f32 %fu{i}, %fu{i}, %fsig;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fu{i}, %fu{i}, %ft;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %fsig;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
+    }
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_dg], {{%fu0, %fu1, %fu2, %fu3}};"
+    )
+    .unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp, %rd_hb2, 1;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_dg, %rd_tmp;").unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_tmp], {{%fd0, %fd1, %fd2, %fd3}};"
+    )
+    .unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_step4;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_step;").unwrap();
+    writeln!(out, "    bra LOOP_V4;").unwrap();
+
+    // ---- Scalar Tail Fallback Path (F % 4 != 0 or unaligned) ----
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_h;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+
+    writeln!(out, "    mul.wide.u32 %rd_hb2, %r_h, 2;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp, %rd_hb2, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_g, %r_row;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_g, %rd_g, %rd_tmp;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_step4, %r_step;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_step4, %rd_step4, %rd_tmp;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_do, [p_dout];").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_tmp;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_dg, [p_d_gate_up];").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_g;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_g;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_tmp;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_tmp, [p_gate_up];").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_tmp, %rd_g;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp, %r_c, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_tmp;").unwrap();
+
+    writeln!(out, "LOOP_SCALAR:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_row, %r_t;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fd0, [%rd_do];").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h0, [%rd_g];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fg0, %h0;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_g, %rd_hb2;").unwrap();
+    writeln!(out, "    ld.global.nc.b16 %h1, [%rd_tmp];").unwrap();
+    writeln!(out, "    cvt.f32.f16 %fu0, %h1;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fsig, %fg0, 0fBFB8AA3B;").unwrap();
+    writeln!(out, "    ex2.approx.f32 %fsig, %fsig;").unwrap();
+    writeln!(out, "    add.rn.f32 %fsig, %fsig, 0f3F800000;").unwrap();
+    writeln!(out, "    rcp.approx.f32 %fsig, %fsig;").unwrap();
+    writeln!(out, "    sub.rn.f32 %ft, 0f3F800000, %fsig;").unwrap();
+    writeln!(out, "    fma.rn.f32 %ft, %fg0, %ft, 0f3F800000;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fu0, %fd0, %fu0;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fu0, %fu0, %fsig;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fu0, %fu0, %ft;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fg0, %fg0, %fsig;").unwrap();
+    writeln!(out, "    mul.rn.f32 %fd0, %fd0, %fg0;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_dg], %fu0;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp, %rd_hb2, 1;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp, %rd_dg, %rd_tmp;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_tmp], %fd0;").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_step4;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_step4;").unwrap();
+    writeln!(out, "    add.u32 %r_row, %r_row, %r_step;").unwrap();
+    writeln!(out, "    bra LOOP_SCALAR;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+/// Compiled `SwiGluBwdF16Kernel` operating on FP32 `d_out [T, F]` + F16 interleaved-row
+/// `gate_up [T, 2*F]` -> FP32 `d_gate_up [T, 2*F]`.
+#[derive(Debug, Clone)]
+pub struct SwiGluBwdF16Kernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+    sm_count: u32,
+}
+
+impl SwiGluBwdF16Kernel {
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_swiglu_bwd_f16_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(SWIGLU_BWD_F16_NAME)?;
+        let sm_count = ctx.props().sm_count.max(1) as u32;
+        Ok(Self {
+            kernel,
+            target,
+            sm_count,
+        })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(self.target, TRANSFORMER_HELPER_THREADS, self.jit_stats(), 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        d_out_f32: BufferSlice,
+        gate_up_f16: BufferSlice,
+        d_gate_up_f32: BufferSlice,
+        num_tokens: u32,
+        d_ffn: u32,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_ffn == 0 {
+            return Ok(());
+        }
+        let mut p_do = arena.device_ptr(d_out_f32)?;
+        let mut p_gu = arena.device_ptr(gate_up_f16)?;
+        let mut p_dgu = arena.device_ptr(d_gate_up_f32)?;
+        let mut t = num_tokens;
+        let mut h = d_ffn;
+        let mut use_v4: u32 = u32::from(
+            d_ffn.is_multiple_of(4) && (p_gu & 0x7) == 0 && ((p_do | p_dgu) & 0xF) == 0,
+        );
+        let work_per_row = if use_v4 != 0 { d_ffn / 4 } else { d_ffn };
+        let tiles_y = work_per_row.div_ceil(TRANSFORMER_HELPER_THREADS).max(1);
+        let grid_x = num_tokens.min(self.sm_count.saturating_mul(32)).max(1);
+
+        let mut params: [*mut c_void; 6] = [
+            &mut p_do as *mut u64 as *mut c_void,
+            &mut p_gu as *mut u64 as *mut c_void,
+            &mut p_dgu as *mut u64 as *mut c_void,
+            &mut t as *mut u32 as *mut c_void,
+            &mut h as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [grid_x, tiles_y, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
 // 7. AddInplaceKernel
 // ============================================================================
 
@@ -2681,6 +3205,11 @@ pub struct Transformer4BitConfig {
     /// computed (strictly after pre-update weights are no longer needed for `dX`), using a
     /// phase-disjoint Region 3 transient scratchpad overlay.
     pub streaming_optimizer: bool,
+    /// When `true`, fuses `EpilogueKind::CastF16` into the `gate_up` projection GEMM and stores
+    /// saved `gate_up [T, 2*F]` activations in IEEE 754 `F16` (2 B/elem instead of 4 B/elem),
+    /// halving `gate_up` VRAM in both Region 2 and Region 3 `ckpt_work` while computing SwiGLU
+    /// forward/backward in FP32 via [`SwiGluFwdF16Kernel`] / [`SwiGluBwdF16Kernel`].
+    pub f16_gate_up: bool,
     pub lm_head_chunk_tokens: usize,
     pub num_slots: usize,
     pub arch: TargetArch,
@@ -2711,6 +3240,7 @@ impl Transformer4BitConfig {
             checkpoint_layers,
             remat_policy: None,
             streaming_optimizer: false,
+            f16_gate_up: true,
             lm_head_chunk_tokens: 2048,
             num_slots: 1,
             arch,
@@ -2738,6 +3268,13 @@ impl Transformer4BitConfig {
     #[inline]
     pub const fn with_streaming_optimizer(mut self, enabled: bool) -> Self {
         self.streaming_optimizer = enabled;
+        self
+    }
+
+    /// Enables or disables fused F16 compression for saved `gate_up` activations.
+    #[inline]
+    pub const fn with_f16_gate_up(mut self, enabled: bool) -> Self {
+        self.f16_gate_up = enabled;
         self
     }
 
@@ -3013,7 +3550,8 @@ impl LayerWorkOffsets {
         let td = t * cfg.d_model * 4;
         let tqkv = t * cfg.d_qkv() * 4;
         let tf = t * cfg.d_ffn * 4;
-        let t2f = t * (2 * cfg.d_ffn) * 4;
+        let gate_up_elem_bytes = if cfg.f16_gate_up { 2 } else { 4 };
+        let t2f = t * (2 * cfg.d_ffn) * gate_up_elem_bytes;
         let t_f32 = t * 4;
         let lse_b = flash_attn_lse_bytes(
             cfg.batch_size as u32,
@@ -3280,15 +3818,31 @@ fn resolve_activation_plan(
     let cfg_chunk = cfg.lm_head_chunk_tokens.min(t).max(1);
     match cfg.requested_remat_policy() {
         RematPolicy::AutoBudget { budget_bytes } => {
+            // Keep AutoBudget LM-head chunks inside Q4 Stream-K (`m_tiles * n_tiles <= 256`) so
+            // deep-K LM Head Bwd dX (`[chunk_t, V] @ [V, D]`) never falls back to plain DP with
+            // wave-tail loss and L2 thrashing over huge logits buffers.
+            let lm_dx_n_tiles = cfg.d_model.div_ceil(128).max(1);
+            let max_streamk_chunk = ((256 / lm_dx_n_tiles).max(1) * 128).min(t);
+            let best_chunk = if t <= max_streamk_chunk {
+                t
+            } else {
+                let pow2 = 1usize << (usize::BITS - 1 - max_streamk_chunk.leading_zeros());
+                if pow2 >= cfg_chunk && t.is_multiple_of(pow2) {
+                    pow2
+                } else {
+                    max_streamk_chunk.max(cfg_chunk)
+                }
+            };
+
             let mut candidates: Vec<(RematPolicy, usize)> = Vec::new();
-            // 1. Zero recompute (None) with full T LM-head, then configured chunk
-            if t > cfg_chunk {
-                candidates.push((RematPolicy::None, t));
+            // 1. Zero recompute (None) with Stream-K-optimal LM-head chunk, then configured chunk
+            if best_chunk > cfg_chunk {
+                candidates.push((RematPolicy::None, best_chunk));
             }
             candidates.push((RematPolicy::None, cfg_chunk));
-            // 2. CheapRemat (zero GEMM/Attn recompute) with full T LM-head, then configured chunk
-            if t > cfg_chunk {
-                candidates.push((RematPolicy::CheapRemat, t));
+            // 2. CheapRemat (zero GEMM/Attn recompute) with Stream-K-optimal chunk, then configured chunk
+            if best_chunk > cfg_chunk {
+                candidates.push((RematPolicy::CheapRemat, best_chunk));
             }
             candidates.push((RematPolicy::CheapRemat, cfg_chunk));
             // 3. Selective EveryK(2..=n_layers)
@@ -3481,6 +4035,7 @@ pub struct Transformer4BitEngine {
 
     // Compiled kernels
     gemm_q4_nt: GemmQ4Kernel,
+    gemm_q4_nt_f16: Option<GemmQ4Kernel>,
     gemm_q4_nn: GemmQ4Kernel,
     gemm_f32_tn: GemmF32Kernel,
     flash_fwd: FlashAttnFwdKernel,
@@ -3494,6 +4049,8 @@ pub struct Transformer4BitEngine {
     rmsnorm_bwd: RmsNormBwdKernel,
     swiglu_fwd: SwiGluFwdKernel,
     swiglu_bwd: SwiGluBwdKernel,
+    swiglu_fwd_f16: Option<SwiGluFwdF16Kernel>,
+    swiglu_bwd_f16: Option<SwiGluBwdF16Kernel>,
     add_inplace: AddInplaceKernel,
     sparse_ce: SparseCrossEntropyFwdBwdKernel,
 }
@@ -3509,6 +4066,19 @@ impl Transformer4BitEngine {
             ctx,
             GemmQ4Config::baseline(cfg.q4_group_size as u32, true, EpilogueKind::None, cfg.arch),
         )?;
+        let gemm_q4_nt_f16 = if cfg.f16_gate_up {
+            Some(GemmQ4Kernel::compile(
+                ctx,
+                GemmQ4Config::baseline(
+                    cfg.q4_group_size as u32,
+                    true,
+                    EpilogueKind::CastF16,
+                    cfg.arch,
+                ),
+            )?)
+        } else {
+            None
+        };
         let gemm_q4_nn = GemmQ4Kernel::compile(
             ctx,
             GemmQ4Config::baseline(
@@ -3546,6 +4116,14 @@ impl Transformer4BitEngine {
         let rmsnorm_bwd = RmsNormBwdKernel::compile(ctx, cfg.arch)?;
         let swiglu_fwd = SwiGluFwdKernel::compile(ctx, cfg.arch)?;
         let swiglu_bwd = SwiGluBwdKernel::compile(ctx, cfg.arch)?;
+        let (swiglu_fwd_f16, swiglu_bwd_f16) = if cfg.f16_gate_up {
+            (
+                Some(SwiGluFwdF16Kernel::compile(ctx, cfg.arch)?),
+                Some(SwiGluBwdF16Kernel::compile(ctx, cfg.arch)?),
+            )
+        } else {
+            (None, None)
+        };
         let add_inplace = AddInplaceKernel::compile(ctx, cfg.arch)?;
         let sparse_ce = SparseCrossEntropyFwdBwdKernel::compile(ctx, cfg.arch)?;
 
@@ -3748,6 +4326,7 @@ impl Transformer4BitEngine {
             slot_offsets,
             tmp,
             gemm_q4_nt,
+            gemm_q4_nt_f16,
             gemm_q4_nn,
             gemm_f32_tn,
             flash_fwd,
@@ -3761,6 +4340,8 @@ impl Transformer4BitEngine {
             rmsnorm_bwd,
             swiglu_fwd,
             swiglu_bwd,
+            swiglu_fwd_f16,
+            swiglu_bwd_f16,
             add_inplace,
             sparse_ce,
         };
@@ -3852,7 +4433,7 @@ impl Transformer4BitEngine {
 
     /// Returns JIT & occupancy resource statistics for all compiled kernels in this engine.
     pub fn jit_kernel_stats(&self) -> Vec<TransformerKernelStat> {
-        let mut stats = Vec::with_capacity(17);
+        let mut stats = Vec::with_capacity(21);
         let mut push = |name: &'static str,
                         jit_stats: &JitStats,
                         occupancy: Option<OccupancyInfo>,
@@ -3915,6 +4496,24 @@ impl Transformer4BitEngine {
             TRANSFORMER_HELPER_THREADS,
             0,
         );
+        if let Some(ref k) = self.swiglu_fwd_f16 {
+            push(
+                SWIGLU_FWD_F16_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                0,
+            );
+        }
+        if let Some(ref k) = self.swiglu_bwd_f16 {
+            push(
+                SWIGLU_BWD_F16_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                0,
+            );
+        }
         push(
             ADD_INPLACE_NAME,
             self.add_inplace.jit_stats(),
@@ -3935,6 +4534,13 @@ impl Transformer4BitEngine {
             self.flash_fwd.occupancy(),
             FLASH_ATTN_THREADS,
             self.flash_fwd.smem_bytes(),
+        );
+        push(
+            "flash_attn_zero_dq",
+            self.flash_bwd.zero_dq_jit_stats(),
+            self.flash_bwd.zero_dq_occupancy(),
+            FLASH_ATTN_THREADS,
+            0,
         );
         push(
             "flash_attn_bwd_pre",
@@ -3976,6 +4582,15 @@ impl Transformer4BitEngine {
             self.gemm_q4_nt.config().num_threads(),
             self.gemm_q4_nt.config().smem_bytes(),
         );
+        if let Some(ref k) = self.gemm_q4_nt_f16 {
+            push(
+                "gemm_q4_nt_f16",
+                k.jit_stats(),
+                k.occupancy(),
+                k.config().num_threads(),
+                k.config().smem_bytes(),
+            );
+        }
         push(
             "gemm_q4_nn",
             self.gemm_q4_nn.jit_stats(),
@@ -4156,28 +4771,26 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
 
-            // 5. Fused Gate+Up projection (single wide Q4 NT GEMM -> [T, 2*F])
-            self.gemm_q4_nt.launch(
-                a,
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    x_norm2,
-                    lp.w_gate_up.w,
-                    work.gate_up,
-                    None,
-                    t,
-                    two_f,
-                    d,
-                ),
-            )?;
+            // 5. Fused Gate+Up projection (single wide Q4 NT GEMM -> [T, 2*F] FP32 or F16)
+            let gate_up_args =
+                GemmQ4LaunchArgs::gemm_2d(x_norm2, lp.w_gate_up.w, work.gate_up, None, t, two_f, d);
+            if let Some(ref gemm_f16) = self.gemm_q4_nt_f16 {
+                gemm_f16.launch(a, stream, &gate_up_args)?;
+            } else {
+                self.gemm_q4_nt.launch(a, stream, &gate_up_args)?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::FwdGemm)?;
             }
 
             // 6. Fused SwiGLU Forward on interleaved-row [T, 2*F] -> [T, F]
             let swiglu_dst = work.swiglu.unwrap_or(self.tmp.swiglu);
-            self.swiglu_fwd
-                .launch(a, stream, work.gate_up, swiglu_dst, t, f)?;
+            if let Some(ref swi_f16) = self.swiglu_fwd_f16 {
+                swi_f16.launch(a, stream, work.gate_up, swiglu_dst, t, f)?;
+            } else {
+                self.swiglu_fwd
+                    .launch(a, stream, work.gate_up, swiglu_dst, t, f)?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
@@ -4328,27 +4941,32 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
 
-        // 6. Fused Gate+Up projection
-        self.gemm_q4_nt.launch(
-            a,
-            stream,
-            &GemmQ4LaunchArgs::gemm_2d(
-                self.tmp.x_norm,
-                lp.w_gate_up.w,
-                work.gate_up,
-                None,
-                t,
-                two_f,
-                d,
-            ),
-        )?;
+        // 6. Fused Gate+Up projection (FP32 or F16)
+        let gate_up_args = GemmQ4LaunchArgs::gemm_2d(
+            self.tmp.x_norm,
+            lp.w_gate_up.w,
+            work.gate_up,
+            None,
+            t,
+            two_f,
+            d,
+        );
+        if let Some(ref gemm_f16) = self.gemm_q4_nt_f16 {
+            gemm_f16.launch(a, stream, &gate_up_args)?;
+        } else {
+            self.gemm_q4_nt.launch(a, stream, &gate_up_args)?;
+        }
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
         // 7. Fused SwiGLU Forward -> tmp.swiglu
-        self.swiglu_fwd
-            .launch(a, stream, work.gate_up, self.tmp.swiglu, t, f)?;
+        if let Some(ref swi_f16) = self.swiglu_fwd_f16 {
+            swi_f16.launch(a, stream, work.gate_up, self.tmp.swiglu, t, f)?;
+        } else {
+            self.swiglu_fwd
+                .launch(a, stream, work.gate_up, self.tmp.swiglu, t, f)?;
+        }
         if let Some(p) = prof {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
@@ -4773,14 +5391,18 @@ impl Transformer4BitEngine {
                 (sw, xn2)
             } else {
                 // RematPolicy::CheapRemat / saved layer in EveryK: recompute only cheap 1-pass ops
-                self.swiglu_fwd.launch(
-                    a,
-                    stream,
-                    work.gate_up,
-                    self.tmp.swiglu,
-                    t_u32,
-                    f_u32,
-                )?;
+                if let Some(ref swi_f16) = self.swiglu_fwd_f16 {
+                    swi_f16.launch(a, stream, work.gate_up, self.tmp.swiglu, t_u32, f_u32)?;
+                } else {
+                    self.swiglu_fwd.launch(
+                        a,
+                        stream,
+                        work.gate_up,
+                        self.tmp.swiglu,
+                        t_u32,
+                        f_u32,
+                    )?;
+                }
                 self.rmsnorm_fwd.launch(
                     a,
                     stream,
@@ -4842,16 +5464,28 @@ impl Transformer4BitEngine {
                 }
             }
 
-            // Fused SwiGLU Backward -> tmp.d_gate_up [T, 2*F]
-            self.swiglu_bwd.launch(
-                a,
-                stream,
-                self.tmp.swiglu,
-                work.gate_up,
-                self.tmp.d_gate_up,
-                t_u32,
-                f_u32,
-            )?;
+            // Fused SwiGLU Backward -> tmp.d_gate_up [T, 2*F] (FP32)
+            if let Some(ref swi_bwd_f16) = self.swiglu_bwd_f16 {
+                swi_bwd_f16.launch(
+                    a,
+                    stream,
+                    self.tmp.swiglu,
+                    work.gate_up,
+                    self.tmp.d_gate_up,
+                    t_u32,
+                    f_u32,
+                )?;
+            } else {
+                self.swiglu_bwd.launch(
+                    a,
+                    stream,
+                    self.tmp.swiglu,
+                    work.gate_up,
+                    self.tmp.d_gate_up,
+                    t_u32,
+                    f_u32,
+                )?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
@@ -5337,6 +5971,7 @@ mod tests {
             checkpoint_layers,
             remat_policy: None,
             streaming_optimizer: false,
+            f16_gate_up: false,
             lm_head_chunk_tokens: 32,
             num_slots: 1,
             arch: TargetArch::Sm61,
@@ -5380,10 +6015,12 @@ mod tests {
             let k_rms_b = RmsNormBwdKernel::compile(&ctx, arch).expect("rms_bwd");
             let k_swi_f = SwiGluFwdKernel::compile(&ctx, arch).expect("swiglu_fwd");
             let k_swi_b = SwiGluBwdKernel::compile(&ctx, arch).expect("swiglu_bwd");
+            let k_swi_f16 = SwiGluFwdF16Kernel::compile(&ctx, arch).expect("swiglu_fwd_f16");
+            let k_swi_b16 = SwiGluBwdF16Kernel::compile(&ctx, arch).expect("swiglu_bwd_f16");
             let k_add = AddInplaceKernel::compile(&ctx, arch).expect("add_inplace");
             let k_ce = SparseCrossEntropyFwdBwdKernel::compile(&ctx, arch).expect("sparse_ce");
 
-            let entries: [(&str, &JitStats, Option<OccupancyInfo>); 9] = [
+            let entries: [(&str, &JitStats, Option<OccupancyInfo>); 11] = [
                 ("emb_fwd", k_emb_f.jit_stats(), k_emb_f.occupancy()),
                 ("emb_bwd", k_emb_b.jit_stats(), k_emb_b.occupancy()),
                 ("rms_fwd", k_rms_f.jit_stats(), k_rms_f.occupancy()),
@@ -5391,6 +6028,8 @@ mod tests {
                 ("rms_bwd", k_rms_b.jit_stats(), k_rms_b.occupancy()),
                 ("swiglu_fwd", k_swi_f.jit_stats(), k_swi_f.occupancy()),
                 ("swiglu_bwd", k_swi_b.jit_stats(), k_swi_b.occupancy()),
+                ("swiglu_f16_f", k_swi_f16.jit_stats(), k_swi_f16.occupancy()),
+                ("swiglu_f16_b", k_swi_b16.jit_stats(), k_swi_b16.occupancy()),
                 ("add_inplace", k_add.jit_stats(), k_add.occupancy()),
                 ("sparse_ce", k_ce.jit_stats(), k_ce.occupancy()),
             ];
@@ -6545,6 +7184,304 @@ mod tests {
             matches!(plan.policy, RematPolicy::None | RematPolicy::CheapRemat),
             "expected zero GEMM/Attn recompute for 134M B16 N512 AutoBudget 6.8 GiB, got {:?}",
             plan.policy
+        );
+    }
+
+    #[test]
+    fn swiglu_f16_interleaved_fwd_bwd_matches_cpu_ref() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("arena");
+
+        // Verify JIT stats on both sm_61 & sm_52 for SwiGluFwdF16, SwiGluBwdF16, and gemm_q4_nt_f16
+        for arch in [TargetArch::Sm61, TargetArch::Sm52] {
+            let fwd = SwiGluFwdF16Kernel::compile(&ctx, arch).expect("swiglu_fwd_f16");
+            let bwd = SwiGluBwdF16Kernel::compile(&ctx, arch).expect("swiglu_bwd_f16");
+            let gemm_f16 = GemmQ4Kernel::compile(
+                &ctx,
+                GemmQ4Config::baseline(32, true, EpilogueKind::CastF16, arch),
+            )
+            .expect("gemm_q4_nt_f16");
+
+            for (name, st, occ, reg_cap, min_occ) in [
+                ("swiglu_fwd_f16", fwd.jit_stats(), fwd.occupancy(), 32u32, 99.9f64),
+                ("swiglu_bwd_f16", bwd.jit_stats(), bwd.occupancy(), 32u32, 99.9f64),
+                ("gemm_q4_nt_f16", gemm_f16.jit_stats(), gemm_f16.occupancy(), 128u32, 25.0f64),
+            ] {
+                let regs = st.registers.expect("regs");
+                let stack = st.stack_frame_bytes.unwrap_or(0);
+                let spills =
+                    st.spill_stores_bytes.unwrap_or(0) + st.spill_loads_bytes.unwrap_or(0);
+                let occ_pct = occ.map(|o| o.percent()).unwrap_or(0.0);
+                eprintln!(
+                    "[JIT {arch}] {name:<15}: regs={regs:3}, smem={:5} B, stack={stack}, spills={spills}, occ={occ_pct:.1}%",
+                    st.smem_bytes.unwrap_or(0)
+                );
+                assert_eq!(stack, 0, "{name} ({arch}) non-zero stack: {stack}");
+                assert_eq!(spills, 0, "{name} ({arch}) non-zero spills: {spills}");
+                assert!(regs <= reg_cap, "{name} ({arch}) regs={regs} > {reg_cap}");
+                assert!(
+                    occ_pct >= min_occ,
+                    "{name} ({arch}) occ={occ_pct:.1}% < {min_occ:.1}%"
+                );
+            }
+        }
+
+        let fwd = SwiGluFwdF16Kernel::compile(&ctx, TargetArch::Sm61).expect("swiglu_fwd_f16");
+        let bwd = SwiGluBwdF16Kernel::compile(&ctx, TargetArch::Sm61).expect("swiglu_bwd_f16");
+
+        // Cover large v4-aligned F=2048 (multi-tile + multi-row grid-stride T=700),
+        // non-multiple-of-8 v4 F=12, even non-multiple-of-4 F=130, and odd F=131.
+        for &(t, h) in &[
+            (700usize, 2048usize),
+            (17usize, 2048usize),
+            (19usize, 12usize),
+            (11usize, 130usize),
+            (13usize, 131usize),
+        ] {
+            let mut rng = SplitMix64::new(0xF16F_16F1_6000_0001 ^ ((t * h) as u64));
+            let gate_up_f32 = rng.fill_vec(t * 2 * h, 2.5);
+            let d_out = rng.fill_vec(t * h, 1.5);
+
+            // Convert gate_up to exact IEEE 754 F16 bytes and decode back to exact F16 values for CPU ref
+            let mut gate_up_f16_bytes = Vec::with_capacity(gate_up_f32.len() * 2);
+            let mut gate_up_exact = Vec::with_capacity(gate_up_f32.len());
+            for &v in &gate_up_f32 {
+                let bits = xla_cpu_ref::f32_to_f16(v);
+                gate_up_f16_bytes.extend_from_slice(&bits.to_le_bytes());
+                gate_up_exact.push(xla_cpu_ref::f16_to_f32(bits));
+            }
+
+            let mut out_ref = vec![0.0f32; t * h];
+            let mut d_gu_ref = vec![0.0f32; t * 2 * h];
+            for row in 0..t {
+                for c in 0..h {
+                    let g = gate_up_exact[row * 2 * h + c] as f64;
+                    let u = gate_up_exact[row * 2 * h + h + c] as f64;
+                    let dy = d_out[row * h + c] as f64;
+                    let sig = 1.0 / (1.0 + (-g).exp());
+                    let silu = g * sig;
+                    out_ref[row * h + c] = (silu * u) as f32;
+                    d_gu_ref[row * 2 * h + c] = (dy * u * sig * (1.0 + g * (1.0 - sig))) as f32;
+                    d_gu_ref[row * 2 * h + h + c] = (dy * silu) as f32;
+                }
+            }
+
+            arena.reset();
+            let gu_dev = arena.alloc_aligned(gate_up_f16_bytes.len()).unwrap();
+            let out_dev = arena.alloc_aligned(out_ref.len() * 4).unwrap();
+            let do_dev = arena.alloc_aligned(d_out.len() * 4).unwrap();
+            let dgu_dev = arena.alloc_aligned(d_gu_ref.len() * 4).unwrap();
+            let s = ctx.compute_stream();
+            write_bytes_slice(&arena, s, gu_dev, &gate_up_f16_bytes);
+            write_f32_slice(&arena, s, do_dev, &d_out);
+
+            fwd.launch(&arena, s, gu_dev, out_dev, t as u32, h as u32)
+                .unwrap();
+            bwd.launch(&arena, s, do_dev, gu_dev, dgu_dev, t as u32, h as u32)
+                .unwrap();
+
+            let out_gpu = read_f32_slice(&arena, s, out_dev);
+            let dgu_gpu = read_f32_slice(&arena, s, dgu_dev);
+            let fwd_err = out_gpu
+                .iter()
+                .zip(out_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let bwd_err = dgu_gpu
+                .iter()
+                .zip(d_gu_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                fwd_err < 1e-5,
+                "SwiGLU F16 fwd mismatch (T={t}, H={h}): max_err={fwd_err}"
+            );
+            assert!(
+                bwd_err < 1e-5,
+                "SwiGLU F16 bwd mismatch (T={t}, H={h}): max_err={bwd_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn f16_gate_up_end_to_end_accuracy_vram_and_streaming_parity() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let stream = ctx.compute_stream();
+        let (tokens, targets) = make_structured_batch(2, 32, 64);
+
+        // 1. Accuracy & R2/R3 VRAM reduction: f16_gate_up=true vs f16_gate_up=false across None, CheapRemat, Full
+        for policy in [RematPolicy::None, RematPolicy::CheapRemat, RematPolicy::Full] {
+            let cfg_fp32 = tiny_cfg_with_policy(policy).with_f16_gate_up(false);
+            let cfg_f16 = tiny_cfg_with_policy(policy).with_f16_gate_up(true);
+            let mut eng_fp32 = Transformer4BitEngine::new(&ctx, cfg_fp32).expect("fp32 eng");
+            let mut eng_f16 = Transformer4BitEngine::new(&ctx, cfg_f16).expect("f16 eng");
+
+            // Confirm active F16 kernels + zero_dq are reported in jit_kernel_stats()
+            let k_names: Vec<&str> = eng_f16.jit_kernel_stats().iter().map(|k| k.name).collect();
+            assert!(k_names.contains(&"gemm_q4_nt_f16"));
+            assert!(k_names.contains(&SWIGLU_FWD_F16_NAME));
+            assert!(k_names.contains(&SWIGLU_BWD_F16_NAME));
+            assert!(k_names.contains(&"flash_attn_zero_dq"));
+
+            // Verify VRAM savings on gate_up
+            let t = cfg_f16.num_tokens();
+            let two_f = 2 * cfg_f16.d_ffn;
+            let expected_per_layer_saving = t * two_f * 2;
+            match policy {
+                RematPolicy::None | RematPolicy::CheapRemat => {
+                    let r2_diff = eng_fp32.vram_stats().region2_saved_bytes
+                        - eng_f16.vram_stats().region2_saved_bytes;
+                    assert_eq!(
+                        r2_diff,
+                        cfg_f16.n_layers * expected_per_layer_saving,
+                        "{policy:?}: expected exact R2 gate_up halving"
+                    );
+                }
+                RematPolicy::Full => {
+                    assert_eq!(
+                        eng_f16.tmp.ckpt_work.unwrap().gate_up.len,
+                        t * two_f * 2,
+                        "Full ckpt: expected R3 ckpt_work.gate_up halved to F16"
+                    );
+                    assert_eq!(
+                        eng_fp32.tmp.ckpt_work.unwrap().gate_up.len,
+                        t * two_f * 4
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            let loss_fp32 = eng_fp32.forward_backward(&ctx, &tokens, &targets).unwrap();
+            let loss_f16 = eng_f16.forward_backward(&ctx, &tokens, &targets).unwrap();
+            let loss_delta = (loss_fp32 - loss_f16).abs();
+            assert!(
+                loss_delta < 1e-3,
+                "{policy:?}: f16_gate_up loss delta too large: fp32={loss_fp32} f16={loss_f16} delta={loss_delta}"
+            );
+
+            let check_grad_acc = |name: &str, a: BufferSlice, b: BufferSlice| -> (f64, f64) {
+                let ga = read_f32_slice(eng_fp32.arena.arena(), stream, a);
+                let gb = read_f32_slice(eng_f16.arena.arena(), stream, b);
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                let mut diff_sq = 0.0f64;
+                for (&x, &y) in ga.iter().zip(gb.iter()) {
+                    let xf = x as f64;
+                    let yf = y as f64;
+                    dot += xf * yf;
+                    na += xf * xf;
+                    nb += yf * yf;
+                    let d = xf - yf;
+                    diff_sq += d * d;
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                let rel_l2 = diff_sq.sqrt() / na.sqrt().max(1e-12);
+                assert!(
+                    cos > 0.9999 && rel_l2 < 5e-3,
+                    "{policy:?} {name}: grad accuracy too loose: cos={cos:.7} rel_l2={rel_l2:.5}"
+                );
+                (cos, rel_l2)
+            };
+
+            let mut min_cos = 1.0f64;
+            let mut max_rel = 0.0f64;
+            for (name, a, b) in [
+                ("w_emb", eng_fp32.w_emb.grad.unwrap(), eng_f16.w_emb.grad.unwrap()),
+                ("gamma_final", eng_fp32.gamma_final.grad.unwrap(), eng_f16.gamma_final.grad.unwrap()),
+                ("w_lm", eng_fp32.w_lm.grad.unwrap(), eng_f16.w_lm.grad.unwrap()),
+                ("l0.w_qkv", eng_fp32.layers[0].w_qkv.grad.unwrap(), eng_f16.layers[0].w_qkv.grad.unwrap()),
+                ("l0.w_gate_up", eng_fp32.layers[0].w_gate_up.grad.unwrap(), eng_f16.layers[0].w_gate_up.grad.unwrap()),
+                ("l0.w_down", eng_fp32.layers[0].w_down.grad.unwrap(), eng_f16.layers[0].w_down.grad.unwrap()),
+                ("l1.w_gate_up", eng_fp32.layers[1].w_gate_up.grad.unwrap(), eng_f16.layers[1].w_gate_up.grad.unwrap()),
+                ("l1.w_down", eng_fp32.layers[1].w_down.grad.unwrap(), eng_f16.layers[1].w_down.grad.unwrap()),
+            ] {
+                let (c, r) = check_grad_acc(name, a, b);
+                min_cos = min_cos.min(c);
+                max_rel = max_rel.max(r);
+            }
+            eprintln!(
+                "[F16 gate_up {policy:?}] loss_delta={loss_delta:.3e}, min_grad_cos={min_cos:.7}, max_rel_l2={max_rel:.3e}"
+            );
+        }
+
+        // 2. Streaming vs non-streaming parity with f16_gate_up=true:
+        //    - Step 1 loss and all pre-dQ-atomic Q4 weights (w_lm, l1.w_down, l1.w_gate_up, l1.w_o)
+        //      must be 100% bit-exact (proving zero R3 overlay aliasing & exact PRNG seeds).
+        //    - Over 5 steps, atomicAdd non-determinism in dQ/d_gamma/d_emb can occasionally cross
+        //      an F16 rounding tie or Q4 stochastic-rounding threshold (~1e-4 loss delta).
+        for policy in [RematPolicy::None, RematPolicy::CheapRemat, RematPolicy::Full] {
+            let base = tiny_cfg_with_policy(policy).with_f16_gate_up(true);
+            let mut eng_ref = Transformer4BitEngine::new(&ctx, base).unwrap();
+            let mut eng_str = Transformer4BitEngine::new(&ctx, base.with_streaming_optimizer(true)).unwrap();
+            let mut max_step_loss_diff = 0.0f32;
+            for step in 1..=5u32 {
+                let opt = AdamWParams {
+                    lr: 2e-3,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    eps: 1e-8,
+                    weight_decay: 0.01,
+                    step,
+                    grad_scale: 1.0,
+                    rng_seed: step.wrapping_mul(0x9E37_79B9),
+                };
+                let l_ref = eng_ref.train_step(&ctx, &tokens, &targets, opt).unwrap();
+                let l_str = eng_str.train_step(&ctx, &tokens, &targets, opt).unwrap();
+                let diff = (l_ref - l_str).abs();
+                max_step_loss_diff = max_step_loss_diff.max(diff);
+                if step == 1 {
+                    assert!(
+                        diff <= 1e-6,
+                        "f16_gate_up streaming parity {policy:?} step 1 loss mismatch: ref={l_ref} str={l_str} diff={diff:.3e}"
+                    );
+                    for (name, a, b) in [
+                        ("w_lm", eng_ref.w_lm.w, eng_str.w_lm.w),
+                        ("l1.w_down", eng_ref.layers[1].w_down.w, eng_str.layers[1].w_down.w),
+                        ("l1.w_gate_up", eng_ref.layers[1].w_gate_up.w, eng_str.layers[1].w_gate_up.w),
+                        ("l1.w_o", eng_ref.layers[1].w_o.w, eng_str.layers[1].w_o.w),
+                    ] {
+                        let ba = read_bytes_slice(eng_ref.arena.arena(), stream, a);
+                        let bb = read_bytes_slice(eng_str.arena.arena(), stream, b);
+                        assert_eq!(
+                            ba, bb,
+                            "f16_gate_up streaming parity {policy:?} step 1 {name} must be 100% bit-exact"
+                        );
+                    }
+                } else {
+                    assert!(
+                        diff <= 1e-3,
+                        "f16_gate_up streaming parity {policy:?} step {step}: ref={l_ref} str={l_str} diff={diff:.3e}"
+                    );
+                }
+            }
+            eprintln!(
+                "[F16 gate_up Streaming {policy:?}] step1_bit_exact=OK, 5-step max_loss_diff={max_step_loss_diff:.3e}"
+            );
+        }
+
+        // 3. Verify 134M B16_N512 AutoBudget 6.8 GiB selects RematPolicy::None with f16_gate_up=true
+        //    and saves 768 MiB in Region 2 vs f16_gate_up=false.
+        let cfg_b16_f16 = Transformer4BitConfig::preset_100m_with_policy(
+            16,
+            512,
+            RematPolicy::AutoBudget {
+                budget_bytes: (68usize * 1024 * 1024 * 1024) / 10,
+            },
+            TargetArch::Sm61,
+        )
+        .with_streaming_optimizer(true);
+        assert!(cfg_b16_f16.f16_gate_up, "preset_100m must default f16_gate_up=true");
+        let plan_f16 = ActivationPlan::build(&cfg_b16_f16, RematPolicy::None, 2048);
+        let plan_fp32 = ActivationPlan::build(
+            &cfg_b16_f16.with_f16_gate_up(false),
+            RematPolicy::None,
+            2048,
+        );
+        let r2_saved_mib = (plan_fp32.slot_bytes - plan_f16.slot_bytes) / (1024 * 1024);
+        assert_eq!(
+            r2_saved_mib, 768,
+            "134M B16_N512 None must save exactly 768 MiB in Region 2"
         );
     }
 }
