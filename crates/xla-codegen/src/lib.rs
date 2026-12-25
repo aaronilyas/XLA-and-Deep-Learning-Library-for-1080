@@ -34,8 +34,9 @@ pub use executor::{CompiledGraph, CompiledKernelStat, FusedMemoryPlan, FusedMemo
 pub use flash_attention::{
     emit_flash_attn_bwd_preprocess_ptx, emit_flash_attn_bwd_ptx, emit_flash_attn_fwd_ptx,
     flash_attn_bwd_cpu_ref, flash_attn_fwd_cpu_ref, flash_attn_lse_bytes,
-    flash_attn_workspace_bytes, FlashAttnBwdKernel, FlashAttnBwdLaunchArgs, FlashAttnConfig,
-    FlashAttnFwdKernel, FlashAttnFwdLaunchArgs, FlashAttnLayout, FLASH_ATTN_THREADS,
+    flash_attn_packed_qkv_views, flash_attn_workspace_bytes, FlashAttnBwdKernel,
+    FlashAttnBwdLaunchArgs, FlashAttnConfig, FlashAttnFwdKernel, FlashAttnFwdLaunchArgs,
+    FlashAttnLayout, FlashAttnQkvStrides, FLASH_ATTN_THREADS,
 };
 pub use fusion::{
     fuse_graph, CrossEntropyStage, ElementwiseOutput, ExternalInput, FusedElementwiseStage,

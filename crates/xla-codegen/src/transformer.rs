@@ -1,20 +1,23 @@
 //! End-to-end 4-Bit Transformer Training Engine targeting NVIDIA Pascal (`sm_61`, GTX 1080)
 //! and Maxwell (`sm_52`).
 //!
-//! Combines all Phase 1–7a components into a single zero-allocation `ThreeRegionArena` training
+//! Combines all Phase 1–7b components into a single zero-allocation `ThreeRegionArena` training
 //! engine:
-//! - Canonical planar `Q4Block` weights (`xla_ir::q4_layout`) for all linear projections (`Q, K, V,
-//!   O, Gate, Up, Down, LM Head`) with **zero FP32 weight materialization in VRAM**
+//! - Canonical planar `Q4Block` weights (`xla_ir::q4_layout`) for all linear projections (`QKV`,
+//!   `O`, `Gate+Up`, `Down`, `LM Head`) with **zero FP32 weight materialization in VRAM**
+//! - Fused `W_qkv` (`[D_q + 2*D_kv, D]`) and `W_gate_up` (`[2*H, D]`) collapsing 7 linear
+//!   projections into 4 wide GEMMs per layer in Forward, Backward `dX`, and Backward `dW`
 //! - Forward linear projections via [`GemmQ4Kernel`] (`NT`), backward `dX` via Q4-native
 //!   [`GemmQ4Kernel`] (`NN`), backward `dW` via [`GemmF32Kernel`] (`TN`)
-//! - Causal RoPE FlashAttention-2 forward & backward in zero-transpose [`FlashAttnLayout::Bnhd`]
+//! - Causal RoPE FlashAttention-2 forward & backward operating directly on zero-copy strided
+//!   packed QKV [`FlashAttnLayout::Bnhd`] (`[B, N, D_q + 2*D_kv]`) with zero split/concat copies
 //! - In-place 4-bit stochastic-rounding decoupled AdamW ([`AdamWQ4StochasticKernel`]) + FP32 AdamW
 //!   ([`AdamWF32Kernel`]) for embeddings and RMSNorm weights
 //! - 8 roofline-first fused PTX `.version 7.8` helper kernels (`256` threads, `<= 40` regs,
 //!   `0` local spills, `0` stack on both `sm_61` and `sm_52`):
 //!   - [`EmbeddingFwdKernel`], [`EmbeddingBwdKernel`]
 //!   - [`RmsNormFwdInvKernel`], [`RmsNormBwdKernel`]
-//!   - [`SwiGluFwdKernel`], [`SwiGluBwdKernel`]
+//!   - [`SwiGluFwdKernel`], [`SwiGluBwdKernel`] (interleaved-row `[T, 2*H]` fused SwiGLU)
 //!   - [`AddInplaceKernel`]
 //!   - [`SparseCrossEntropyFwdBwdKernel`] (in-place logits -> `d_logits`, zero extra `[T, V]` buffer)
 //! - Optional full layer activation checkpointing (`checkpoint_layers: true`) reducing Region 2
@@ -33,9 +36,9 @@ use crate::arch::{occupancy_from_jit_stats, OccupancyInfo, TargetArch};
 use crate::epilogue::EpilogueKind;
 use crate::error::{CodegenError, Result};
 use crate::flash_attention::{
-    flash_attn_lse_bytes, flash_attn_workspace_bytes, FlashAttnBwdKernel, FlashAttnBwdLaunchArgs,
-    FlashAttnConfig, FlashAttnFwdKernel, FlashAttnFwdLaunchArgs, FlashAttnLayout,
-    FLASH_ATTN_THREADS,
+    flash_attn_lse_bytes, flash_attn_packed_qkv_views, flash_attn_workspace_bytes,
+    FlashAttnBwdKernel, FlashAttnBwdLaunchArgs, FlashAttnConfig, FlashAttnFwdKernel,
+    FlashAttnFwdLaunchArgs, FlashAttnLayout, FLASH_ATTN_THREADS,
 };
 use crate::gemm_f32::{GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs};
 use crate::gemm_q4_f32::{GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs};
@@ -1228,28 +1231,29 @@ impl RmsNormBwdKernel {
 }
 
 // ============================================================================
-// 5. SwiGluFwdKernel
+// 5. SwiGluFwdKernel (Fused Interleaved-Row `[T, 2*H]` -> `[T, H]`)
 // ============================================================================
 
-/// Emit PTX for [`SwiGluFwdKernel`]: `out[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]`.
+/// Emit PTX for [`SwiGluFwdKernel`] operating directly on fused interleaved-row `gate_up [T, 2*H]`
+/// (`gate = gate_up[t, 0..H)`, `up = gate_up[t, H..2*H)`) -> `out[t, 0..H)`:
+/// `out[t, c] = (gate[t, c] / (1 + exp(-gate[t, c]))) * up[t, c]`.
 pub fn emit_swiglu_fwd_ptx(target: TargetArch) -> String {
     let mut out = String::with_capacity(2048);
     emit_ptx_header(&mut out, target);
     writeln!(out, ".visible .entry {SWIGLU_FWD_NAME}(").unwrap();
-    writeln!(out, "    .param .u64 p_gate,").unwrap();
-    writeln!(out, "    .param .u64 p_up,").unwrap();
+    writeln!(out, "    .param .u64 p_gate_up,").unwrap();
     writeln!(out, "    .param .u64 p_out,").unwrap();
-    writeln!(out, "    .param .u32 p_vec4_count,").unwrap();
-    writeln!(out, "    .param .u32 p_numel").unwrap();
+    writeln!(out, "    .param .u32 p_d_ffn,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
     writeln!(out, ") {{").unwrap();
     writeln!(
         out,
-        "    .reg .u32 %r_tid, %r_bid, %r_nt, %r_nb, %r_idx, %r_stride, %r_v4, %r_n;"
+        "    .reg .u32 %r_tid, %r_t, %r_bx, %r_c, %r_h, %r_h4, %r_v4;"
     )
     .unwrap();
     writeln!(
         out,
-        "    .reg .u64 %rd_g, %rd_u, %rd_o, %rd_off, %rd_a;"
+        "    .reg .u64 %rd_gu, %rd_o, %rd_hb, %rd_2hb, %rd_t64, %rd_off, %rd_g, %rd_u, %rd_dst;"
     )
     .unwrap();
     writeln!(
@@ -1260,32 +1264,47 @@ pub fn emit_swiglu_fwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    .reg .pred %p0;").unwrap();
 
     writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
-    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
-    writeln!(out, "    mov.u32 %r_nt, %ntid.x;").unwrap();
-    writeln!(out, "    mov.u32 %r_nb, %nctaid.x;").unwrap();
-    writeln!(out, "    mad.lo.u32 %r_idx, %r_bid, %r_nt, %r_tid;").unwrap();
-    writeln!(out, "    mul.lo.u32 %r_stride, %r_nb, %r_nt;").unwrap();
-
-    writeln!(out, "    ld.param.u64 %rd_g, [p_gate];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_u, [p_up];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_o, [p_out];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_v4, [p_vec4_count];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_n, [p_numel];").unwrap();
-
-    writeln!(out, "LOOP_V4:").unwrap();
-    writeln!(out, "    setp.ge.u32 %p0, %r_idx, %r_v4;").unwrap();
-    writeln!(out, "    @%p0 bra TAIL_INIT;").unwrap();
-    writeln!(out, "    mul.wide.u32 %rd_off, %r_idx, 16;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    mov.u32 %r_t, %ctaid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bx, %ctaid.y;").unwrap();
     writeln!(
         out,
-        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+        "    mad.lo.u32 %r_c, %r_bx, {TRANSFORMER_HELPER_THREADS}, %r_tid;"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_u, %rd_off;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_gu, [p_gate_up];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_o, [p_out];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_h, [p_d_ffn];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    // Row base pointers (64-bit safe): gate_up[t, 0..H), gate_up[t, H..2H), out[t, 0..H)
+    writeln!(out, "    mul.wide.u32 %rd_hb, %r_h, 4;").unwrap();
+    writeln!(out, "    shl.b64 %rd_2hb, %rd_hb, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_t64, %r_t;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_off, %rd_t64, %rd_2hb;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_gu, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_g, %rd_hb;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_off, %rd_t64, %rd_hb;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_o, %rd_off;").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_h4, %r_h, 2;").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_h4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_u, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_off;").unwrap();
     writeln!(
         out,
-        "    ld.global.nc.v4.f32 {{%fu0, %fu1, %fu2, %fu3}}, [%rd_a];"
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_g];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%fu0, %fu1, %fu2, %fu3}}, [%rd_u];"
     )
     .unwrap();
     for i in 0..4 {
@@ -1296,37 +1315,29 @@ pub fn emit_swiglu_fwd_ptx(target: TargetArch) -> String {
         writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %ft;").unwrap();
         writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %fu{i};").unwrap();
     }
-    writeln!(out, "    add.u64 %rd_a, %rd_o, %rd_off;").unwrap();
     writeln!(
         out,
-        "    st.global.v4.f32 [%rd_a], {{%fg0, %fg1, %fg2, %fg3}};"
+        "    st.global.v4.f32 [%rd_dst], {{%fg0, %fg1, %fg2, %fg3}};"
     )
     .unwrap();
-    writeln!(out, "    add.u32 %r_idx, %r_idx, %r_stride;").unwrap();
-    writeln!(out, "    bra LOOP_V4;").unwrap();
+    writeln!(out, "    bra DONE;").unwrap();
 
-    writeln!(out, "TAIL_INIT:").unwrap();
-    writeln!(out, "    shl.b32 %r_v4, %r_v4, 2;").unwrap();
-    writeln!(out, "    mad.lo.u32 %r_idx, %r_bid, %r_nt, %r_tid;").unwrap();
-    writeln!(out, "    add.u32 %r_idx, %r_idx, %r_v4;").unwrap();
-    writeln!(out, "LOOP_TAIL:").unwrap();
-    writeln!(out, "    setp.ge.u32 %p0, %r_idx, %r_n;").unwrap();
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_h;").unwrap();
     writeln!(out, "    @%p0 bra DONE;").unwrap();
-    writeln!(out, "    mul.wide.u32 %rd_off, %r_idx, 4;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_u, %rd_off;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %fu0, [%rd_a];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_u, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_g];").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fu0, [%rd_u];").unwrap();
     writeln!(out, "    mul.rn.f32 %ft, %fg0, 0fBFB8AA3B;").unwrap();
     writeln!(out, "    ex2.approx.f32 %ft, %ft;").unwrap();
     writeln!(out, "    add.rn.f32 %ft, %ft, 0f3F800000;").unwrap();
     writeln!(out, "    div.rn.f32 %ft, 0f3F800000, %ft;").unwrap();
     writeln!(out, "    mul.rn.f32 %fg0, %fg0, %ft;").unwrap();
     writeln!(out, "    mul.rn.f32 %fg0, %fg0, %fu0;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_o, %rd_off;").unwrap();
-    writeln!(out, "    st.global.f32 [%rd_a], %fg0;").unwrap();
-    writeln!(out, "    add.u32 %r_idx, %r_idx, %r_stride;").unwrap();
-    writeln!(out, "    bra LOOP_TAIL;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_dst], %fg0;").unwrap();
 
     writeln!(out, "DONE:").unwrap();
     writeln!(out, "    ret;").unwrap();
@@ -1334,12 +1345,11 @@ pub fn emit_swiglu_fwd_ptx(target: TargetArch) -> String {
     out
 }
 
-/// Compiled `SwiGluFwdKernel`.
+/// Compiled `SwiGluFwdKernel` operating directly on interleaved-row `gate_up [T, 2*H]` -> `out [T, H]`.
 #[derive(Debug, Clone)]
 pub struct SwiGluFwdKernel {
     kernel: PtxKernel,
     target: TargetArch,
-    sm_count: u32,
 }
 
 impl SwiGluFwdKernel {
@@ -1347,12 +1357,7 @@ impl SwiGluFwdKernel {
         let ptx = emit_swiglu_fwd_ptx(target);
         let module = PtxModule::load(ctx, &ptx, None)?;
         let kernel = module.kernel(SWIGLU_FWD_NAME)?;
-        let sm_count = ctx.props().sm_count.max(1) as u32;
-        Ok(Self {
-            kernel,
-            target,
-            sm_count,
-        })
+        Ok(Self { kernel, target })
     }
 
     #[inline]
@@ -1369,37 +1374,31 @@ impl SwiGluFwdKernel {
         &self,
         arena: &VramArena,
         stream: &GpuStream,
-        gate: BufferSlice,
-        up: BufferSlice,
+        gate_up: BufferSlice,
         out: BufferSlice,
-        numel: u32,
+        num_tokens: u32,
+        d_ffn: u32,
     ) -> Result<()> {
-        if numel == 0 {
+        if num_tokens == 0 || d_ffn == 0 {
             return Ok(());
         }
-        let mut p_g = arena.device_ptr(gate)?;
-        let mut p_u = arena.device_ptr(up)?;
+        let mut p_gu = arena.device_ptr(gate_up)?;
         let mut p_o = arena.device_ptr(out)?;
-        let aligned16 = ((p_g | p_u | p_o) & 0xF) == 0;
-        let mut vec4_count = if aligned16 { numel / 4 } else { 0 };
-        let mut n = numel;
+        let mut h = d_ffn;
+        let mut use_v4: u32 = u32::from(d_ffn.is_multiple_of(4) && ((p_gu | p_o) & 0xF) == 0);
+        let work_per_row = if use_v4 != 0 { d_ffn / 4 } else { d_ffn };
+        let tiles_y = work_per_row.div_ceil(TRANSFORMER_HELPER_THREADS).max(1);
 
-        let mut params: [*mut c_void; 5] = [
-            &mut p_g as *mut u64 as *mut c_void,
-            &mut p_u as *mut u64 as *mut c_void,
+        let mut params: [*mut c_void; 4] = [
+            &mut p_gu as *mut u64 as *mut c_void,
             &mut p_o as *mut u64 as *mut c_void,
-            &mut vec4_count as *mut u32 as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
+            &mut h as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
         ];
-        let work = vec4_count.max(numel - vec4_count * 4).max(1);
-        let grid_x = work
-            .div_ceil(TRANSFORMER_HELPER_THREADS)
-            .min(self.sm_count * 32)
-            .max(1);
         unsafe {
             self.kernel.launch(
                 stream,
-                [grid_x, 1, 1],
+                [num_tokens, tiles_y, 1],
                 [TRANSFORMER_HELPER_THREADS, 1, 1],
                 0,
                 &mut params,
@@ -1410,30 +1409,29 @@ impl SwiGluFwdKernel {
 }
 
 // ============================================================================
-// 6. SwiGluBwdKernel
+// 6. SwiGluBwdKernel (Fused Interleaved-Row `[T, H]` + `[T, 2*H]` -> `[T, 2*H]`)
 // ============================================================================
 
-/// Emit PTX for [`SwiGluBwdKernel`]: single-pass fused `d_gate` and `d_up` backward.
+/// Emit PTX for [`SwiGluBwdKernel`]: single-pass fused `d_gate_up [T, 2*H]` backward directly
+/// from `d_out [T, H]` and interleaved-row `gate_up [T, 2*H]`.
 pub fn emit_swiglu_bwd_ptx(target: TargetArch) -> String {
     let mut out = String::with_capacity(3072);
     emit_ptx_header(&mut out, target);
     writeln!(out, ".visible .entry {SWIGLU_BWD_NAME}(").unwrap();
     writeln!(out, "    .param .u64 p_dout,").unwrap();
-    writeln!(out, "    .param .u64 p_gate,").unwrap();
-    writeln!(out, "    .param .u64 p_up,").unwrap();
-    writeln!(out, "    .param .u64 p_dgate,").unwrap();
-    writeln!(out, "    .param .u64 p_dup,").unwrap();
-    writeln!(out, "    .param .u32 p_vec4_count,").unwrap();
-    writeln!(out, "    .param .u32 p_numel").unwrap();
+    writeln!(out, "    .param .u64 p_gate_up,").unwrap();
+    writeln!(out, "    .param .u64 p_d_gate_up,").unwrap();
+    writeln!(out, "    .param .u32 p_d_ffn,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
     writeln!(out, ") {{").unwrap();
     writeln!(
         out,
-        "    .reg .u32 %r_tid, %r_bid, %r_nt, %r_nb, %r_idx, %r_stride, %r_v4, %r_n;"
+        "    .reg .u32 %r_tid, %r_t, %r_bx, %r_c, %r_h, %r_h4, %r_v4;"
     )
     .unwrap();
     writeln!(
         out,
-        "    .reg .u64 %rd_do, %rd_g, %rd_u, %rd_dg, %rd_du, %rd_off, %rd_a;"
+        "    .reg .u64 %rd_do, %rd_gu, %rd_dgu, %rd_hb, %rd_2hb, %rd_t64, %rd_off, %rd_g, %rd_u, %rd_dg, %rd_du;"
     )
     .unwrap();
     writeln!(
@@ -1444,40 +1442,57 @@ pub fn emit_swiglu_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    .reg .pred %p0;").unwrap();
 
     writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
-    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
-    writeln!(out, "    mov.u32 %r_nt, %ntid.x;").unwrap();
-    writeln!(out, "    mov.u32 %r_nb, %nctaid.x;").unwrap();
-    writeln!(out, "    mad.lo.u32 %r_idx, %r_bid, %r_nt, %r_tid;").unwrap();
-    writeln!(out, "    mul.lo.u32 %r_stride, %r_nb, %r_nt;").unwrap();
+    writeln!(out, "    mov.u32 %r_t, %ctaid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bx, %ctaid.y;").unwrap();
+    writeln!(
+        out,
+        "    mad.lo.u32 %r_c, %r_bx, {TRANSFORMER_HELPER_THREADS}, %r_tid;"
+    )
+    .unwrap();
 
     writeln!(out, "    ld.param.u64 %rd_do, [p_dout];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_g, [p_gate];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_u, [p_up];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_dg, [p_dgate];").unwrap();
-    writeln!(out, "    ld.param.u64 %rd_du, [p_dup];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_v4, [p_vec4_count];").unwrap();
-    writeln!(out, "    ld.param.u32 %r_n, [p_numel];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_gu, [p_gate_up];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_dgu, [p_d_gate_up];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_h, [p_d_ffn];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
 
-    writeln!(out, "LOOP_V4:").unwrap();
-    writeln!(out, "    setp.ge.u32 %p0, %r_idx, %r_v4;").unwrap();
-    writeln!(out, "    @%p0 bra TAIL_INIT;").unwrap();
-    writeln!(out, "    mul.wide.u32 %rd_off, %r_idx, 16;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_do, %rd_off;").unwrap();
+    // Row base pointers (64-bit safe)
+    writeln!(out, "    mul.wide.u32 %rd_hb, %r_h, 4;").unwrap();
+    writeln!(out, "    shl.b64 %rd_2hb, %rd_hb, 1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_t64, %r_t;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_off, %rd_t64, %rd_hb;").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_off;").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_off, %rd_t64, %rd_2hb;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_gu, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_g, %rd_hb;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dgu, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_du, %rd_dg, %rd_hb;").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR_PATH;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_h4, %r_h, 2;").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_h4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_u, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_du, %rd_du, %rd_off;").unwrap();
     writeln!(
         out,
-        "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_a];"
+        "    ld.global.nc.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd_do];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
     writeln!(
         out,
-        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_a];"
+        "    ld.global.nc.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd_g];"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_u, %rd_off;").unwrap();
     writeln!(
         out,
-        "    ld.global.nc.v4.f32 {{%fu0, %fu1, %fu2, %fu3}}, [%rd_a];"
+        "    ld.global.nc.v4.f32 {{%fu0, %fu1, %fu2, %fu3}}, [%rd_u];"
     )
     .unwrap();
     for i in 0..4 {
@@ -1486,45 +1501,40 @@ pub fn emit_swiglu_bwd_ptx(target: TargetArch) -> String {
         writeln!(out, "    ex2.approx.f32 %fsig, %fsig;").unwrap();
         writeln!(out, "    add.rn.f32 %fsig, %fsig, 0f3F800000;").unwrap();
         writeln!(out, "    div.rn.f32 %fsig, 0f3F800000, %fsig;").unwrap();
-        // d_up = d_out * (gate * sig) -> store in %fd{i} after saving d_out*up*sig
-        // d_gate = d_out * up * sig * (1 + gate * (1 - sig)) -> store in %fg{i}
-        writeln!(out, "    sub.rn.f32 %ft, 0f3F800000, %fsig;").unwrap(); // 1 - sig
-        writeln!(out, "    fma.rn.f32 %ft, %fg{i}, %ft, 0f3F800000;").unwrap(); // 1 + gate*(1-sig)
-        writeln!(out, "    mul.rn.f32 %fu{i}, %fd{i}, %fu{i};").unwrap(); // d_out * up
-        writeln!(out, "    mul.rn.f32 %fu{i}, %fu{i}, %fsig;").unwrap(); // d_out * up * sig
-        writeln!(out, "    mul.rn.f32 %fu{i}, %fu{i}, %ft;").unwrap(); // d_gate in %fu{i}
-        writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %fsig;").unwrap(); // silu
-        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap(); // d_up in %fd{i}
+        // d_gate = d_out * up * sig * (1 + gate * (1 - sig)) -> %fu{i}
+        // d_up   = d_out * (gate * sig)                      -> %fd{i}
+        writeln!(out, "    sub.rn.f32 %ft, 0f3F800000, %fsig;").unwrap();
+        writeln!(out, "    fma.rn.f32 %ft, %fg{i}, %ft, 0f3F800000;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fu{i}, %fd{i}, %fu{i};").unwrap();
+        writeln!(out, "    mul.rn.f32 %fu{i}, %fu{i}, %fsig;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fu{i}, %fu{i}, %ft;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fg{i}, %fg{i}, %fsig;").unwrap();
+        writeln!(out, "    mul.rn.f32 %fd{i}, %fd{i}, %fg{i};").unwrap();
     }
-    writeln!(out, "    add.u64 %rd_a, %rd_dg, %rd_off;").unwrap();
     writeln!(
         out,
-        "    st.global.v4.f32 [%rd_a], {{%fu0, %fu1, %fu2, %fu3}};"
+        "    st.global.v4.f32 [%rd_dg], {{%fu0, %fu1, %fu2, %fu3}};"
     )
     .unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_du, %rd_off;").unwrap();
     writeln!(
         out,
-        "    st.global.v4.f32 [%rd_a], {{%fd0, %fd1, %fd2, %fd3}};"
+        "    st.global.v4.f32 [%rd_du], {{%fd0, %fd1, %fd2, %fd3}};"
     )
     .unwrap();
-    writeln!(out, "    add.u32 %r_idx, %r_idx, %r_stride;").unwrap();
-    writeln!(out, "    bra LOOP_V4;").unwrap();
+    writeln!(out, "    bra DONE;").unwrap();
 
-    writeln!(out, "TAIL_INIT:").unwrap();
-    writeln!(out, "    shl.b32 %r_v4, %r_v4, 2;").unwrap();
-    writeln!(out, "    mad.lo.u32 %r_idx, %r_bid, %r_nt, %r_tid;").unwrap();
-    writeln!(out, "    add.u32 %r_idx, %r_idx, %r_v4;").unwrap();
-    writeln!(out, "LOOP_TAIL:").unwrap();
-    writeln!(out, "    setp.ge.u32 %p0, %r_idx, %r_n;").unwrap();
+    writeln!(out, "SCALAR_PATH:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_h;").unwrap();
     writeln!(out, "    @%p0 bra DONE;").unwrap();
-    writeln!(out, "    mul.wide.u32 %rd_off, %r_idx, 4;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_do, %rd_off;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %fd0, [%rd_a];").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_g, %rd_off;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_a];").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_u, %rd_off;").unwrap();
-    writeln!(out, "    ld.global.nc.f32 %fu0, [%rd_a];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_do, %rd_do, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_g, %rd_g, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_u, %rd_u, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_dg, %rd_dg, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_du, %rd_du, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fd0, [%rd_do];").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fg0, [%rd_g];").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %fu0, [%rd_u];").unwrap();
     writeln!(out, "    mul.rn.f32 %fsig, %fg0, 0fBFB8AA3B;").unwrap();
     writeln!(out, "    ex2.approx.f32 %fsig, %fsig;").unwrap();
     writeln!(out, "    add.rn.f32 %fsig, %fsig, 0f3F800000;").unwrap();
@@ -1536,12 +1546,8 @@ pub fn emit_swiglu_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    mul.rn.f32 %fu0, %fu0, %ft;").unwrap();
     writeln!(out, "    mul.rn.f32 %fg0, %fg0, %fsig;").unwrap();
     writeln!(out, "    mul.rn.f32 %fd0, %fd0, %fg0;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_dg, %rd_off;").unwrap();
-    writeln!(out, "    st.global.f32 [%rd_a], %fu0;").unwrap();
-    writeln!(out, "    add.u64 %rd_a, %rd_du, %rd_off;").unwrap();
-    writeln!(out, "    st.global.f32 [%rd_a], %fd0;").unwrap();
-    writeln!(out, "    add.u32 %r_idx, %r_idx, %r_stride;").unwrap();
-    writeln!(out, "    bra LOOP_TAIL;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_dg], %fu0;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_du], %fd0;").unwrap();
 
     writeln!(out, "DONE:").unwrap();
     writeln!(out, "    ret;").unwrap();
@@ -1549,12 +1555,12 @@ pub fn emit_swiglu_bwd_ptx(target: TargetArch) -> String {
     out
 }
 
-/// Compiled `SwiGluBwdKernel`.
+/// Compiled `SwiGluBwdKernel` operating directly on interleaved-row `gate_up [T, 2*H]` ->
+/// `d_gate_up [T, 2*H]`.
 #[derive(Debug, Clone)]
 pub struct SwiGluBwdKernel {
     kernel: PtxKernel,
     target: TargetArch,
-    sm_count: u32,
 }
 
 impl SwiGluBwdKernel {
@@ -1562,12 +1568,7 @@ impl SwiGluBwdKernel {
         let ptx = emit_swiglu_bwd_ptx(target);
         let module = PtxModule::load(ctx, &ptx, None)?;
         let kernel = module.kernel(SWIGLU_BWD_NAME)?;
-        let sm_count = ctx.props().sm_count.max(1) as u32;
-        Ok(Self {
-            kernel,
-            target,
-            sm_count,
-        })
+        Ok(Self { kernel, target })
     }
 
     #[inline]
@@ -1586,42 +1587,34 @@ impl SwiGluBwdKernel {
         arena: &VramArena,
         stream: &GpuStream,
         d_out: BufferSlice,
-        gate: BufferSlice,
-        up: BufferSlice,
-        d_gate: BufferSlice,
-        d_up: BufferSlice,
-        numel: u32,
+        gate_up: BufferSlice,
+        d_gate_up: BufferSlice,
+        num_tokens: u32,
+        d_ffn: u32,
     ) -> Result<()> {
-        if numel == 0 {
+        if num_tokens == 0 || d_ffn == 0 {
             return Ok(());
         }
         let mut p_do = arena.device_ptr(d_out)?;
-        let mut p_g = arena.device_ptr(gate)?;
-        let mut p_u = arena.device_ptr(up)?;
-        let mut p_dg = arena.device_ptr(d_gate)?;
-        let mut p_du = arena.device_ptr(d_up)?;
-        let aligned16 = ((p_do | p_g | p_u | p_dg | p_du) & 0xF) == 0;
-        let mut vec4_count = if aligned16 { numel / 4 } else { 0 };
-        let mut n = numel;
+        let mut p_gu = arena.device_ptr(gate_up)?;
+        let mut p_dgu = arena.device_ptr(d_gate_up)?;
+        let mut h = d_ffn;
+        let mut use_v4: u32 =
+            u32::from(d_ffn.is_multiple_of(4) && ((p_do | p_gu | p_dgu) & 0xF) == 0);
+        let work_per_row = if use_v4 != 0 { d_ffn / 4 } else { d_ffn };
+        let tiles_y = work_per_row.div_ceil(TRANSFORMER_HELPER_THREADS).max(1);
 
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 5] = [
             &mut p_do as *mut u64 as *mut c_void,
-            &mut p_g as *mut u64 as *mut c_void,
-            &mut p_u as *mut u64 as *mut c_void,
-            &mut p_dg as *mut u64 as *mut c_void,
-            &mut p_du as *mut u64 as *mut c_void,
-            &mut vec4_count as *mut u32 as *mut c_void,
-            &mut n as *mut u32 as *mut c_void,
+            &mut p_gu as *mut u64 as *mut c_void,
+            &mut p_dgu as *mut u64 as *mut c_void,
+            &mut h as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
         ];
-        let work = vec4_count.max(numel - vec4_count * 4).max(1);
-        let grid_x = work
-            .div_ceil(TRANSFORMER_HELPER_THREADS)
-            .min(self.sm_count * 32)
-            .max(1);
         unsafe {
             self.kernel.launch(
                 stream,
-                [grid_x, 1, 1],
+                [num_tokens, tiles_y, 1],
                 [TRANSFORMER_HELPER_THREADS, 1, 1],
                 0,
                 &mut params,
@@ -2162,6 +2155,12 @@ impl Transformer4BitConfig {
         self.n_kv_heads * self.head_dim
     }
 
+    /// Fused QKV output feature width `D_q + 2 * D_kv`.
+    #[inline]
+    pub const fn d_qkv(&self) -> usize {
+        self.d_model + 2 * self.d_kv()
+    }
+
     #[inline]
     pub const fn num_tokens(&self) -> usize {
         self.batch_size * self.seq_len
@@ -2275,28 +2274,26 @@ struct ParamBuffers {
 #[derive(Debug, Clone, Copy)]
 struct LayerParams {
     gamma1: ParamBuffers,
-    w_q: ParamBuffers,
-    w_k: ParamBuffers,
-    w_v: ParamBuffers,
+    /// Fused QKV weight `[D_q + 2*D_kv, D]` (rows: `[W_q; W_k; W_v]`).
+    w_qkv: ParamBuffers,
     w_o: ParamBuffers,
     gamma2: ParamBuffers,
-    w_gate: ParamBuffers,
-    w_up: ParamBuffers,
+    /// Fused Gate+Up weight `[2*F, D]` (rows: `[W_gate; W_up]`).
+    w_gate_up: ParamBuffers,
     w_down: ParamBuffers,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct LayerWorkBuffers {
     inv_rms1: BufferSlice,
-    q: BufferSlice,
-    k: BufferSlice,
-    v: BufferSlice,
+    /// Packed QKV activations `[T, D_q + 2*D_kv]`.
+    qkv: BufferSlice,
     attn_o: BufferSlice,
     attn_lse: BufferSlice,
     x_mid: BufferSlice,
     inv_rms2: BufferSlice,
-    gate: BufferSlice,
-    up: BufferSlice,
+    /// Interleaved-row Gate+Up activations `[T, 2*F]`.
+    gate_up: BufferSlice,
 }
 
 /// Relative byte ranges inside a single Region 2 saved-activation slot.
@@ -2313,23 +2310,20 @@ struct SlotOffsets {
 #[derive(Debug, Clone, Copy)]
 struct LayerWorkOffsets {
     inv_rms1: (usize, usize),
-    q: (usize, usize),
-    k: (usize, usize),
-    v: (usize, usize),
+    qkv: (usize, usize),
     attn_o: (usize, usize),
     attn_lse: (usize, usize),
     x_mid: (usize, usize),
     inv_rms2: (usize, usize),
-    gate: (usize, usize),
-    up: (usize, usize),
+    gate_up: (usize, usize),
 }
 
 impl LayerWorkOffsets {
     fn plan(p: &mut BumpPlanner, cfg: &Transformer4BitConfig) -> Self {
         let t = cfg.num_tokens();
         let td = t * cfg.d_model * 4;
-        let tdkv = t * cfg.d_kv() * 4;
-        let tf = t * cfg.d_ffn * 4;
+        let tqkv = t * cfg.d_qkv() * 4;
+        let t2f = t * (2 * cfg.d_ffn) * 4;
         let t_f32 = t * 4;
         let lse_b = flash_attn_lse_bytes(
             cfg.batch_size as u32,
@@ -2338,15 +2332,12 @@ impl LayerWorkOffsets {
         );
         Self {
             inv_rms1: p.alloc(t_f32),
-            q: p.alloc(td),
-            k: p.alloc(tdkv),
-            v: p.alloc(tdkv),
+            qkv: p.alloc(tqkv),
             attn_o: p.alloc(td),
             attn_lse: p.alloc(lse_b),
             x_mid: p.alloc(td),
             inv_rms2: p.alloc(t_f32),
-            gate: p.alloc(tf),
-            up: p.alloc(tf),
+            gate_up: p.alloc(t2f),
         }
     }
 
@@ -2360,15 +2351,12 @@ impl LayerWorkOffsets {
         };
         Ok(LayerWorkBuffers {
             inv_rms1: sub(self.inv_rms1)?,
-            q: sub(self.q)?,
-            k: sub(self.k)?,
-            v: sub(self.v)?,
+            qkv: sub(self.qkv)?,
             attn_o: sub(self.attn_o)?,
             attn_lse: sub(self.attn_lse)?,
             x_mid: sub(self.x_mid)?,
             inv_rms2: sub(self.inv_rms2)?,
-            gate: sub(self.gate)?,
-            up: sub(self.up)?,
+            gate_up: sub(self.gate_up)?,
         })
     }
 
@@ -2378,15 +2366,12 @@ impl LayerWorkOffsets {
         };
         Ok(LayerWorkBuffers {
             inv_rms1: sub(self.inv_rms1)?,
-            q: sub(self.q)?,
-            k: sub(self.k)?,
-            v: sub(self.v)?,
+            qkv: sub(self.qkv)?,
             attn_o: sub(self.attn_o)?,
             attn_lse: sub(self.attn_lse)?,
             x_mid: sub(self.x_mid)?,
             inv_rms2: sub(self.inv_rms2)?,
-            gate: sub(self.gate)?,
-            up: sub(self.up)?,
+            gate_up: sub(self.gate_up)?,
         })
     }
 }
@@ -2396,13 +2381,12 @@ struct TransientBuffers {
     x_norm: BufferSlice,
     d_x: BufferSlice,
     d_branch: BufferSlice,
-    dq: BufferSlice,
-    dk: BufferSlice,
-    dv: BufferSlice,
+    /// Packed `[dQ | dK | dV]` gradient buffer `[T, D_q + 2*D_kv]`.
+    dqkv: BufferSlice,
     d_vec: BufferSlice,
     swiglu: BufferSlice,
-    d_gate: BufferSlice,
-    d_up: BufferSlice,
+    /// Interleaved-row `[dGate | dUp]` gradient buffer `[T, 2*F]`.
+    d_gate_up: BufferSlice,
     logits: BufferSlice,
     dw_lm_chunk: Option<BufferSlice>,
     loss_scalar: BufferSlice,
@@ -2612,8 +2596,9 @@ impl Transformer4BitEngine {
         // 2. Plan Region 1 (Weights -> Grads -> Optimizer m & v)
         let mut r1_weights = BumpPlanner::new();
         let d = cfg.d_model;
-        let d_kv = cfg.d_kv();
+        let d_qkv = cfg.d_qkv();
         let f = cfg.d_ffn;
+        let two_f = 2 * f;
         let v = cfg.vocab_size;
         let gs = cfg.q4_group_size;
 
@@ -2626,13 +2611,10 @@ impl Transformer4BitEngine {
         for _ in 0..cfg.n_layers {
             layer_w_r.push((
                 r1_weights.alloc(f32_bytes(d)),
-                r1_weights.alloc(q4_bytes(d * d)?),
-                r1_weights.alloc(q4_bytes(d_kv * d)?),
-                r1_weights.alloc(q4_bytes(d_kv * d)?),
+                r1_weights.alloc(q4_bytes(d_qkv * d)?),
                 r1_weights.alloc(q4_bytes(d * d)?),
                 r1_weights.alloc(f32_bytes(d)),
-                r1_weights.alloc(q4_bytes(f * d)?),
-                r1_weights.alloc(q4_bytes(f * d)?),
+                r1_weights.alloc(q4_bytes(two_f * d)?),
                 r1_weights.alloc(q4_bytes(d * f)?),
             ));
         }
@@ -2649,13 +2631,10 @@ impl Transformer4BitEngine {
         for _ in 0..cfg.n_layers {
             layer_g_r.push((
                 r1_grad.alloc(f32_bytes(d)),
-                r1_grad.alloc(f32_bytes(d * d)),
-                r1_grad.alloc(f32_bytes(d_kv * d)),
-                r1_grad.alloc(f32_bytes(d_kv * d)),
+                r1_grad.alloc(f32_bytes(d_qkv * d)),
                 r1_grad.alloc(f32_bytes(d * d)),
                 r1_grad.alloc(f32_bytes(d)),
-                r1_grad.alloc(f32_bytes(f * d)),
-                r1_grad.alloc(f32_bytes(f * d)),
+                r1_grad.alloc(f32_bytes(two_f * d)),
                 r1_grad.alloc(f32_bytes(d * f)),
             ));
         }
@@ -2678,13 +2657,10 @@ impl Transformer4BitEngine {
         for _ in 0..cfg.n_layers {
             layer_mv_r.push((
                 alloc_mv(&mut r1_opt, d),
-                alloc_mv(&mut r1_opt, d * d),
-                alloc_mv(&mut r1_opt, d_kv * d),
-                alloc_mv(&mut r1_opt, d_kv * d),
+                alloc_mv(&mut r1_opt, d_qkv * d),
                 alloc_mv(&mut r1_opt, d * d),
                 alloc_mv(&mut r1_opt, d),
-                alloc_mv(&mut r1_opt, f * d),
-                alloc_mv(&mut r1_opt, f * d),
+                alloc_mv(&mut r1_opt, two_f * d),
                 alloc_mv(&mut r1_opt, d * f),
             ));
         }
@@ -2728,17 +2704,14 @@ impl Transformer4BitEngine {
         let x_norm_r = r3.alloc(t * d * 4);
         let d_x_r = r3.alloc(t * d * 4);
         let d_branch_r = r3.alloc(t * d * 4);
-        let dq_r = r3.alloc(t * d * 4);
-        let dk_r = r3.alloc(t * d_kv * 4);
-        let dv_r = r3.alloc(t * d_kv * 4);
+        let dqkv_r = r3.alloc(t * d_qkv * 4);
         let d_vec_r = r3.alloc(flash_attn_workspace_bytes(
             cfg.batch_size as u32,
             cfg.n_heads as u32,
             cfg.seq_len as u32,
         ));
         let swiglu_r = r3.alloc(t * f * 4);
-        let d_gate_r = r3.alloc(t * f * 4);
-        let d_up_r = r3.alloc(t * f * 4);
+        let d_gate_up_r = r3.alloc(t * two_f * 4);
         let chunk_t = cfg.lm_head_chunk_tokens.min(t).max(1);
         let logits_r = r3.alloc(chunk_t * v * 4);
         let dw_lm_chunk_r = if t > chunk_t {
@@ -2794,14 +2767,11 @@ impl Transformer4BitEngine {
             let lmv = layer_mv_r[l];
             layers.push(LayerParams {
                 gamma1: mk_param(lw.0, lg.0, lmv.0, d)?,
-                w_q: mk_param(lw.1, lg.1, lmv.1, d * d)?,
-                w_k: mk_param(lw.2, lg.2, lmv.2, d_kv * d)?,
-                w_v: mk_param(lw.3, lg.3, lmv.3, d_kv * d)?,
-                w_o: mk_param(lw.4, lg.4, lmv.4, d * d)?,
-                gamma2: mk_param(lw.5, lg.5, lmv.5, d)?,
-                w_gate: mk_param(lw.6, lg.6, lmv.6, f * d)?,
-                w_up: mk_param(lw.7, lg.7, lmv.7, f * d)?,
-                w_down: mk_param(lw.8, lg.8, lmv.8, d * f)?,
+                w_qkv: mk_param(lw.1, lg.1, lmv.1, d_qkv * d)?,
+                w_o: mk_param(lw.2, lg.2, lmv.2, d * d)?,
+                gamma2: mk_param(lw.3, lg.3, lmv.3, d)?,
+                w_gate_up: mk_param(lw.4, lg.4, lmv.4, two_f * d)?,
+                w_down: mk_param(lw.5, lg.5, lmv.5, d * f)?,
             });
         }
         let gamma_final = mk_param(gamma_final_w_r, gamma_final_g_r, mv_gamma_final_r, d)?;
@@ -2815,13 +2785,10 @@ impl Transformer4BitEngine {
             x_norm: tsub(x_norm_r)?,
             d_x: tsub(d_x_r)?,
             d_branch: tsub(d_branch_r)?,
-            dq: tsub(dq_r)?,
-            dk: tsub(dk_r)?,
-            dv: tsub(dv_r)?,
+            dqkv: tsub(dqkv_r)?,
             d_vec: tsub(d_vec_r)?,
             swiglu: tsub(swiglu_r)?,
-            d_gate: tsub(d_gate_r)?,
-            d_up: tsub(d_up_r)?,
+            d_gate_up: tsub(d_gate_up_r)?,
             logits: tsub(logits_r)?,
             dw_lm_chunk: match dw_lm_chunk_r {
                 Some(r) => Some(tsub(r)?),
@@ -2904,13 +2871,10 @@ impl Transformer4BitEngine {
         let ones_d = vec![1.0f32; d];
         for lp in &self.layers {
             upload_f32(lp.gamma1.w, &ones_d)?;
-            upload_q4(lp.w_q.w, &rng.fill_vec(lp.w_q.numel, bound_d))?;
-            upload_q4(lp.w_k.w, &rng.fill_vec(lp.w_k.numel, bound_d))?;
-            upload_q4(lp.w_v.w, &rng.fill_vec(lp.w_v.numel, bound_d))?;
+            upload_q4(lp.w_qkv.w, &rng.fill_vec(lp.w_qkv.numel, bound_d))?;
             upload_q4(lp.w_o.w, &rng.fill_vec(lp.w_o.numel, bound_d * resid_scale))?;
             upload_f32(lp.gamma2.w, &ones_d)?;
-            upload_q4(lp.w_gate.w, &rng.fill_vec(lp.w_gate.numel, bound_d))?;
-            upload_q4(lp.w_up.w, &rng.fill_vec(lp.w_up.numel, bound_d))?;
+            upload_q4(lp.w_gate_up.w, &rng.fill_vec(lp.w_gate_up.numel, bound_d))?;
             upload_q4(
                 lp.w_down.w,
                 &rng.fill_vec(lp.w_down.numel, bound_f * resid_scale),
@@ -3129,10 +3093,10 @@ impl Transformer4BitEngine {
         let lp = &self.layers[layer_idx];
         let t = self.cfg.num_tokens() as u32;
         let d = self.cfg.d_model as u32;
-        let d_kv = self.cfg.d_kv() as u32;
+        let d_qkv = self.cfg.d_qkv() as u32;
         let f = self.cfg.d_ffn as u32;
+        let two_f = 2 * f;
         let td = t * d;
-        let tf = t * f;
 
         // 1. RMSNorm 1
         self.rmsnorm_fwd.launch(
@@ -3150,31 +3114,27 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
 
-        // 2-4. Q, K, V projections (Q4 NT)
+        // 2. Fused QKV projection (single wide Q4 NT GEMM -> [T, D_q + 2*D_kv])
         self.gemm_q4_nt.launch(
             a,
             stream,
-            &GemmQ4LaunchArgs::gemm_2d(self.tmp.x_norm, lp.w_q.w, work.q, None, t, d, d),
-        )?;
-        self.gemm_q4_nt.launch(
-            a,
-            stream,
-            &GemmQ4LaunchArgs::gemm_2d(self.tmp.x_norm, lp.w_k.w, work.k, None, t, d_kv, d),
-        )?;
-        self.gemm_q4_nt.launch(
-            a,
-            stream,
-            &GemmQ4LaunchArgs::gemm_2d(self.tmp.x_norm, lp.w_v.w, work.v, None, t, d_kv, d),
+            &GemmQ4LaunchArgs::gemm_2d(self.tmp.x_norm, lp.w_qkv.w, work.qkv, None, t, d_qkv, d),
         )?;
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
-        // 5. Causal RoPE FlashAttention-2 Forward (Bnhd zero-transpose)
+        // 3. Causal RoPE FlashAttention-2 Forward (zero-copy strided packed QKV Bnhd)
+        let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
+            work.qkv,
+            self.cfg.n_heads as u32,
+            self.cfg.n_kv_heads as u32,
+            self.cfg.head_dim as u32,
+        )?;
         let mut attn_args = FlashAttnFwdLaunchArgs::new(
-            work.q,
-            work.k,
-            work.v,
+            q_v,
+            k_v,
+            v_v,
             work.attn_o,
             work.attn_lse,
             self.cfg.batch_size as u32,
@@ -3184,12 +3144,13 @@ impl Transformer4BitEngine {
             self.cfg.head_dim as u32,
         );
         attn_args.rope_theta = self.cfg.rope_theta;
-        self.flash_fwd.launch(a, stream, &attn_args)?;
+        self.flash_fwd
+            .launch_with_strides(a, stream, &attn_args, Some(qkv_strides))?;
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::FwdAttn)?;
         }
 
-        // 6. O projection (Q4 NT) -> work.x_mid
+        // 4. O projection (Q4 NT) -> work.x_mid
         self.gemm_q4_nt.launch(
             a,
             stream,
@@ -3199,7 +3160,7 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
-        // 7. Residual 1 + 8. RMSNorm 2
+        // 5. Residual 1 + 6. RMSNorm 2
         self.add_inplace.launch(a, stream, work.x_mid, x_in, td)?;
         self.rmsnorm_fwd.launch(
             a,
@@ -3216,29 +3177,32 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
 
-        // 9-10. Gate & Up projections (Q4 NT)
+        // 7. Fused Gate+Up projection (single wide Q4 NT GEMM -> [T, 2*F])
         self.gemm_q4_nt.launch(
             a,
             stream,
-            &GemmQ4LaunchArgs::gemm_2d(self.tmp.x_norm, lp.w_gate.w, work.gate, None, t, f, d),
-        )?;
-        self.gemm_q4_nt.launch(
-            a,
-            stream,
-            &GemmQ4LaunchArgs::gemm_2d(self.tmp.x_norm, lp.w_up.w, work.up, None, t, f, d),
+            &GemmQ4LaunchArgs::gemm_2d(
+                self.tmp.x_norm,
+                lp.w_gate_up.w,
+                work.gate_up,
+                None,
+                t,
+                two_f,
+                d,
+            ),
         )?;
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
-        // 11. SwiGLU Forward
+        // 8. Fused SwiGLU Forward on interleaved-row [T, 2*F] -> [T, F]
         self.swiglu_fwd
-            .launch(a, stream, work.gate, work.up, self.tmp.swiglu, tf)?;
+            .launch(a, stream, work.gate_up, self.tmp.swiglu, t, f)?;
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
 
-        // 12-13. Down projection + Residual 2 (skipped during checkpointed recompute!)
+        // 9-10. Down projection + Residual 2 (skipped during checkpointed recompute!)
         if let Some(x_out) = x_next {
             self.gemm_q4_nt.launch(
                 a,
@@ -3402,7 +3366,7 @@ impl Transformer4BitEngine {
         let slot_idx = 0usize;
         let t = self.cfg.num_tokens();
         let d = self.cfg.d_model;
-        let d_kv = self.cfg.d_kv();
+        let d_qkv = self.cfg.d_qkv();
         let f = self.cfg.d_ffn;
         let v = self.cfg.vocab_size;
 
@@ -3604,10 +3568,9 @@ impl Transformer4BitEngine {
         // Backward over layers (n_layers - 1)..=0
         let t_u32 = t as u32;
         let d_u32 = d as u32;
-        let d_kv_u32 = d_kv as u32;
+        let d_qkv_u32 = d_qkv as u32;
         let f_u32 = f as u32;
-        let td_u32 = t_u32 * d_u32;
-        let tf_u32 = t_u32 * f_u32;
+        let two_f_u32 = 2 * f_u32;
 
         for l in (0..self.cfg.n_layers).rev() {
             let lp = &self.layers[l];
@@ -3615,12 +3578,18 @@ impl Transformer4BitEngine {
             let work = self.resolve_layer_work(slot_idx, l)?;
 
             if self.cfg.checkpoint_layers {
-                // Recompute layer steps 1..=11 into Region 3 (leaves x_norm2 in tmp.x_norm & swiglu in tmp.swiglu)
+                // Recompute layer steps into Region 3 (leaves x_norm2 in tmp.x_norm & swiglu in tmp.swiglu)
                 self.forward_layer(stream, l, x_in, None, work, prof.as_deref_mut())?;
             } else {
                 // Recompute cheap elementwise swiglu & x_norm2 from saved work buffers
-                self.swiglu_fwd
-                    .launch(a, stream, work.gate, work.up, self.tmp.swiglu, tf_u32)?;
+                self.swiglu_fwd.launch(
+                    a,
+                    stream,
+                    work.gate_up,
+                    self.tmp.swiglu,
+                    t_u32,
+                    f_u32,
+                )?;
                 self.rmsnorm_fwd.launch(
                     a,
                     stream,
@@ -3674,44 +3643,30 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDx)?;
             }
 
-            // SwiGLU Backward -> (tmp.d_gate, tmp.d_up)
+            // Fused SwiGLU Backward -> tmp.d_gate_up [T, 2*F]
             self.swiglu_bwd.launch(
                 a,
                 stream,
                 self.tmp.swiglu,
-                work.gate,
-                work.up,
-                self.tmp.d_gate,
-                self.tmp.d_up,
-                tf_u32,
+                work.gate_up,
+                self.tmp.d_gate_up,
+                t_u32,
+                f_u32,
             )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
 
-            // dW_gate & dW_up [F, D] = d_{gate,up} [T, F]^T @ x_norm2 [T, D]
+            // Fused dW_gate_up [2*F, D] = d_gate_up [T, 2*F]^T @ x_norm2 [T, D]
             self.gemm_f32_tn.launch(
                 a,
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.d_gate,
+                    self.tmp.d_gate_up,
                     self.tmp.x_norm,
-                    lp.w_gate.grad,
+                    lp.w_gate_up.grad,
                     None,
-                    f_u32,
-                    d_u32,
-                    t_u32,
-                ),
-            )?;
-            self.gemm_f32_tn.launch(
-                a,
-                stream,
-                &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.d_up,
-                    self.tmp.x_norm,
-                    lp.w_up.grad,
-                    None,
-                    f_u32,
+                    two_f_u32,
                     d_u32,
                     t_u32,
                 ),
@@ -3720,39 +3675,24 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // d_x_norm2 [T, D] = d_gate @ w_gate + d_up @ w_up
+            // Fused d_x_norm2 [T, D] = d_gate_up [T, 2*F] @ w_gate_up [2*F, D] (ZERO add_inplace!)
             self.gemm_q4_nn.launch(
                 a,
                 stream,
                 &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.d_gate,
-                    lp.w_gate.w,
+                    self.tmp.d_gate_up,
+                    lp.w_gate_up.w,
                     self.tmp.d_branch,
                     None,
                     t_u32,
                     d_u32,
-                    f_u32,
-                ),
-            )?;
-            self.gemm_q4_nn.launch(
-                a,
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.d_up,
-                    lp.w_up.w,
-                    self.tmp.x_norm,
-                    None,
-                    t_u32,
-                    d_u32,
-                    f_u32,
+                    two_f_u32,
                 ),
             )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
 
-            self.add_inplace
-                .launch(a, stream, self.tmp.d_branch, self.tmp.x_norm, td_u32)?;
             // RMSNorm 2 Backward (accumulate onto residual tmp.d_x!)
             self.rmsnorm_bwd.launch(
                 a,
@@ -3808,18 +3748,30 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDx)?;
             }
 
-            // FlashAttention-2 Backward (fused inverse RoPE, causal, zero-transpose Bnhd)
+            // FlashAttention-2 Backward (fused inverse RoPE, causal, zero-copy strided packed QKV/dQKV)
+            let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
+                work.qkv,
+                self.cfg.n_heads as u32,
+                self.cfg.n_kv_heads as u32,
+                self.cfg.head_dim as u32,
+            )?;
+            let (dq_v, dk_v, dv_v, _) = flash_attn_packed_qkv_views(
+                self.tmp.dqkv,
+                self.cfg.n_heads as u32,
+                self.cfg.n_kv_heads as u32,
+                self.cfg.head_dim as u32,
+            )?;
             let bwd_args = FlashAttnBwdLaunchArgs {
-                q: work.q,
-                k: work.k,
-                v: work.v,
+                q: q_v,
+                k: k_v,
+                v: v_v,
                 o: work.attn_o,
                 d_o: self.tmp.d_branch,
                 lse: work.attn_lse,
                 d_vec: self.tmp.d_vec,
-                dq: self.tmp.dq,
-                dk: self.tmp.dk,
-                dv: self.tmp.dv,
+                dq: dq_v,
+                dk: dk_v,
+                dv: dv_v,
                 batch: self.cfg.batch_size as u32,
                 num_q_heads: self.cfg.n_heads as u32,
                 num_kv_heads: self.cfg.n_kv_heads as u32,
@@ -3828,7 +3780,8 @@ impl Transformer4BitEngine {
                 rope_theta: self.cfg.rope_theta,
                 pos_offset: 0,
             };
-            self.flash_bwd.launch(a, stream, &bwd_args)?;
+            self.flash_bwd
+                .launch_with_strides(a, stream, &bwd_args, Some(qkv_strides))?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdAttn)?;
             }
@@ -3849,42 +3802,16 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
 
-            // dW_q, dW_k, dW_v (F32 TN)
+            // Fused dW_qkv [D_qkv, D] = dqkv [T, D_qkv]^T @ x_norm1 [T, D] (F32 TN)
             self.gemm_f32_tn.launch(
                 a,
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.dq,
+                    self.tmp.dqkv,
                     self.tmp.x_norm,
-                    lp.w_q.grad,
+                    lp.w_qkv.grad,
                     None,
-                    d_u32,
-                    d_u32,
-                    t_u32,
-                ),
-            )?;
-            self.gemm_f32_tn.launch(
-                a,
-                stream,
-                &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.dk,
-                    self.tmp.x_norm,
-                    lp.w_k.grad,
-                    None,
-                    d_kv_u32,
-                    d_u32,
-                    t_u32,
-                ),
-            )?;
-            self.gemm_f32_tn.launch(
-                a,
-                stream,
-                &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.dv,
-                    self.tmp.x_norm,
-                    lp.w_v.grad,
-                    None,
-                    d_kv_u32,
+                    d_qkv_u32,
                     d_u32,
                     t_u32,
                 ),
@@ -3893,59 +3820,23 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // d_x_norm1 = dq @ w_q + dk @ w_k + dv @ w_v (Q4 NN)
+            // Fused d_x_norm1 [T, D] = dqkv [T, D_qkv] @ w_qkv [D_qkv, D] (Q4 NN, ZERO add_inplace!)
             self.gemm_q4_nn.launch(
                 a,
                 stream,
                 &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.dq,
-                    lp.w_q.w,
+                    self.tmp.dqkv,
+                    lp.w_qkv.w,
                     self.tmp.d_branch,
                     None,
                     t_u32,
                     d_u32,
-                    d_u32,
-                ),
-            )?;
-            self.gemm_q4_nn.launch(
-                a,
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.dk,
-                    lp.w_k.w,
-                    self.tmp.x_norm,
-                    None,
-                    t_u32,
-                    d_u32,
-                    d_kv_u32,
+                    d_qkv_u32,
                 ),
             )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
-            self.add_inplace
-                .launch(a, stream, self.tmp.d_branch, self.tmp.x_norm, td_u32)?;
-            if let Some(p) = prof.as_deref_mut() {
-                p.mark(ProfBucket::NormsSwiglu)?;
-            }
-            self.gemm_q4_nn.launch(
-                a,
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.dv,
-                    lp.w_v.w,
-                    self.tmp.x_norm,
-                    None,
-                    t_u32,
-                    d_u32,
-                    d_kv_u32,
-                ),
-            )?;
-            if let Some(p) = prof.as_deref_mut() {
-                p.mark(ProfBucket::BwdDx)?;
-            }
-            self.add_inplace
-                .launch(a, stream, self.tmp.d_branch, self.tmp.x_norm, td_u32)?;
 
             // RMSNorm 1 Backward (accumulate onto residual tmp.d_x!)
             self.rmsnorm_bwd.launch(
@@ -4025,13 +3916,10 @@ impl Transformer4BitEngine {
         step_f32(self.w_emb)?;
         for lp in &self.layers {
             step_f32(lp.gamma1)?;
-            step_q4(lp.w_q)?;
-            step_q4(lp.w_k)?;
-            step_q4(lp.w_v)?;
+            step_q4(lp.w_qkv)?;
             step_q4(lp.w_o)?;
             step_f32(lp.gamma2)?;
-            step_q4(lp.w_gate)?;
-            step_q4(lp.w_up)?;
+            step_q4(lp.w_gate_up)?;
             step_q4(lp.w_down)?;
         }
         step_f32(self.gamma_final)?;
@@ -4304,13 +4192,10 @@ mod tests {
             let lf = &eng_full.layers[l];
             let lc = &eng_ckpt.layers[l];
             check_grad("gamma1", lf.gamma1.grad, lc.gamma1.grad);
-            check_grad("w_q", lf.w_q.grad, lc.w_q.grad);
-            check_grad("w_k", lf.w_k.grad, lc.w_k.grad);
-            check_grad("w_v", lf.w_v.grad, lc.w_v.grad);
+            check_grad("w_qkv", lf.w_qkv.grad, lc.w_qkv.grad);
             check_grad("w_o", lf.w_o.grad, lc.w_o.grad);
             check_grad("gamma2", lf.gamma2.grad, lc.gamma2.grad);
-            check_grad("w_gate", lf.w_gate.grad, lc.w_gate.grad);
-            check_grad("w_up", lf.w_up.grad, lc.w_up.grad);
+            check_grad("w_gate_up", lf.w_gate_up.grad, lc.w_gate_up.grad);
             check_grad("w_down", lf.w_down.grad, lc.w_down.grad);
         }
     }
@@ -4334,7 +4219,8 @@ mod tests {
         let g_gamma2_1 = read_f32_slice(eng.arena.arena(), stream, eng.layers[1].gamma2.grad);
         let g_gamma_final = read_f32_slice(eng.arena.arena(), stream, eng.gamma_final.grad);
         let g_w_down_1 = read_f32_slice(eng.arena.arena(), stream, eng.layers[1].w_down.grad);
-        let g_w_q_0 = read_f32_slice(eng.arena.arena(), stream, eng.layers[0].w_q.grad);
+        let g_w_gate_up_1 = read_f32_slice(eng.arena.arena(), stream, eng.layers[1].w_gate_up.grad);
+        let g_w_qkv_0 = read_f32_slice(eng.arena.arena(), stream, eng.layers[0].w_qkv.grad);
 
         // 1. Check FP32 parameter finite differences (w_emb, gamma1, gamma2, gamma_final)
         let eps = 2e-3f32;
@@ -4378,8 +4264,10 @@ mod tests {
         let gf_slice = eng.gamma_final.w;
         let l1_wd_slice = eng.layers[1].w_down.w;
         let l1_wd_numel = eng.layers[1].w_down.numel;
-        let l0_wq_slice = eng.layers[0].w_q.w;
-        let l0_wq_numel = eng.layers[0].w_q.numel;
+        let l1_wgu_slice = eng.layers[1].w_gate_up.w;
+        let l1_wgu_numel = eng.layers[1].w_gate_up.numel;
+        let l0_wqkv_slice = eng.layers[0].w_qkv.w;
+        let l0_wqkv_numel = eng.layers[0].w_qkv.numel;
 
         check_fp32_param(
             &mut eng,
@@ -4411,16 +4299,18 @@ mod tests {
         );
 
         // 2. Check Q4 linear layer dW via exact +/-1 nibble perturbation (h = group scale!)
-        let check_q4_param = |eng: &mut Transformer4BitEngine,
+        let check_q4_range = |eng: &mut Transformer4BitEngine,
                               name: &str,
                               param_w: BufferSlice,
                               numel: usize,
+                              start: usize,
+                              end: usize,
                               analytic: &[f32]| {
             let gs = eng.cfg.q4_group_size;
             let layout = q4_layout(numel, gs).unwrap();
             let mut raw = read_bytes_slice(eng.arena.arena(), stream, param_w);
             let mut checked = 0usize;
-            for idx in (0..numel).step_by(37) {
+            for idx in (start..end).step_by(37) {
                 let grp = idx / gs;
                 let s_off = layout.scales_offset + grp * 4;
                 let s = f32::from_le_bytes(raw[s_off..s_off + 4].try_into().unwrap());
@@ -4470,27 +4360,143 @@ mod tests {
                     "Q4 FD mismatch for {name}[{idx}] (s={s:.5}): analytic={an:.6}, fd={fd:.6}, abs={abs_err:.6}, rel={rel_err:.4}"
                 );
                 checked += 1;
-                if checked >= 6 {
+                if checked >= 4 {
                     break;
                 }
             }
-            assert!(checked >= 3, "expected >= 3 checked elements for {name}");
+            assert!(checked >= 2, "expected >= 2 checked elements for {name}");
         };
 
-        check_q4_param(
+        check_q4_range(
             &mut eng,
             "layer1.w_down",
             l1_wd_slice,
             l1_wd_numel,
+            0,
+            l1_wd_numel,
             &g_w_down_1,
         );
-        check_q4_param(
+        // Check BOTH Gate [0..F*D) and Up [F*D..2*F*D) regions of fused w_gate_up
+        let half_gu = l1_wgu_numel / 2;
+        check_q4_range(
             &mut eng,
-            "layer0.w_q",
-            l0_wq_slice,
-            l0_wq_numel,
-            &g_w_q_0,
+            "layer1.w_gate_up[gate]",
+            l1_wgu_slice,
+            l1_wgu_numel,
+            0,
+            half_gu,
+            &g_w_gate_up_1,
         );
+        check_q4_range(
+            &mut eng,
+            "layer1.w_gate_up[up]",
+            l1_wgu_slice,
+            l1_wgu_numel,
+            half_gu,
+            l1_wgu_numel,
+            &g_w_gate_up_1,
+        );
+        // Check ALL THREE Q, K, and V regions of fused w_qkv (MHA: thirds of w_qkv)
+        let third_qkv = l0_wqkv_numel / 3;
+        check_q4_range(
+            &mut eng,
+            "layer0.w_qkv[q]",
+            l0_wqkv_slice,
+            l0_wqkv_numel,
+            0,
+            third_qkv,
+            &g_w_qkv_0,
+        );
+        check_q4_range(
+            &mut eng,
+            "layer0.w_qkv[k]",
+            l0_wqkv_slice,
+            l0_wqkv_numel,
+            third_qkv,
+            2 * third_qkv,
+            &g_w_qkv_0,
+        );
+        check_q4_range(
+            &mut eng,
+            "layer0.w_qkv[v]",
+            l0_wqkv_slice,
+            l0_wqkv_numel,
+            2 * third_qkv,
+            l0_wqkv_numel,
+            &g_w_qkv_0,
+        );
+    }
+
+    #[test]
+    fn swiglu_interleaved_fwd_bwd_matches_cpu_ref() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let mut arena = VramArena::new(&ctx, 16 * 1024 * 1024).expect("arena");
+        let fwd = SwiGluFwdKernel::compile(&ctx, TargetArch::Sm61).expect("swiglu_fwd");
+        let bwd = SwiGluBwdKernel::compile(&ctx, TargetArch::Sm61).expect("swiglu_bwd");
+
+        // Test both v4-aligned (H=2048) and odd scalar fallback (H=131)
+        for &(t, h) in &[(17usize, 2048usize), (13usize, 131usize)] {
+            let mut rng = SplitMix64::new(0x517C_C1B7_2722_0A95 ^ ((t * h) as u64));
+            let gate_up = rng.fill_vec(t * 2 * h, 2.5);
+            let d_out = rng.fill_vec(t * h, 1.5);
+
+            let mut out_ref = vec![0.0f32; t * h];
+            let mut d_gu_ref = vec![0.0f32; t * 2 * h];
+            for row in 0..t {
+                for c in 0..h {
+                    let g = gate_up[row * 2 * h + c] as f64;
+                    let u = gate_up[row * 2 * h + h + c] as f64;
+                    let dy = d_out[row * h + c] as f64;
+                    let sig = 1.0 / (1.0 + (-g).exp());
+                    let silu = g * sig;
+                    out_ref[row * h + c] = (silu * u) as f32;
+                    d_gu_ref[row * 2 * h + c] = (dy * u * sig * (1.0 + g * (1.0 - sig))) as f32;
+                    d_gu_ref[row * 2 * h + h + c] = (dy * silu) as f32;
+                }
+            }
+
+            arena.reset();
+            let gu_dev = arena.alloc_aligned(gate_up.len() * 4).unwrap();
+            let out_dev = arena.alloc_aligned(out_ref.len() * 4).unwrap();
+            let do_dev = arena.alloc_aligned(d_out.len() * 4).unwrap();
+            let dgu_dev = arena.alloc_aligned(d_gu_ref.len() * 4).unwrap();
+            write_f32_slice(&arena, ctx.compute_stream(), gu_dev, &gate_up);
+            write_f32_slice(&arena, ctx.compute_stream(), do_dev, &d_out);
+
+            fwd.launch(&arena, ctx.compute_stream(), gu_dev, out_dev, t as u32, h as u32)
+                .unwrap();
+            bwd.launch(
+                &arena,
+                ctx.compute_stream(),
+                do_dev,
+                gu_dev,
+                dgu_dev,
+                t as u32,
+                h as u32,
+            )
+            .unwrap();
+
+            let out_gpu = read_f32_slice(&arena, ctx.compute_stream(), out_dev);
+            let dgu_gpu = read_f32_slice(&arena, ctx.compute_stream(), dgu_dev);
+            let fwd_err = out_gpu
+                .iter()
+                .zip(out_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let bwd_err = dgu_gpu
+                .iter()
+                .zip(d_gu_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                fwd_err < 1e-5,
+                "SwiGLU fwd mismatch (T={t}, H={h}): max_err={fwd_err}"
+            );
+            assert!(
+                bwd_err < 1e-5,
+                "SwiGLU bwd mismatch (T={t}, H={h}): max_err={bwd_err}"
+            );
+        }
     }
 
     #[test]

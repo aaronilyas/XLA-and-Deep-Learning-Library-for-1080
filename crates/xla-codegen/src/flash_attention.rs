@@ -247,6 +247,68 @@ pub struct FlashAttnBwdLaunchArgs {
     pub pos_offset: u32,
 }
 
+/// Optional explicit per-token row strides (in `f32` elements) for zero-copy strided
+/// [`FlashAttnLayout::Bnhd`] `Q`, `K`, `V` (and `dQ`, `dK`, `dV`) tensors, such as a fused
+/// packed QKV projection output `[B, N, D_q + D_k + D_v]`.
+///
+/// Output `O` and upstream gradient `dO` remain contiguous `[B, N, H_q, D]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlashAttnQkvStrides {
+    /// Row stride in `f32` elements between consecutive tokens in `Q` (and `dQ` in backward).
+    pub q_row_stride_elems: u32,
+    /// Row stride in `f32` elements between consecutive tokens in `K` (and `dK` in backward).
+    pub k_row_stride_elems: u32,
+    /// Row stride in `f32` elements between consecutive tokens in `V` (and `dV` in backward).
+    pub v_row_stride_elems: u32,
+}
+
+impl FlashAttnQkvStrides {
+    /// Row strides for a fused packed QKV buffer of shape `[B, N, D_q + 2 * D_kv]`
+    /// where `D_q = num_q_heads * head_dim` and `D_kv = num_kv_heads * head_dim`.
+    #[inline]
+    pub const fn packed_qkv(num_q_heads: u32, num_kv_heads: u32, head_dim: u32) -> Self {
+        let total = (num_q_heads + 2 * num_kv_heads) * head_dim;
+        Self {
+            q_row_stride_elems: total,
+            k_row_stride_elems: total,
+            v_row_stride_elems: total,
+        }
+    }
+}
+
+/// Splits a fused packed QKV buffer `[B, N, D_q + 2 * D_kv]` into zero-copy `(q, k, v)`
+/// [`BufferSlice`] views and matching [`FlashAttnQkvStrides`].
+pub fn flash_attn_packed_qkv_views(
+    qkv: BufferSlice,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+) -> Result<(BufferSlice, BufferSlice, BufferSlice, FlashAttnQkvStrides)> {
+    let d_q_bytes = (num_q_heads as usize)
+        .checked_mul(head_dim as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| CodegenError::InvalidLaunch("packed QKV D_q overflow".into()))?;
+    let d_kv_bytes = (num_kv_heads as usize)
+        .checked_mul(head_dim as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| CodegenError::InvalidLaunch("packed QKV D_kv overflow".into()))?;
+    let v_off = d_q_bytes
+        .checked_add(d_kv_bytes)
+        .ok_or_else(|| CodegenError::InvalidLaunch("packed QKV offset overflow".into()))?;
+    if qkv.len < v_off + d_kv_bytes {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "packed QKV buffer too small: {} bytes, need >= {}",
+            qkv.len,
+            v_off + d_kv_bytes
+        )));
+    }
+    let q = qkv;
+    let k = qkv.subslice(d_q_bytes, qkv.len - d_q_bytes)?;
+    let v = qkv.subslice(v_off, qkv.len - v_off)?;
+    let strides = FlashAttnQkvStrides::packed_qkv(num_q_heads, num_kv_heads, head_dim);
+    Ok((q, k, v, strides))
+}
+
 /// Byte size of the `L` (log-sum-exp) buffer: strictly `O(B * H_q * N)` (`B * H_q * N * 4`).
 #[inline]
 pub fn flash_attn_lse_bytes(batch: u32, num_q_heads: u32, seq_len: u32) -> usize {
@@ -299,6 +361,29 @@ fn emit_head_base_and_stride(
             writeln!(out, "    shl.b32 {out_row_stride_r}, {num_heads_reg}, {d_shift};").unwrap();
         }
     }
+}
+
+/// Emits 64-bit byte-offset calculation for `(b, h)` in `Bnhd` layout with an explicit 32-bit
+/// per-token byte stride `row_stride_r`.
+///
+/// Uses scratch registers `%rd_tmp0`, `%rd_tmp1`.
+#[allow(clippy::too_many_arguments)]
+fn emit_bnhd_head_base_with_stride(
+    out: &mut String,
+    head_dim: u32,
+    b_reg: &str,
+    h_reg: &str,
+    seq_len_reg: &str,
+    row_stride_r: &str,
+    out_off_rd: &str,
+) {
+    let d_shift = if head_dim == 64 { 8u32 } else { 9u32 };
+    writeln!(out, "    mul.wide.u32 %rd_tmp0, {b_reg}, {seq_len_reg};").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, {row_stride_r};").unwrap();
+    writeln!(out, "    mul.lo.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, {h_reg};").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp1, %rd_tmp1, {d_shift};").unwrap();
+    writeln!(out, "    add.u64 {out_off_rd}, %rd_tmp0, %rd_tmp1;").unwrap();
 }
 
 /// Emits in-register RoPE rotation (forward or inverse) on pair `(x0, x1)` using precomputed `freq_reg`
@@ -530,7 +615,10 @@ pub fn emit_flash_attn_fwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    .param .u32 p_seq_len,").unwrap();
     writeln!(out, "    .param .f32 p_scale,").unwrap();
     writeln!(out, "    .param .f32 p_rope_step,").unwrap();
-    writeln!(out, "    .param .u32 p_pos_offset").unwrap();
+    writeln!(out, "    .param .u32 p_pos_offset,").unwrap();
+    writeln!(out, "    .param .u32 p_q_rstride_bytes,").unwrap();
+    writeln!(out, "    .param .u32 p_k_rstride_bytes,").unwrap();
+    writeln!(out, "    .param .u32 p_v_rstride_bytes").unwrap();
     writeln!(out, ") {{").unwrap();
     writeln!(out, "    .shared .align 16 .b8 smem[{total_smem}];").unwrap();
 
@@ -606,33 +694,87 @@ pub fn emit_flash_attn_fwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    div.u32 %r_hkv, %r_hq, %r_gqa;").unwrap();
 
     // Advance Q/O, K/V, LSE pointers to (b, h)
-    emit_head_base_and_stride(
-        &mut out,
-        config.layout,
-        d,
-        "%r_b",
-        "%r_hq",
-        "%r_hq_cnt",
-        "%r_seq_len",
-        "%rd_tmp0",
-        "%r_q_rstride",
-    );
-    writeln!(out, "    add.u64 %rd_q, %rd_q, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_o, %rd_o, %rd_tmp0;").unwrap();
+    let d_shift = if d == 64 { 8u32 } else { 9u32 };
+    match config.layout {
+        FlashAttnLayout::Bhnd => {
+            emit_head_base_and_stride(
+                &mut out,
+                config.layout,
+                d,
+                "%r_b",
+                "%r_hq",
+                "%r_hq_cnt",
+                "%r_seq_len",
+                "%rd_tmp0",
+                "%r_q_rstride",
+            );
+            writeln!(out, "    add.u64 %rd_q, %rd_q, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_o, %rd_o, %rd_tmp0;").unwrap();
 
-    emit_head_base_and_stride(
-        &mut out,
-        config.layout,
-        d,
-        "%r_b",
-        "%r_hkv",
-        "%r_hkv_cnt",
-        "%r_seq_len",
-        "%rd_tmp0",
-        "%r_kv_rstride",
-    );
-    writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
+            emit_head_base_and_stride(
+                &mut out,
+                config.layout,
+                d,
+                "%r_b",
+                "%r_hkv",
+                "%r_hkv_cnt",
+                "%r_seq_len",
+                "%rd_tmp0",
+                "%r_kv_rstride",
+            );
+            writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
+        }
+        FlashAttnLayout::Bnhd => {
+            writeln!(out, "    ld.param.u32 %r_q_rstride, [p_q_rstride_bytes];").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hq",
+                "%r_seq_len",
+                "%r_q_rstride",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_q, %rd_q, %rd_tmp0;").unwrap();
+
+            writeln!(out, "    shl.b32 %r_tmp1, %r_hq_cnt, {d_shift};").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hq",
+                "%r_seq_len",
+                "%r_tmp1",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_o, %rd_o, %rd_tmp0;").unwrap();
+
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hkv",
+                "%r_seq_len",
+                "%r_kv_rstride",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
+
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hkv",
+                "%r_seq_len",
+                "%r_kv_rstride",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
+        }
+    }
 
     writeln!(out, "    mad.lo.u32 %r_hidx, %r_b, %r_hq_cnt, %r_hq;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_hidx, %r_seq_len;").unwrap();
@@ -656,6 +798,10 @@ pub fn emit_flash_attn_fwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
         config.apply_rope,
         "LD_Q",
     );
+    // After LD_Q, global Q is dead; reuse %r_q_rstride as contiguous O row byte stride for epilogue.
+    if config.layout == FlashAttnLayout::Bnhd {
+        writeln!(out, "    shl.b32 %r_q_rstride, %r_hq_cnt, {d_shift};").unwrap();
+    }
 
     // Precompute per-thread SMEM base pointers for matmuls
     // Qs[ty * MR][0]
@@ -710,6 +856,9 @@ pub fn emit_flash_attn_fwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    mul.lo.u32 %r_k_start, %r_k_blk, {bc};").unwrap();
 
     // Load K tile into Ks (with RoPE if enabled)
+    if config.layout == FlashAttnLayout::Bnhd {
+        writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
+    }
     emit_load_tile_to_smem(
         &mut out,
         "%rd_k",
@@ -724,6 +873,9 @@ pub fn emit_flash_attn_fwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     );
     // For D=64, Vs is separate so load V right here before the single bar.sync!
     if d == 64 {
+        if config.layout == FlashAttnLayout::Bnhd {
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
+        }
         emit_load_tile_to_smem(
             &mut out,
             "%rd_v",
@@ -865,6 +1017,9 @@ pub fn emit_flash_attn_fwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     // For D=128, load V into shared KVs after all threads finish reading Ks
     if d == 128 {
         writeln!(out, "    bar.sync 0;").unwrap();
+        if config.layout == FlashAttnLayout::Bnhd {
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
+        }
         emit_load_tile_to_smem(
             &mut out,
             "%rd_v",
@@ -1071,12 +1226,24 @@ impl FlashAttnFwdKernel {
         )
     }
 
-    /// Launches the forward kernel asynchronously on `stream`.
+    /// Launches the forward kernel asynchronously on `stream` (contiguous `Bhnd` or `Bnhd`).
     pub fn launch(
         &self,
         arena: &VramArena,
         stream: &GpuStream,
         args: &FlashAttnFwdLaunchArgs,
+    ) -> Result<()> {
+        self.launch_with_strides(arena, stream, args, None)
+    }
+
+    /// Launches the forward kernel asynchronously on `stream` with optional explicit per-token
+    /// row strides for zero-copy strided [`FlashAttnLayout::Bnhd`] `Q`, `K`, `V` tensors.
+    pub fn launch_with_strides(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &FlashAttnFwdLaunchArgs,
+        strides: Option<FlashAttnQkvStrides>,
     ) -> Result<()> {
         validate_common_launch(
             self.config,
@@ -1086,24 +1253,27 @@ impl FlashAttnFwdKernel {
             args.seq_len,
             args.rope_theta,
         )?;
-        let q_bytes = tensor_bytes(
+        let (mut q_rstride_bytes, mut k_rstride_bytes, mut v_rstride_bytes, q_req, k_req, v_req) =
+            resolve_qkv_strides_and_bytes(
+                self.config,
+                args.batch,
+                args.num_q_heads,
+                args.num_kv_heads,
+                args.seq_len,
+                strides,
+            )?;
+        let o_bytes = tensor_bytes(
             args.batch,
             args.num_q_heads,
             args.seq_len,
             self.config.head_dim,
         )?;
-        let kv_bytes = tensor_bytes(
-            args.batch,
-            args.num_kv_heads,
-            args.seq_len,
-            self.config.head_dim,
-        )?;
         let lse_bytes = flash_attn_lse_bytes(args.batch, args.num_q_heads, args.seq_len);
 
-        check_slice_len("q", args.q, q_bytes)?;
-        check_slice_len("k", args.k, kv_bytes)?;
-        check_slice_len("v", args.v, kv_bytes)?;
-        check_slice_len("o", args.o, q_bytes)?;
+        check_slice_len("q", args.q, q_req)?;
+        check_slice_len("k", args.k, k_req)?;
+        check_slice_len("v", args.v, v_req)?;
+        check_slice_len("o", args.o, o_bytes)?;
         check_slice_len("lse", args.lse, lse_bytes)?;
 
         let mut p_q = arena.device_ptr(args.q)?;
@@ -1128,7 +1298,7 @@ impl FlashAttnFwdKernel {
         let grid = [args.seq_len.div_ceil(br), args.num_q_heads, args.batch];
         let block = [FLASH_ATTN_THREADS, 1, 1];
 
-        let mut params: [*mut c_void; 12] = [
+        let mut params: [*mut c_void; 15] = [
             (&mut p_q as *mut u64).cast(),
             (&mut p_k as *mut u64).cast(),
             (&mut p_v as *mut u64).cast(),
@@ -1141,6 +1311,9 @@ impl FlashAttnFwdKernel {
             (&mut scale as *mut f32).cast(),
             (&mut rope_step as *mut f32).cast(),
             (&mut pos_offset as *mut u32).cast(),
+            (&mut q_rstride_bytes as *mut u32).cast(),
+            (&mut k_rstride_bytes as *mut u32).cast(),
+            (&mut v_rstride_bytes as *mut u32).cast(),
         ];
 
         unsafe {
@@ -1327,7 +1500,10 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    .param .u32 p_seq_len,").unwrap();
     writeln!(out, "    .param .f32 p_scale,").unwrap();
     writeln!(out, "    .param .f32 p_rope_step,").unwrap();
-    writeln!(out, "    .param .u32 p_pos_offset").unwrap();
+    writeln!(out, "    .param .u32 p_pos_offset,").unwrap();
+    writeln!(out, "    .param .u32 p_q_rstride_bytes,").unwrap();
+    writeln!(out, "    .param .u32 p_k_rstride_bytes,").unwrap();
+    writeln!(out, "    .param .u32 p_v_rstride_bytes").unwrap();
     writeln!(out, ") {{").unwrap();
     writeln!(out, "    .shared .align 16 .b8 smem[{total_smem}];").unwrap();
 
@@ -1336,7 +1512,7 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    .reg .u32 %r_tid, %r_ty, %r_tx, %r_tx16, %r_smem, %r_soff;").unwrap();
     writeln!(out, "    .reg .u32 %r_b, %r_hkv, %r_hq, %r_hq_end, %r_hq_cnt, %r_hkv_cnt, %r_gqa;").unwrap();
     writeln!(out, "    .reg .u32 %r_seq_len, %r_j_blk, %r_j_start, %r_i_blk, %r_i_start, %r_num_i_blks;").unwrap();
-    writeln!(out, "    .reg .u32 %r_q_rstride, %r_kv_rstride, %r_hidx, %r_pos_off, %r_pos;").unwrap();
+    writeln!(out, "    .reg .u32 %r_q_rstride, %r_o_rstride, %r_kv_rstride, %r_hidx, %r_pos_off, %r_pos;").unwrap();
     writeln!(out, "    .reg .u32 %r_lr, %r_gr, %r_row, %r_col, %r_k, %r_tmp0, %r_tmp1;").unwrap();
     writeln!(out, "    .reg .u32 %r_qs_row, %r_dos_row, %r_ks_c0, %r_vs_c0;").unwrap();
     if mc == 2 {
@@ -1422,27 +1598,62 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    mov.u32 %r_b, %ctaid.z;").unwrap();
 
     // Advance K, V, dK, dV to (b, h_kv)
-    emit_head_base_and_stride(
-        &mut out,
-        config.layout,
-        d,
-        "%r_b",
-        "%r_hkv",
-        "%r_hkv_cnt",
-        "%r_seq_len",
-        "%rd_tmp0",
-        "%r_kv_rstride",
-    );
-    writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_dk, %rd_dk, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_dv, %rd_dv, %rd_tmp0;").unwrap();
+    let d_shift = if d == 64 { 8u32 } else { 9u32 };
+    match config.layout {
+        FlashAttnLayout::Bhnd => {
+            emit_head_base_and_stride(
+                &mut out,
+                config.layout,
+                d,
+                "%r_b",
+                "%r_hkv",
+                "%r_hkv_cnt",
+                "%r_seq_len",
+                "%rd_tmp0",
+                "%r_kv_rstride",
+            );
+            writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_dk, %rd_dk, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_dv, %rd_dv, %rd_tmp0;").unwrap();
+        }
+        FlashAttnLayout::Bnhd => {
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hkv",
+                "%r_seq_len",
+                "%r_kv_rstride",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_dk, %rd_dk, %rd_tmp0;").unwrap();
+
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hkv",
+                "%r_seq_len",
+                "%r_kv_rstride",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_dv, %rd_dv, %rd_tmp0;").unwrap();
+        }
+    }
 
     if config.apply_rope {
         emit_precompute_rope_freqs(&mut out, d_chunks);
     }
 
     // Load K_j (with forward RoPE if enabled) and V_j ONCE into SMEM
+    if config.layout == FlashAttnLayout::Bnhd {
+        writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
+    }
     emit_load_tile_to_smem(
         &mut out,
         "%rd_k",
@@ -1455,6 +1666,9 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
         config.apply_rope,
         "LD_KJ",
     );
+    if config.layout == FlashAttnLayout::Bnhd {
+        writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
+    }
     emit_load_tile_to_smem(
         &mut out,
         "%rd_v",
@@ -1507,20 +1721,51 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     writeln!(out, "    @!%p_hq_loop bra HQ_LOOP_END;").unwrap();
 
     // Compute per-h_q base pointers for Q, dO, dQ, LSE, D_vec
-    emit_head_base_and_stride(
-        &mut out,
-        config.layout,
-        d,
-        "%r_b",
-        "%r_hq",
-        "%r_hq_cnt",
-        "%r_seq_len",
-        "%rd_tmp0",
-        "%r_q_rstride",
-    );
-    writeln!(out, "    add.u64 %rd_q, %rd_q_root, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_do, %rd_do_root, %rd_tmp0;").unwrap();
-    writeln!(out, "    add.u64 %rd_dq, %rd_dq_root, %rd_tmp0;").unwrap();
+    match config.layout {
+        FlashAttnLayout::Bhnd => {
+            emit_head_base_and_stride(
+                &mut out,
+                config.layout,
+                d,
+                "%r_b",
+                "%r_hq",
+                "%r_hq_cnt",
+                "%r_seq_len",
+                "%rd_tmp0",
+                "%r_q_rstride",
+            );
+            writeln!(out, "    mov.u32 %r_o_rstride, %r_q_rstride;").unwrap();
+            writeln!(out, "    add.u64 %rd_q, %rd_q_root, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_do, %rd_do_root, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_dq, %rd_dq_root, %rd_tmp0;").unwrap();
+        }
+        FlashAttnLayout::Bnhd => {
+            writeln!(out, "    ld.param.u32 %r_q_rstride, [p_q_rstride_bytes];").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hq",
+                "%r_seq_len",
+                "%r_q_rstride",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_q, %rd_q_root, %rd_tmp0;").unwrap();
+            writeln!(out, "    add.u64 %rd_dq, %rd_dq_root, %rd_tmp0;").unwrap();
+
+            writeln!(out, "    shl.b32 %r_o_rstride, %r_hq_cnt, {d_shift};").unwrap();
+            emit_bnhd_head_base_with_stride(
+                &mut out,
+                d,
+                "%r_b",
+                "%r_hq",
+                "%r_seq_len",
+                "%r_o_rstride",
+                "%rd_tmp0",
+            );
+            writeln!(out, "    add.u64 %rd_do, %rd_do_root, %rd_tmp0;").unwrap();
+        }
+    }
 
     writeln!(out, "    mad.lo.u32 %r_hidx, %r_b, %r_hq_cnt, %r_hq;").unwrap();
     writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_hidx, %r_seq_len;").unwrap();
@@ -1558,7 +1803,7 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
     emit_load_tile_to_smem(
         &mut out,
         "%rd_do",
-        "%r_q_rstride",
+        "%r_o_rstride",
         "%r_i_start",
         off_do,
         br,
@@ -1904,6 +2149,9 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
             }
         }
 
+        if config.layout == FlashAttnLayout::Bnhd {
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_k_rstride_bytes];").unwrap();
+        }
         writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_kv_rstride, %rd_dk;").unwrap();
         writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tx16;").unwrap();
         for c in 0..d_chunks {
@@ -1923,6 +2171,9 @@ pub fn emit_flash_attn_bwd_ptx(config: FlashAttnConfig, kernel_name: &str) -> Re
             }
         }
 
+        if config.layout == FlashAttnLayout::Bnhd {
+            writeln!(out, "    ld.param.u32 %r_kv_rstride, [p_v_rstride_bytes];").unwrap();
+        }
         writeln!(out, "    mad.wide.u32 %rd_addr, %r_col, %r_kv_rstride, %rd_dv;").unwrap();
         writeln!(out, "    add.u64 %rd_addr, %rd_addr, %rd_tx16;").unwrap();
         for c in 0..d_chunks {
@@ -2030,12 +2281,30 @@ impl FlashAttnBwdKernel {
         )
     }
 
-    /// Zeroes `args.dq`, computes `D_vec = sum(dO * O)`, and computes `(dQ, dK, dV)` asynchronously.
+    /// Zeroes `args.dq`, computes `D_vec = sum(dO * O)`, and computes `(dQ, dK, dV)` asynchronously
+    /// for contiguous `Bhnd` or `Bnhd` tensors.
     pub fn launch(
         &self,
         arena: &VramArena,
         stream: &GpuStream,
         args: &FlashAttnBwdLaunchArgs,
+    ) -> Result<()> {
+        self.launch_with_strides(arena, stream, args, None)
+    }
+
+    /// Zeroes `args.dq`, computes `D_vec = sum(dO * O)`, and computes `(dQ, dK, dV)` asynchronously
+    /// with optional explicit per-token row strides for zero-copy strided [`FlashAttnLayout::Bnhd`]
+    /// `Q/K/V` and `dQ/dK/dV` tensors (e.g., fused packed QKV `[B, N, D_q + 2*D_kv]`).
+    ///
+    /// Note: `args.dq` is zeroed via `memset_zero_async` before atomic `dQ` accumulation. When
+    /// `dQ/dK/dV` are packed in a single `dqkv` buffer (`args.dq` = full `dqkv`), this zeroes the
+    /// entire `dqkv` buffer once before `dQ` atomics and non-atomic `dK`/`dV` stores.
+    pub fn launch_with_strides(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &FlashAttnBwdLaunchArgs,
+        strides: Option<FlashAttnQkvStrides>,
     ) -> Result<()> {
         validate_common_launch(
             self.config,
@@ -2045,30 +2314,33 @@ impl FlashAttnBwdKernel {
             args.seq_len,
             args.rope_theta,
         )?;
-        let q_bytes = tensor_bytes(
+        let (mut q_rstride_bytes, mut k_rstride_bytes, mut v_rstride_bytes, q_req, k_req, v_req) =
+            resolve_qkv_strides_and_bytes(
+                self.config,
+                args.batch,
+                args.num_q_heads,
+                args.num_kv_heads,
+                args.seq_len,
+                strides,
+            )?;
+        let o_bytes = tensor_bytes(
             args.batch,
             args.num_q_heads,
             args.seq_len,
             self.config.head_dim,
         )?;
-        let kv_bytes = tensor_bytes(
-            args.batch,
-            args.num_kv_heads,
-            args.seq_len,
-            self.config.head_dim,
-        )?;
         let lse_bytes = flash_attn_lse_bytes(args.batch, args.num_q_heads, args.seq_len);
 
-        check_slice_len("q", args.q, q_bytes)?;
-        check_slice_len("k", args.k, kv_bytes)?;
-        check_slice_len("v", args.v, kv_bytes)?;
-        check_slice_len("o", args.o, q_bytes)?;
-        check_slice_len("d_o", args.d_o, q_bytes)?;
+        check_slice_len("q", args.q, q_req)?;
+        check_slice_len("k", args.k, k_req)?;
+        check_slice_len("v", args.v, v_req)?;
+        check_slice_len("o", args.o, o_bytes)?;
+        check_slice_len("d_o", args.d_o, o_bytes)?;
         check_slice_len("lse", args.lse, lse_bytes)?;
         check_slice_len("d_vec", args.d_vec, lse_bytes)?;
-        check_slice_len("dq", args.dq, q_bytes)?;
-        check_slice_len("dk", args.dk, kv_bytes)?;
-        check_slice_len("dv", args.dv, kv_bytes)?;
+        check_slice_len("dq", args.dq, q_req)?;
+        check_slice_len("dk", args.dk, k_req)?;
+        check_slice_len("dv", args.dv, v_req)?;
 
         let mut p_q = arena.device_ptr(args.q)?;
         let mut p_k = arena.device_ptr(args.k)?;
@@ -2119,7 +2391,7 @@ impl FlashAttnBwdKernel {
         let (_br, bc) = self.config.bwd_tile();
         let bwd_grid = [args.seq_len.div_ceil(bc), args.num_kv_heads, args.batch];
 
-        let mut bwd_params: [*mut c_void; 16] = [
+        let mut bwd_params: [*mut c_void; 19] = [
             (&mut p_q as *mut u64).cast(),
             (&mut p_k as *mut u64).cast(),
             (&mut p_v as *mut u64).cast(),
@@ -2136,6 +2408,9 @@ impl FlashAttnBwdKernel {
             (&mut scale as *mut f32).cast(),
             (&mut rope_step as *mut f32).cast(),
             (&mut pos_offset as *mut u32).cast(),
+            (&mut q_rstride_bytes as *mut u32).cast(),
+            (&mut k_rstride_bytes as *mut u32).cast(),
+            (&mut v_rstride_bytes as *mut u32).cast(),
         ];
         unsafe {
             self.bwd_kernel
@@ -2182,6 +2457,92 @@ fn tensor_bytes(batch: u32, num_heads: u32, seq_len: u32, head_dim: u32) -> Resu
         .and_then(|v| v.checked_mul(head_dim as usize))
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| CodegenError::InvalidLaunch("FlashAttention tensor size overflow".into()))
+}
+
+fn strided_bnhd_bytes(
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    head_dim: u32,
+    row_stride_elems: u32,
+) -> Result<usize> {
+    let tokens = (batch as usize)
+        .checked_mul(seq_len as usize)
+        .ok_or_else(|| CodegenError::InvalidLaunch("FlashAttention token count overflow".into()))?;
+    let row_elems = (num_heads as usize)
+        .checked_mul(head_dim as usize)
+        .ok_or_else(|| CodegenError::InvalidLaunch("FlashAttention head dim overflow".into()))?;
+    (tokens - 1)
+        .checked_mul(row_stride_elems as usize)
+        .and_then(|v| v.checked_add(row_elems))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| {
+            CodegenError::InvalidLaunch("FlashAttention strided tensor size overflow".into())
+        })
+}
+
+fn resolve_qkv_strides_and_bytes(
+    config: FlashAttnConfig,
+    batch: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    seq_len: u32,
+    strides: Option<FlashAttnQkvStrides>,
+) -> Result<(u32, u32, u32, usize, usize, usize)> {
+    let d = config.head_dim;
+    let d_q = num_q_heads
+        .checked_mul(d)
+        .ok_or_else(|| CodegenError::InvalidLaunch("FlashAttention D_q overflow".into()))?;
+    let d_kv = num_kv_heads
+        .checked_mul(d)
+        .ok_or_else(|| CodegenError::InvalidLaunch("FlashAttention D_kv overflow".into()))?;
+    match strides {
+        None => {
+            let q_bytes = tensor_bytes(batch, num_q_heads, seq_len, d)?;
+            let kv_bytes = tensor_bytes(batch, num_kv_heads, seq_len, d)?;
+            let q_rs = d_q
+                .checked_mul(4)
+                .ok_or_else(|| CodegenError::InvalidLaunch("q_rstride overflow".into()))?;
+            let kv_rs = d_kv
+                .checked_mul(4)
+                .ok_or_else(|| CodegenError::InvalidLaunch("kv_rstride overflow".into()))?;
+            Ok((q_rs, kv_rs, kv_rs, q_bytes, kv_bytes, kv_bytes))
+        }
+        Some(st) => {
+            if config.layout != FlashAttnLayout::Bnhd {
+                return Err(CodegenError::InvalidLaunch(
+                    "custom QKV row strides require FlashAttnLayout::Bnhd".into(),
+                ));
+            }
+            for (name, stride, min_elems) in [
+                ("q_row_stride_elems", st.q_row_stride_elems, d_q),
+                ("k_row_stride_elems", st.k_row_stride_elems, d_kv),
+                ("v_row_stride_elems", st.v_row_stride_elems, d_kv),
+            ] {
+                if stride < min_elems || !stride.is_multiple_of(4) {
+                    return Err(CodegenError::InvalidLaunch(format!(
+                        "FlashAttention {name} ({stride}) must be >= {min_elems} and a multiple of 4 for v4 alignment"
+                    )));
+                }
+            }
+            let q_rs = st
+                .q_row_stride_elems
+                .checked_mul(4)
+                .ok_or_else(|| CodegenError::InvalidLaunch("q_rstride overflow".into()))?;
+            let k_rs = st
+                .k_row_stride_elems
+                .checked_mul(4)
+                .ok_or_else(|| CodegenError::InvalidLaunch("k_rstride overflow".into()))?;
+            let v_rs = st
+                .v_row_stride_elems
+                .checked_mul(4)
+                .ok_or_else(|| CodegenError::InvalidLaunch("v_rstride overflow".into()))?;
+            let q_req = strided_bnhd_bytes(batch, seq_len, num_q_heads, d, st.q_row_stride_elems)?;
+            let k_req = strided_bnhd_bytes(batch, seq_len, num_kv_heads, d, st.k_row_stride_elems)?;
+            let v_req = strided_bnhd_bytes(batch, seq_len, num_kv_heads, d, st.v_row_stride_elems)?;
+            Ok((q_rs, k_rs, v_rs, q_req, k_req, v_req))
+        }
+    }
 }
 
 fn check_slice_len(name: &str, slice: BufferSlice, required: usize) -> Result<()> {
@@ -3232,6 +3593,296 @@ mod tests {
                     "D={head_dim} {name} trailing canary corrupted!"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn flash_attn_packed_qkv_strided_matches_contiguous() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let mut arena = VramArena::new(&ctx, 64 * 1024 * 1024).expect("arena");
+
+        const CANARY: u8 = 0x5C;
+        const GUARD: usize = 256;
+
+        // Cover D=64 & D=128, MHA & GQA, causal/RoPE on & off, odd seq_len & multi-batch.
+        let cases = [
+            (64u32, true, true, 2u32, 4u32, 4u32, 37u32, 11u32),
+            (64u32, true, true, 2u32, 6u32, 2u32, 65u32, 23u32),
+            (64u32, false, false, 1u32, 4u32, 4u32, 49u32, 0u32),
+            (128u32, true, true, 2u32, 4u32, 4u32, 37u32, 7u32),
+            (128u32, true, true, 1u32, 6u32, 2u32, 65u32, 19u32),
+        ];
+
+        for (ci, &(head_dim, causal, apply_rope, batch, hq, hkv, seq_len, pos_offset)) in
+            cases.iter().enumerate()
+        {
+            let cfg = FlashAttnConfig {
+                head_dim,
+                causal,
+                apply_rope,
+                layout: FlashAttnLayout::Bnhd,
+                arch: TargetArch::Sm61,
+            };
+            let fwd = FlashAttnFwdKernel::compile(&ctx, cfg).unwrap();
+            let bwd = FlashAttnBwdKernel::compile(&ctx, cfg).unwrap();
+
+            let tokens = (batch * seq_len) as usize;
+            let dq_dim = (hq * head_dim) as usize;
+            let dkv_dim = (hkv * head_dim) as usize;
+            let qkv_dim = dq_dim + 2 * dkv_dim;
+
+            let q_host = det_f32(tokens * dq_dim, ci * 13 + 1, 0.7);
+            let k_host = det_f32(tokens * dkv_dim, ci * 13 + 2, 0.7);
+            let v_host = det_f32(tokens * dkv_dim, ci * 13 + 3, 0.7);
+            let do_host = det_f32(tokens * dq_dim, ci * 13 + 4, 0.7);
+
+            // Pack [Q | K | V] row-by-row into [B*N, D_q + 2*D_kv]
+            let mut qkv_host = vec![0.0f32; tokens * qkv_dim];
+            for t in 0..tokens {
+                let dst = &mut qkv_host[t * qkv_dim..(t + 1) * qkv_dim];
+                dst[..dq_dim].copy_from_slice(&q_host[t * dq_dim..(t + 1) * dq_dim]);
+                dst[dq_dim..dq_dim + dkv_dim]
+                    .copy_from_slice(&k_host[t * dkv_dim..(t + 1) * dkv_dim]);
+                dst[dq_dim + dkv_dim..]
+                    .copy_from_slice(&v_host[t * dkv_dim..(t + 1) * dkv_dim]);
+            }
+
+            let q_bytes = tokens * dq_dim * 4;
+            let kv_bytes = tokens * dkv_dim * 4;
+            let qkv_bytes = tokens * qkv_dim * 4;
+            let lse_bytes = flash_attn_lse_bytes(batch, hq, seq_len);
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let rope_theta = 10_000.0_f32;
+
+            arena.reset();
+            // Contiguous buffers
+            let q_dev = arena.alloc_aligned(q_bytes).unwrap();
+            let k_dev = arena.alloc_aligned(kv_bytes).unwrap();
+            let v_dev = arena.alloc_aligned(kv_bytes).unwrap();
+            let do_dev = arena.alloc_aligned(q_bytes).unwrap();
+            let o_contig = arena.alloc_aligned(q_bytes).unwrap();
+            let lse_contig = arena.alloc_aligned(lse_bytes).unwrap();
+            let dvec_dev = arena.alloc_aligned(lse_bytes).unwrap();
+            let dq_contig = arena.alloc_aligned(q_bytes).unwrap();
+            let dk_contig = arena.alloc_aligned(kv_bytes).unwrap();
+            let dv_contig = arena.alloc_aligned(kv_bytes).unwrap();
+
+            // Packed QKV + guarded packed dQKV buffers
+            let qkv_dev = arena.alloc_aligned(qkv_bytes).unwrap();
+            let o_packed = arena.alloc_aligned(q_bytes).unwrap();
+            let lse_packed = arena.alloc_aligned(lse_bytes).unwrap();
+            let dqkv_full = arena.alloc_aligned(GUARD + qkv_bytes + GUARD).unwrap();
+            let dqkv_dev = dqkv_full.subslice(GUARD, qkv_bytes).unwrap();
+            arena
+                .memset_u8_async(dqkv_full, CANARY, ctx.compute_stream())
+                .unwrap();
+
+            unsafe {
+                arena
+                    .copy_htod_async(q_dev, f32_as_bytes(&q_host), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(k_dev, f32_as_bytes(&k_host), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(v_dev, f32_as_bytes(&v_host), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(do_dev, f32_as_bytes(&do_host), ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_htod_async(qkv_dev, f32_as_bytes(&qkv_host), ctx.compute_stream())
+                    .unwrap();
+            }
+
+            // 1. Run contiguous fwd + bwd
+            fwd.launch(
+                &arena,
+                ctx.compute_stream(),
+                &FlashAttnFwdLaunchArgs {
+                    q: q_dev,
+                    k: k_dev,
+                    v: v_dev,
+                    o: o_contig,
+                    lse: lse_contig,
+                    batch,
+                    num_q_heads: hq,
+                    num_kv_heads: hkv,
+                    seq_len,
+                    scale,
+                    rope_theta,
+                    pos_offset,
+                },
+            )
+            .unwrap();
+            bwd.launch(
+                &arena,
+                ctx.compute_stream(),
+                &FlashAttnBwdLaunchArgs {
+                    q: q_dev,
+                    k: k_dev,
+                    v: v_dev,
+                    o: o_contig,
+                    d_o: do_dev,
+                    lse: lse_contig,
+                    d_vec: dvec_dev,
+                    dq: dq_contig,
+                    dk: dk_contig,
+                    dv: dv_contig,
+                    batch,
+                    num_q_heads: hq,
+                    num_kv_heads: hkv,
+                    seq_len,
+                    scale,
+                    rope_theta,
+                    pos_offset,
+                },
+            )
+            .unwrap();
+
+            // 2. Run zero-copy strided packed-QKV fwd + bwd
+            let (q_v, k_v, v_v, strides) =
+                flash_attn_packed_qkv_views(qkv_dev, hq, hkv, head_dim).unwrap();
+            let (dq_v, dk_v, dv_v, _) =
+                flash_attn_packed_qkv_views(dqkv_dev, hq, hkv, head_dim).unwrap();
+            fwd.launch_with_strides(
+                &arena,
+                ctx.compute_stream(),
+                &FlashAttnFwdLaunchArgs {
+                    q: q_v,
+                    k: k_v,
+                    v: v_v,
+                    o: o_packed,
+                    lse: lse_packed,
+                    batch,
+                    num_q_heads: hq,
+                    num_kv_heads: hkv,
+                    seq_len,
+                    scale,
+                    rope_theta,
+                    pos_offset,
+                },
+                Some(strides),
+            )
+            .unwrap();
+            bwd.launch_with_strides(
+                &arena,
+                ctx.compute_stream(),
+                &FlashAttnBwdLaunchArgs {
+                    q: q_v,
+                    k: k_v,
+                    v: v_v,
+                    o: o_packed,
+                    d_o: do_dev,
+                    lse: lse_packed,
+                    d_vec: dvec_dev,
+                    dq: dq_v,
+                    dk: dk_v,
+                    dv: dv_v,
+                    batch,
+                    num_q_heads: hq,
+                    num_kv_heads: hkv,
+                    seq_len,
+                    scale,
+                    rope_theta,
+                    pos_offset,
+                },
+                Some(strides),
+            )
+            .unwrap();
+
+            let mut o_c_b = vec![0u8; q_bytes];
+            let mut lse_c_b = vec![0u8; lse_bytes];
+            let mut dq_c_b = vec![0u8; q_bytes];
+            let mut dk_c_b = vec![0u8; kv_bytes];
+            let mut dv_c_b = vec![0u8; kv_bytes];
+            let mut o_p_b = vec![0u8; q_bytes];
+            let mut lse_p_b = vec![0u8; lse_bytes];
+            let mut dqkv_full_b = vec![0u8; dqkv_full.len];
+            unsafe {
+                arena
+                    .copy_dtoh_async(&mut o_c_b, o_contig, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_dtoh_async(&mut lse_c_b, lse_contig, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_dtoh_async(&mut dq_c_b, dq_contig, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_dtoh_async(&mut dk_c_b, dk_contig, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_dtoh_async(&mut dv_c_b, dv_contig, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_dtoh_async(&mut o_p_b, o_packed, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_dtoh_async(&mut lse_p_b, lse_packed, ctx.compute_stream())
+                    .unwrap();
+                arena
+                    .copy_dtoh_async(&mut dqkv_full_b, dqkv_full, ctx.compute_stream())
+                    .unwrap();
+            }
+            ctx.compute_stream().synchronize().unwrap();
+
+            assert!(
+                dqkv_full_b[..GUARD].iter().all(|&b| b == CANARY),
+                "case {ci}: packed dQKV leading canary corrupted"
+            );
+            assert!(
+                dqkv_full_b[GUARD + qkv_bytes..]
+                    .iter()
+                    .all(|&b| b == CANARY),
+                "case {ci}: packed dQKV trailing canary corrupted"
+            );
+
+            let o_c = bytes_to_f32(&o_c_b);
+            let lse_c = bytes_to_f32(&lse_c_b);
+            let dq_c = bytes_to_f32(&dq_c_b);
+            let dk_c = bytes_to_f32(&dk_c_b);
+            let dv_c = bytes_to_f32(&dv_c_b);
+            let o_p = bytes_to_f32(&o_p_b);
+            let lse_p = bytes_to_f32(&lse_p_b);
+            let dqkv_p = bytes_to_f32(&dqkv_full_b[GUARD..GUARD + qkv_bytes]);
+
+            assert_eq!(o_c, o_p, "case {ci}: packed QKV O must match contiguous bit-for-bit");
+            assert_eq!(
+                lse_c, lse_p,
+                "case {ci}: packed QKV LSE must match contiguous bit-for-bit"
+            );
+
+            // Unpack dQ, dK, dV from dqkv_p and compare against contiguous
+            let mut dq_p = vec![0.0f32; tokens * dq_dim];
+            let mut dk_p = vec![0.0f32; tokens * dkv_dim];
+            let mut dv_p = vec![0.0f32; tokens * dkv_dim];
+            for t in 0..tokens {
+                let src = &dqkv_p[t * qkv_dim..(t + 1) * qkv_dim];
+                dq_p[t * dq_dim..(t + 1) * dq_dim].copy_from_slice(&src[..dq_dim]);
+                dk_p[t * dkv_dim..(t + 1) * dkv_dim]
+                    .copy_from_slice(&src[dq_dim..dq_dim + dkv_dim]);
+                dv_p[t * dkv_dim..(t + 1) * dkv_dim]
+                    .copy_from_slice(&src[dq_dim + dkv_dim..]);
+            }
+
+            let dq_diff = dq_c
+                .iter()
+                .zip(dq_p.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                dq_diff <= 1e-6,
+                "case {ci}: packed dQ max diff {dq_diff} > 1e-6"
+            );
+            assert_eq!(
+                dk_c, dk_p,
+                "case {ci}: packed dK must match contiguous bit-for-bit"
+            );
+            assert_eq!(
+                dv_c, dv_p,
+                "case {ci}: packed dV must match contiguous bit-for-bit"
+            );
         }
     }
 }
