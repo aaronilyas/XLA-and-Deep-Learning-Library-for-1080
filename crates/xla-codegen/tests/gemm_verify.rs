@@ -87,7 +87,7 @@ fn decode_output_to_f32(bytes: &[u8], shape: Vec<usize>, dtype: DType) -> Vec<f3
 
 fn ir_epilogue(ep: EpilogueKind, bias_id: Option<NodeId>) -> GemmEpilogue {
     match ep {
-        EpilogueKind::None => GemmEpilogue::None,
+        EpilogueKind::None | EpilogueKind::Accumulate => GemmEpilogue::None,
         EpilogueKind::Bias => GemmEpilogue::Bias {
             bias: bias_id.unwrap(),
         },
@@ -646,7 +646,7 @@ fn verify_gemm_f32_all_epilogues() {
                     200 + ep_idx * 19 + s_idx * 5 + usize::from(t_lhs) * 2 + usize::from(t_rhs),
                 );
                 match ep {
-                    EpilogueKind::None | EpilogueKind::Bias => agg_f32.record(stats),
+                    EpilogueKind::None | EpilogueKind::Bias | EpilogueKind::Accumulate => agg_f32.record(stats),
                     EpilogueKind::SiLU | EpilogueKind::BiasSiLU => agg_silu.record(stats),
                     EpilogueKind::CastF16 | EpilogueKind::BiasCastF16 => agg_f16.record(stats),
                     EpilogueKind::CastI8 | EpilogueKind::BiasCastI8 => agg_i8.record(stats),
@@ -788,7 +788,7 @@ fn verify_gemm_q4_f32_all_epilogues_and_edge_values() {
                     ep.has_bias().then_some(bias_vals.as_slice()),
                 );
                 match ep {
-                    EpilogueKind::None | EpilogueKind::Bias => agg_ep_f32.record(stats),
+                    EpilogueKind::None | EpilogueKind::Bias | EpilogueKind::Accumulate => agg_ep_f32.record(stats),
                     EpilogueKind::SiLU | EpilogueKind::BiasSiLU => agg_ep_silu.record(stats),
                     EpilogueKind::CastF16 | EpilogueKind::BiasCastF16 => agg_ep_f16.record(stats),
                     EpilogueKind::CastI8 | EpilogueKind::BiasCastI8 => agg_ep_i8.record(stats),
@@ -1437,7 +1437,7 @@ fn verify_gemm_f32_large_bk32_real_dispatch_epilogues_batched_and_canary() {
                 k_reassoc,
             );
             match ep {
-                EpilogueKind::None | EpilogueKind::Bias => agg_f32.record(stats),
+                EpilogueKind::None | EpilogueKind::Bias | EpilogueKind::Accumulate => agg_f32.record(stats),
                 EpilogueKind::SiLU | EpilogueKind::BiasSiLU => agg_silu.record(stats),
                 EpilogueKind::CastF16 | EpilogueKind::BiasCastF16 => agg_f16.record(stats),
                 EpilogueKind::CastI8 | EpilogueKind::BiasCastI8 => agg_i8.record(stats),
@@ -1882,7 +1882,7 @@ fn verify_gemm_q4_f32_all_epilogues_across_all_tiers_and_silu_sweep() {
                 ep.has_bias().then_some(bias_vals.as_slice()),
             );
             match ep {
-                EpilogueKind::None | EpilogueKind::Bias => agg_f32.record(stats),
+                EpilogueKind::None | EpilogueKind::Bias | EpilogueKind::Accumulate => agg_f32.record(stats),
                 EpilogueKind::SiLU | EpilogueKind::BiasSiLU => agg_silu.record(stats),
                 EpilogueKind::CastF16 | EpilogueKind::BiasCastF16 => agg_f16.record(stats),
                 EpilogueKind::CastI8 | EpilogueKind::BiasCastI8 => agg_i8.record(stats),

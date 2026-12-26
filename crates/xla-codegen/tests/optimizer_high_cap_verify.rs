@@ -24,6 +24,12 @@ use xla_codegen::{
     AdafactorQ4Kernel, OccupancyInfo, TargetArch, ADAFACTOR_EPS1, ADAMW_4BIT_BLOCK_SIZE,
     ADAMW_8BIT_BLOCK_SIZE,
 };
+use xla_codegen::{
+    embedding_fwd_q4_cpu_ref, plan_transformer_memory, EmbeddingFwdQ4F16Kernel,
+    EmbeddingFwdQ4Kernel, EpilogueKind, GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs,
+    OptimizerKind, RematPolicy, Transformer4BitConfig, Transformer4BitEngine,
+};
+use xla_cpu_ref::f16_to_f32;
 use xla_ir::q4_layout;
 use xla_runtime::{BufferSlice, DeviceContext, GpuStream, JitStats, VramArena};
 
@@ -2378,4 +2384,257 @@ fn canary_oob_guards_quant_and_adafactor() {
         vc_c.assert_intact(&arena, stream, &format!("adafactor_q4_g{gs}:v_c"));
         scr_c.assert_intact(&arena, stream, &format!("adafactor_q4_g{gs}:scratch"));
     }
+}
+
+// ============================================================================
+// Phase 2 Verification: Q4/Tied Embeddings, EpilogueKind::Accumulate, & dw_lm Elimination
+// ============================================================================
+
+#[test]
+fn phase2_embedding_q4_and_gemm_accumulate_jit_and_accuracy() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let stream = ctx.compute_stream();
+    let mut arena = VramArena::new(&ctx, 16 * 1024 * 1024).expect("arena");
+
+    // 1. JIT audit on BOTH sm_61 & sm_52 (0 spills, 0 stack)
+    for arch in [TargetArch::Sm61, TargetArch::Sm52] {
+        for &gs in &[32usize, 64, 128] {
+            let k_f32 = EmbeddingFwdQ4Kernel::compile(&ctx, gs, arch).unwrap();
+            let k_f16 = EmbeddingFwdQ4F16Kernel::compile(&ctx, gs, arch).unwrap();
+            assert_jit_clean(&format!("emb_fwd_q4_g{gs}"), arch, k_f32.jit_stats(), k_f32.occupancy());
+            assert_jit_clean(&format!("emb_fwd_q4_f16_g{gs}"), arch, k_f16.jit_stats(), k_f16.occupancy());
+        }
+        let k_acc = GemmF32Kernel::compile(
+            &ctx,
+            GemmF32Config::baseline(true, false, EpilogueKind::Accumulate, arch),
+        )
+        .unwrap();
+        let st = k_acc.jit_stats();
+        assert_eq!(st.spill_stores_bytes, Some(0), "gemm_f32_tn_accum ({arch}) spill_stores");
+        assert_eq!(st.spill_loads_bytes, Some(0), "gemm_f32_tn_accum ({arch}) spill_loads");
+        assert_eq!(st.stack_frame_bytes, Some(0), "gemm_f32_tn_accum ({arch}) stack");
+        assert!(st.registers.unwrap_or(999) <= 128, "gemm_f32_tn_accum ({arch}) regs={:?}", st.registers);
+        eprintln!(
+            "[JIT] gemm_f32_tn_accum ({arch}): regs={:?}, spills=0/0B, stack=0B",
+            st.registers
+        );
+    }
+
+    // 2. EmbeddingFwdQ4 & EmbeddingFwdQ4F16 GPU-vs-CPU-ref (aligned + awkward non-divisible D)
+    for &gs in &[32usize, 64, 128] {
+        let k_f32 = EmbeddingFwdQ4Kernel::compile(&ctx, gs, TargetArch::Sm61).unwrap();
+        let k_f16 = EmbeddingFwdQ4F16Kernel::compile(&ctx, gs, TargetArch::Sm61).unwrap();
+        for &(v, d, t) in &[(64usize, 128usize, 19usize), (37, 73, 13)] {
+            let w_f32 = det_f32(v * d, 900 + gs + d, 0.8);
+            let w_q4 = quantize_q4_host(&w_f32, gs).unwrap();
+            let toks: Vec<u32> = (0..t).map(|i| ((i * 11 + 3) % v) as u32).collect();
+            let exp = embedding_fwd_q4_cpu_ref(&w_q4, &toks, v, d, gs).unwrap();
+
+            arena.reset();
+            let w_dev = arena.alloc_aligned(w_q4.len()).unwrap();
+            let tok_dev = arena.alloc_aligned(t * 4).unwrap();
+            let out_f32_dev = arena.alloc_aligned(t * d * 4).unwrap();
+            let out_f16_dev = arena.alloc_aligned(t * d * 2).unwrap();
+            upload_bytes(&arena, w_dev, &w_q4, stream);
+            let tok_bytes: Vec<u8> = toks.iter().flat_map(|x| x.to_le_bytes()).collect();
+            upload_bytes(&arena, tok_dev, &tok_bytes, stream);
+
+            k_f32.launch(&arena, stream, w_dev, tok_dev, out_f32_dev, t as u32, v as u32, d as u32).unwrap();
+            k_f16.launch(&arena, stream, w_dev, tok_dev, out_f16_dev, t as u32, v as u32, d as u32).unwrap();
+
+            let got_f32: Vec<f32> = download_bytes(&arena, out_f32_dev, stream)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert_eq!(got_f32, exp, "EmbeddingFwdQ4 g={gs} V={v} D={d} must be bit-exact vs CPU ref");
+
+            let got_f16_bytes = download_bytes(&arena, out_f16_dev, stream);
+            let got_f16: Vec<f32> = got_f16_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+                .collect();
+            let diff = max_abs_diff(&got_f16, &exp);
+            assert!(diff < 2e-3, "EmbeddingFwdQ4F16 g={gs} V={v} D={d} diff={diff:.3e}");
+        }
+    }
+
+    // 3. GemmF32Kernel EpilogueKind::Accumulate matches 2-chunk sum vs full single-chunk GEMM
+    let k_over = GemmF32Kernel::compile(
+        &ctx,
+        GemmF32Config::baseline(true, false, EpilogueKind::None, TargetArch::Sm61),
+    )
+    .unwrap();
+    let k_accum = GemmF32Kernel::compile(
+        &ctx,
+        GemmF32Config::baseline(true, false, EpilogueKind::Accumulate, TargetArch::Sm61),
+    )
+    .unwrap();
+    let (m, n, k1, k2) = (137u32, 131u32, 48u32, 35u32);
+    let k_tot = k1 + k2;
+    let a_full = det_f32((k_tot * m) as usize, 111, 0.5);
+    let b_full = det_f32((k_tot * n) as usize, 222, 0.5);
+
+    arena.reset();
+    let a_dev = arena.alloc_aligned(a_full.len() * 4).unwrap();
+    let b_dev = arena.alloc_aligned(b_full.len() * 4).unwrap();
+    let c_ref = arena.alloc_aligned((m * n * 4) as usize).unwrap();
+    let c_acc = arena.alloc_aligned((m * n * 4) as usize).unwrap();
+    upload_bytes(&arena, a_dev, f32_as_bytes(&a_full), stream);
+    upload_bytes(&arena, b_dev, f32_as_bytes(&b_full), stream);
+
+    k_over.launch(&arena, stream, &GemmF32LaunchArgs::gemm_2d(a_dev, b_dev, c_ref, None, m, n, k_tot)).unwrap();
+    let a0 = a_dev.subslice(0, (k1 * m * 4) as usize).unwrap();
+    let b0 = b_dev.subslice(0, (k1 * n * 4) as usize).unwrap();
+    let a1 = a_dev.subslice((k1 * m * 4) as usize, (k2 * m * 4) as usize).unwrap();
+    let b1 = b_dev.subslice((k1 * n * 4) as usize, (k2 * n * 4) as usize).unwrap();
+    k_over.launch(&arena, stream, &GemmF32LaunchArgs::gemm_2d(a0, b0, c_acc, None, m, n, k1)).unwrap();
+    k_accum.launch(&arena, stream, &GemmF32LaunchArgs::gemm_2d(a1, b1, c_acc, None, m, n, k2)).unwrap();
+
+    let ref_v: Vec<f32> = download_bytes(&arena, c_ref, stream)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    let acc_v: Vec<f32> = download_bytes(&arena, c_acc, stream)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    let diff = max_abs_diff(&ref_v, &acc_v);
+    assert!(diff < 1e-4, "GemmF32 Accumulate 2-chunk diff={diff:.3e}");
+}
+
+#[test]
+fn phase2_q4_tied_embeddings_chunked_dw_lm_and_g128_convergence() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let base = Transformer4BitConfig {
+        vocab_size: 256,
+        n_layers: 2,
+        d_model: 128,
+        n_heads: 2,
+        n_kv_heads: 2,
+        head_dim: 64,
+        d_ffn: 256,
+        q4_group_size: 128,
+        batch_size: 2,
+        seq_len: 32,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-5,
+        checkpoint_layers: true,
+        remat_policy: Some(RematPolicy::Full),
+        streaming_optimizer: true,
+        f16_gate_up: true,
+        f16_residual: true,
+        optimizer_kind: OptimizerKind::AdamW8Bit,
+        q4_embeddings: true,
+        tie_embeddings: true,
+        max_host_ram_bytes: None,
+        lm_head_chunk_tokens: 16,
+        num_slots: 1,
+        arch: TargetArch::Sm61,
+    };
+
+    let t = base.num_tokens();
+    let tokens: Vec<u32> = (0..t).map(|i| ((i * 7 + 5) % base.vocab_size) as u32).collect();
+    let targets: Vec<u32> = (0..t).map(|i| ((i * 7 + 6) % base.vocab_size) as u32).collect();
+
+    // 1. Verify chunked LM head (chunk=16) vs unchunked (chunk=64) exact loss parity & zero dw_lm_chunk
+    let mut cfg_unchunked = base;
+    cfg_unchunked.lm_head_chunk_tokens = 64;
+    let mut eng_chunk = Transformer4BitEngine::new(&ctx, base).unwrap();
+    let mut eng_full = Transformer4BitEngine::new(&ctx, cfg_unchunked).unwrap();
+    assert_eq!(plan_transformer_memory(&base).unwrap(), eng_chunk.memory_stats());
+    assert!(
+        eng_chunk.vram_stats().region3_transient_bytes <= eng_full.vram_stats().region3_transient_bytes,
+        "chunked LM head must NOT inflate Region 3 (dw_lm_chunk eliminated!)"
+    );
+    let opt1 = AdamWParams { lr: 3e-3, step: 1, rng_seed: 42, ..AdamWParams::default() };
+    let l_chunk = eng_chunk.train_step(&ctx, &tokens, &targets, opt1).unwrap();
+    let l_full = eng_full.train_step(&ctx, &tokens, &targets, opt1).unwrap();
+    assert!((l_chunk - l_full).abs() < 1e-5, "chunked vs unchunked tied loss: {l_chunk} vs {l_full}");
+
+    // 2. Verify tied embeddings streaming=false vs streaming=true step-1..3 parity!
+    let mut eng_nostream = Transformer4BitEngine::new(&ctx, base.with_streaming_optimizer(false)).unwrap();
+    let mut eng_stream = Transformer4BitEngine::new(&ctx, base.with_streaming_optimizer(true)).unwrap();
+    for step in 1..=3u32 {
+        let opt = AdamWParams { lr: 3e-3, step, rng_seed: step * 99, ..AdamWParams::default() };
+        let l_ns = eng_nostream.train_step(&ctx, &tokens, &targets, opt).unwrap();
+        let l_s = eng_stream.train_step(&ctx, &tokens, &targets, opt).unwrap();
+        assert!(
+            (l_ns - l_s).abs() < 2e-4,
+            "tied streaming parity step {step}: non-stream={l_ns} vs stream={l_s}"
+        );
+    }
+
+    // 3. 50-step convergence for untied q4_embeddings, tied q4_embeddings (g=128) with AdamW8Bit & Adafactor
+    for &(label, kind, tie) in &[
+        ("untied_q4emb_8bit_g128", OptimizerKind::AdamW8Bit, false),
+        ("tied_q4emb_8bit_g128", OptimizerKind::AdamW8Bit, true),
+        ("tied_q4emb_adafactor_g128", OptimizerKind::Adafactor, true),
+    ] {
+        let cfg = base.with_optimizer_kind(kind).with_tie_embeddings(tie).with_q4_embeddings(true);
+        let mut eng = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        for ks in eng.jit_kernel_stats() {
+            assert_eq!(ks.jit_stats.spill_stores_bytes, Some(0), "{label} {} spill_stores", ks.name);
+            assert_eq!(ks.jit_stats.spill_loads_bytes, Some(0), "{label} {} spill_loads", ks.name);
+            assert_eq!(ks.jit_stats.stack_frame_bytes, Some(0), "{label} {} stack", ks.name);
+        }
+        let mut first = 0.0f32;
+        let mut last = 0.0f32;
+        for step in 1..=50u32 {
+            let opt = AdamWParams {
+                lr: 3e-3,
+                step,
+                rng_seed: step.wrapping_mul(0x9E37_79B9),
+                ..AdamWParams::default()
+            };
+            let loss = eng.train_step(&ctx, &tokens, &targets, opt).unwrap();
+            assert!(loss.is_finite(), "{label} step {step} non-finite loss {loss}");
+            if step == 1 {
+                first = loss;
+            }
+            last = loss;
+        }
+        eprintln!("[Phase 2 50-step {label}] s1={first:.4} -> s50={last:.4}");
+        assert!(last < first * 0.35, "{label} failed to converge: s1={first:.4} s50={last:.4}");
+    }
+
+    // 4. Verify D=4096, V=32000 VRAM savings from q4_embeddings + tie_embeddings + zero dw_lm_chunk
+    let cfg_big_base = Transformer4BitConfig {
+        vocab_size: 32_000,
+        n_layers: 32,
+        d_model: 4096,
+        n_heads: 32,
+        n_kv_heads: 8,
+        head_dim: 128,
+        d_ffn: 11008,
+        q4_group_size: 128,
+        batch_size: 1,
+        seq_len: 1024,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-5,
+        checkpoint_layers: true,
+        remat_policy: Some(RematPolicy::Full),
+        streaming_optimizer: true,
+        f16_gate_up: true,
+        f16_residual: true,
+        optimizer_kind: OptimizerKind::AdamW8Bit,
+        q4_embeddings: false,
+        tie_embeddings: false,
+        max_host_ram_bytes: None,
+        lm_head_chunk_tokens: 512,
+        num_slots: 1,
+        arch: TargetArch::Sm61,
+    };
+    let m_untied = plan_transformer_memory(&cfg_big_base).unwrap();
+    let m_tied = plan_transformer_memory(&cfg_big_base.with_tie_embeddings(true)).unwrap();
+    let saved_mib = (m_untied.vram.total_vram_bytes - m_tied.vram.total_vram_bytes) as f64 / (1024.0 * 1024.0);
+    eprintln!("[Phase 2 D=4096 V=32k] untied_f32_emb -> tied_q4_emb saves {saved_mib:.1} MiB (+ 500 MiB dw_lm_chunk eliminated!)");
+    assert!(saved_mib > 700.0, "expected >700 MiB R1 saving from tie_embeddings on D=4096 V=32k, got {saved_mib:.1}");
 }

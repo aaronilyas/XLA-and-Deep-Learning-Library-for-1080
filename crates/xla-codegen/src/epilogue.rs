@@ -25,6 +25,8 @@ pub enum EpilogueKind {
     BiasCastF16,
     /// Add 1-D broadcast bias `[N]`, then cast to `I8`.
     BiasCastI8,
+    /// Accumulate FP32 result in-place onto existing output (`C = C + A @ B`, beta = 1.0).
+    Accumulate,
 }
 
 impl EpilogueKind {
@@ -53,7 +55,8 @@ impl EpilogueKind {
             EpilogueKind::None
             | EpilogueKind::Bias
             | EpilogueKind::SiLU
-            | EpilogueKind::BiasSiLU => DType::F32,
+            | EpilogueKind::BiasSiLU
+            | EpilogueKind::Accumulate => DType::F32,
             EpilogueKind::CastF16 | EpilogueKind::BiasCastF16 => DType::F16,
             EpilogueKind::CastI8 | EpilogueKind::BiasCastI8 => DType::I8,
         }
@@ -82,6 +85,7 @@ impl EpilogueKind {
             EpilogueKind::CastI8 => "cast_i8",
             EpilogueKind::BiasCastF16 => "bias_cast_f16",
             EpilogueKind::BiasCastI8 => "bias_cast_i8",
+            EpilogueKind::Accumulate => "accum",
         }
     }
 }
@@ -149,6 +153,10 @@ pub(crate) fn emit_epilogue_store(
 
     match epilogue.output_dtype() {
         DType::F32 => {
+            if matches!(epilogue, EpilogueKind::Accumulate) {
+                writeln!(out, "    ld.global.f32 %f_ep0, [{addr_reg}];").unwrap();
+                writeln!(out, "    add.rn.f32 {val_reg}, {val_reg}, %f_ep0;").unwrap();
+            }
             writeln!(out, "    st.global.f32 [{addr_reg}], {val_reg};").unwrap();
         }
         DType::F16 => {

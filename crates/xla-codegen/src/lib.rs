@@ -11,6 +11,7 @@
 pub mod arch;
 pub mod checkpoint;
 pub mod elementwise;
+pub mod embedding_q4;
 pub mod epilogue;
 pub mod error;
 pub mod executor;
@@ -38,6 +39,10 @@ pub use checkpoint::{
 pub use elementwise::{
     emit_elementwise_ptx, emit_q4_dequantize_ptx, emit_q4_quantize_ptx, ElementwiseKernel,
     Q4DequantizeKernel, Q4QuantizeKernel, ELEMENTWISE_THREADS,
+};
+pub use embedding_q4::{
+    embedding_fwd_q4_cpu_ref, emit_embedding_fwd_q4_ptx, EmbeddingFwdQ4F16Kernel,
+    EmbeddingFwdQ4Kernel, EMBEDDING_Q4_THREADS,
 };
 pub use epilogue::EpilogueKind;
 pub use error::{CodegenError, Result};
@@ -166,6 +171,7 @@ mod tests {
                 bias: bias_id.unwrap(),
                 to: DType::I8,
             },
+            EpilogueKind::Accumulate => GemmEpilogue::None,
         }
     }
 
