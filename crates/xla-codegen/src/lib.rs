@@ -20,6 +20,8 @@ pub mod gemm_f32;
 pub mod gemm_q4_f32;
 pub mod gguf;
 pub mod optimizer;
+pub mod optimizer_adafactor;
+pub mod optimizer_quant;
 pub mod planner;
 pub mod reduction;
 pub mod safetensors;
@@ -70,7 +72,26 @@ pub use gguf::{
 pub use optimizer::{
     adamw_f32_cpu_ref, adamw_q4_expected_fp32_cpu_ref, emit_adamw_f32_ptx,
     emit_adamw_q4_stochastic_ptx, AdamWF32Kernel, AdamWF32LaunchArgs, AdamWParams, AdamWQ4Config,
-    AdamWQ4Expected, AdamWQ4LaunchArgs, AdamWQ4StochasticKernel, OPTIMIZER_THREADS,
+    AdamWQ4Expected, AdamWQ4LaunchArgs, AdamWQ4StochasticKernel, OptimizerKind, OPTIMIZER_THREADS,
+};
+pub use optimizer_adafactor::{
+    adafactor_1d_f32_cpu_ref, adafactor_1d_state_bytes, adafactor_2d_f32_cpu_ref,
+    adafactor_2d_layout, adafactor_2d_q4_expected_fp32_cpu_ref, adafactor_beta2_eff,
+    adafactor_scratch_bytes, emit_adafactor_1d_f32_ptx, emit_adafactor_2d_f32_ptx,
+    emit_adafactor_2d_q4_ptx, emit_adafactor_finalize_2d_ptx, emit_adafactor_reduce_2d_ptx,
+    Adafactor1DLaunchArgs, Adafactor2DF32LaunchArgs, Adafactor2DLayout, Adafactor2DQ4LaunchArgs,
+    AdafactorF32MatrixKernel, AdafactorF32VectorKernel, AdafactorFactors2DKernel,
+    AdafactorFactors2DLaunchArgs, AdafactorQ4Kernel, ADAFACTOR_EPS1,
+};
+pub use optimizer_quant::{
+    adamw_4bit_f32_cpu_ref, adamw_4bit_q4_expected_fp32_cpu_ref, adamw_8bit_f32_cpu_ref,
+    adamw_8bit_q4_expected_fp32_cpu_ref, decode_q4_signed_host, decode_q4_unsigned_sqrt_host,
+    decode_q8_signed_host, decode_q8_unsigned_sqrt_host, emit_adamw_4bit_f32_ptx,
+    emit_adamw_4bit_q4_ptx, emit_adamw_8bit_f32_ptx, emit_adamw_8bit_q4_ptx,
+    encode_q4_signed_host, encode_q4_unsigned_sqrt_host, encode_q8_signed_host,
+    encode_q8_unsigned_sqrt_host, quant4_layout, quant8_layout, AdamW4BitF32Kernel,
+    AdamW4BitQ4Kernel, AdamW8BitF32Kernel, AdamW8BitQ4Kernel, AdamWQuantF32LaunchArgs,
+    AdamWQuantQ4LaunchArgs, QuantStateLayout, ADAMW_4BIT_BLOCK_SIZE, ADAMW_8BIT_BLOCK_SIZE,
 };
 pub use planner::{PlannedTrainingStats, PlannedTrainingStep, TrainingPlanConfig};
 pub use reduction::{
@@ -90,12 +111,12 @@ pub use transformer::{
     emit_residual_rmsnorm_fwd_inv_ptx, emit_rmsnorm_bwd_f16_ptx, emit_rmsnorm_bwd_ptx,
     emit_rmsnorm_fwd_inv_f16_ptx, emit_rmsnorm_fwd_inv_ptx, emit_sparse_ce_fwd_bwd_ptx,
     emit_swiglu_bwd_f16_ptx, emit_swiglu_bwd_ptx, emit_swiglu_fwd_f16_ptx, emit_swiglu_fwd_ptx,
-    quantize_q4_host, dequantize_q4_host, validate_q4_bytes, AddInplaceKernel, EmbeddingBwdKernel, EmbeddingFwdF16Kernel,
+    quantize_q4_host, dequantize_q4_host, validate_q4_bytes, plan_transformer_memory, AddInplaceKernel, EmbeddingBwdKernel, EmbeddingFwdF16Kernel,
     EmbeddingFwdKernel, RematPolicy, ResidualRmsNormFwdInvF16Kernel, ResidualRmsNormFwdInvKernel,
     RmsNormBwdF16Kernel, RmsNormBwdKernel, RmsNormFwdInvF16Kernel, RmsNormFwdInvKernel,
     SparseCrossEntropyFwdBwdKernel, StepProfile, SwiGluBwdF16Kernel, SwiGluBwdKernel,
     SwiGluFwdF16Kernel, SwiGluFwdKernel, Transformer4BitConfig, Transformer4BitEngine,
-    TransformerKernelStat, TransformerVramStats, TRANSFORMER_HELPER_THREADS,
+    TransformerKernelStat, TransformerMemoryStats, TransformerVramStats, TRANSFORMER_HELPER_THREADS,
 };
 
 #[cfg(test)]

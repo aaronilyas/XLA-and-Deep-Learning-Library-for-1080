@@ -44,7 +44,17 @@ use crate::gemm_f32::{GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs};
 use crate::gemm_q4_f32::{GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs};
 use crate::optimizer::{
     AdamWF32Kernel, AdamWF32LaunchArgs, AdamWParams, AdamWQ4Config, AdamWQ4LaunchArgs,
-    AdamWQ4StochasticKernel, OPTIMIZER_THREADS,
+    AdamWQ4StochasticKernel, OptimizerKind, OPTIMIZER_THREADS,
+};
+use crate::optimizer_adafactor::{
+    adafactor_1d_state_bytes, adafactor_2d_layout, adafactor_scratch_bytes, Adafactor1DLaunchArgs,
+    Adafactor2DF32LaunchArgs, Adafactor2DQ4LaunchArgs, AdafactorF32MatrixKernel,
+    AdafactorF32VectorKernel, AdafactorFactors2DKernel, AdafactorFactors2DLaunchArgs,
+    AdafactorQ4Kernel,
+};
+use crate::optimizer_quant::{
+    quant4_layout, quant8_layout, AdamW4BitF32Kernel, AdamW4BitQ4Kernel, AdamW8BitF32Kernel,
+    AdamW8BitQ4Kernel, AdamWQuantF32LaunchArgs, AdamWQuantQ4LaunchArgs,
 };
 
 /// Threads per block for all Transformer PTX helper kernels (`8` warps).
@@ -4732,6 +4742,16 @@ pub struct Transformer4BitConfig {
     /// `d_gamma`) in pure FP32 via [`EmbeddingFwdF16Kernel`], [`RmsNormFwdInvF16Kernel`],
     /// [`ResidualRmsNormFwdInvF16Kernel`], and [`RmsNormBwdF16Kernel`].
     pub f16_residual: bool,
+    /// Optimizer state format and placement (defaults to [`OptimizerKind::AdamWFp32`]).
+    pub optimizer_kind: OptimizerKind,
+    /// When `true`, stores `w_emb` in canonical planar `Q4Block` instead of FP32.
+    pub q4_embeddings: bool,
+    /// When `true`, ties `w_emb` and `w_lm` to a single shared `Q4Block [V, D]` parameter
+    /// (requires `q4_embeddings = true`).
+    pub tie_embeddings: bool,
+    /// Optional host DDR4 RAM budget cap (bytes) enforced before allocating CPU-offloaded
+    /// optimizer states (`AdamW8BitCpuOffload` / `AdamW4BitCpuOffload`).
+    pub max_host_ram_bytes: Option<usize>,
     pub lm_head_chunk_tokens: usize,
     pub num_slots: usize,
     pub arch: TargetArch,
@@ -4764,6 +4784,10 @@ impl Transformer4BitConfig {
             streaming_optimizer: false,
             f16_gate_up: true,
             f16_residual: true,
+            optimizer_kind: OptimizerKind::AdamWFp32,
+            q4_embeddings: false,
+            tie_embeddings: false,
+            max_host_ram_bytes: None,
             lm_head_chunk_tokens: 2048,
             num_slots: 1,
             arch,
@@ -4806,6 +4830,38 @@ impl Transformer4BitConfig {
     #[inline]
     pub const fn with_f16_residual(mut self, enabled: bool) -> Self {
         self.f16_residual = enabled;
+        self
+    }
+
+    /// Selects the optimizer state format / placement ([`OptimizerKind`]).
+    #[inline]
+    pub const fn with_optimizer_kind(mut self, kind: OptimizerKind) -> Self {
+        self.optimizer_kind = kind;
+        self
+    }
+
+    /// Enables or disables planar `Q4Block` storage for `w_emb`.
+    #[inline]
+    pub const fn with_q4_embeddings(mut self, enabled: bool) -> Self {
+        self.q4_embeddings = enabled;
+        self
+    }
+
+    /// Enables or disables weight tying between `w_emb` and `w_lm` (also sets `q4_embeddings = true`
+    /// when `enabled == true`).
+    #[inline]
+    pub const fn with_tie_embeddings(mut self, enabled: bool) -> Self {
+        self.tie_embeddings = enabled;
+        if enabled {
+            self.q4_embeddings = true;
+        }
+        self
+    }
+
+    /// Sets an optional host DDR4 RAM ceiling (bytes) for CPU-offloaded optimizer modes.
+    #[inline]
+    pub const fn with_max_host_ram_bytes(mut self, max_bytes: Option<usize>) -> Self {
+        self.max_host_ram_bytes = max_bytes;
         self
     }
 
@@ -4880,6 +4936,19 @@ impl Transformer4BitConfig {
                 self.q4_group_size
             )));
         }
+        if (self.optimizer_kind.is_8bit() || self.optimizer_kind.is_4bit())
+            && (!self.q4_group_size.is_power_of_two() || self.q4_group_size > 128)
+        {
+            return Err(CodegenError::InvalidConfig(format!(
+                "quantized optimizer {:?} requires power-of-two q4_group_size in 2..=128, got {}",
+                self.optimizer_kind, self.q4_group_size
+            )));
+        }
+        if self.tie_embeddings && !self.q4_embeddings {
+            return Err(CodegenError::InvalidConfig(
+                "tie_embeddings=true requires q4_embeddings=true (w_lm is stored in Q4Block)".into(),
+            ));
+        }
         if !self.rms_eps.is_finite() || self.rms_eps <= 0.0 {
             return Err(CodegenError::InvalidConfig(format!(
                 "rms_eps ({}) must be finite and > 0",
@@ -4917,18 +4986,35 @@ impl Transformer4BitConfig {
         let per_layer_q4 = 2 * self.d_model * self.d_model
             + 2 * d_kv * self.d_model
             + 3 * self.d_ffn * self.d_model;
-        let q4_params = self.n_layers * per_layer_q4 + self.vocab_size * self.d_model;
-        let f32_params = self.vocab_size * self.d_model + (2 * self.n_layers + 1) * self.d_model;
+        let emb_params = self.vocab_size * self.d_model;
+        let norm_params = (2 * self.n_layers + 1) * self.d_model;
+        let (q4_params, f32_params) = if self.tie_embeddings {
+            // Single shared Q4 [V, D] matrix for both w_emb and w_lm.
+            (self.n_layers * per_layer_q4 + emb_params, norm_params)
+        } else if self.q4_embeddings {
+            // Untied Q4 w_emb + Q4 w_lm.
+            (self.n_layers * per_layer_q4 + 2 * emb_params, norm_params)
+        } else {
+            // Untied FP32 w_emb + Q4 w_lm.
+            (
+                self.n_layers * per_layer_q4 + emb_params,
+                emb_params + norm_params,
+            )
+        };
         (q4_params + f32_params, q4_params, f32_params)
     }
 
     /// Exact forward + backward mathematical model FLOPs per training step:
-    /// `6 * T * q4_params` for all linear projections (`fwd + dX + dW`) plus causal FlashAttention
-    /// FLOPs `n_layers * B * H_q * N^2 * D * (2 fwd + 5 bwd)`.
+    /// `6 * T * linear_params` for all linear projections (`fwd + dX + dW`) plus causal
+    /// FlashAttention FLOPs `n_layers * B * H_q * N^2 * D * (2 fwd + 5 bwd)`.
     pub fn estimated_flops_per_step(&self) -> f64 {
-        let (_, q4_params, _) = self.param_count();
+        let d_kv = self.d_kv();
+        let per_layer_q4 = 2 * self.d_model * self.d_model
+            + 2 * d_kv * self.d_model
+            + 3 * self.d_ffn * self.d_model;
+        let linear_params = self.n_layers * per_layer_q4 + self.vocab_size * self.d_model;
         let t = self.num_tokens() as f64;
-        let gemm_flops = 6.0 * t * (q4_params as f64);
+        let gemm_flops = 6.0 * t * (linear_params as f64);
         let n = self.seq_len as f64;
         let attn_flops = (self.n_layers as f64)
             * (self.batch_size as f64)
@@ -4950,6 +5036,18 @@ pub struct TransformerVramStats {
     pub region2_saved_bytes: usize,
     pub region3_transient_bytes: usize,
     pub total_vram_bytes: usize,
+}
+
+/// Combined GPU VRAM + Host DDR4 RAM footprint breakdown for [`Transformer4BitEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransformerMemoryStats {
+    pub vram: TransformerVramStats,
+    /// Total host RAM bytes backing CPU-offloaded optimizer states (`0` for all-in-VRAM modes).
+    pub host_opt_bytes: usize,
+    /// Total page-locked host staging bytes (`PinnedBufferPool` double-buffering) for offload.
+    pub host_staging_bytes: usize,
+    /// Total host bytes (`host_opt_bytes + host_staging_bytes`).
+    pub total_host_bytes: usize,
 }
 
 /// GPU hardware timing breakdown returned by [`Transformer4BitEngine::train_step_profiled`].
@@ -5016,6 +5114,8 @@ pub(crate) struct ParamBuffers {
     pub(crate) m: BufferSlice,
     pub(crate) v: BufferSlice,
     pub(crate) numel: usize,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5178,6 +5278,7 @@ struct ActivationPlan {
     x_norm_r: (usize, usize),
     d_x_r: (usize, usize),
     d_branch_r: (usize, usize),
+    adafactor_scratch_r: Option<(usize, usize)>,
     // Phase_LM (disjoint from Phase_Layer & Phase_Emb)
     logits_r: (usize, usize),
     dw_lm_r: Option<(usize, usize)>,
@@ -5251,6 +5352,13 @@ impl ActivationPlan {
         let x_norm_r = r3_base.alloc(t * d * 4);
         let d_x_r = r3_base.alloc(t * d * 4);
         let d_branch_r = r3_base.alloc(t * d * 4);
+        let adafactor_scratch_r = if cfg.optimizer_kind.is_adafactor() {
+            let max_rows = v.max(two_f).max(d_qkv).max(d);
+            let max_cols = d.max(f);
+            Some(r3_base.alloc(adafactor_scratch_bytes(max_rows, max_cols)))
+        } else {
+            None
+        };
         let phase_base = r3_base.total_aligned();
 
         // Phase_LM: active ONLY during chunked LM head Fwd/CE/dX/dW + inline AdamW(w_lm).
@@ -5316,6 +5424,7 @@ impl ActivationPlan {
             x_norm_r,
             d_x_r,
             d_branch_r,
+            adafactor_scratch_r,
             logits_r,
             dw_lm_r,
             dw_lm_chunk_r,
@@ -5415,6 +5524,7 @@ struct TransientBuffers {
     x_norm: BufferSlice,
     d_x: BufferSlice,
     d_branch: BufferSlice,
+    adafactor_scratch: Option<BufferSlice>,
     // Phase_LM overlay
     logits: BufferSlice,
     dw_lm: Option<BufferSlice>,
@@ -5545,6 +5655,201 @@ fn u32_as_bytes(s: &[u32]) -> &[u8] {
 }
 
 // ============================================================================
+// Pure-CPU Memory Planner & Optimizer Dispatch Enum
+// ============================================================================
+
+/// Default element chunk size for CPU-offloaded 8-bit/4-bit AdamW staging (16M params:
+/// ~32.5 MiB/slot for 8-bit, ~17.0 MiB/slot for 4-bit; multiple of 256).
+pub const DEFAULT_OFFLOAD_CHUNK_ELEMS: usize = 16 * 1024 * 1024;
+
+#[inline]
+fn opt_vram_state_sizes(
+    kind: OptimizerKind,
+    numel: usize,
+    rows: usize,
+    cols: usize,
+    is_2d: bool,
+) -> (usize, usize) {
+    match kind {
+        OptimizerKind::AdamWFp32 => (numel * 4, numel * 4),
+        OptimizerKind::AdamW8Bit => {
+            let b = quant8_layout(numel).total_bytes;
+            (b, b)
+        }
+        OptimizerKind::AdamW4Bit => {
+            let b = quant4_layout(numel).total_bytes;
+            (b, b)
+        }
+        OptimizerKind::Adafactor => {
+            if is_2d {
+                let l = adafactor_2d_layout(rows, cols);
+                (l.vr_bytes, l.vc_bytes)
+            } else {
+                (adafactor_1d_state_bytes(numel), 0)
+            }
+        }
+        OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => (0, 0),
+    }
+}
+
+#[inline]
+fn opt_host_state_bytes(kind: OptimizerKind, numel: usize) -> usize {
+    match kind {
+        OptimizerKind::AdamW8BitCpuOffload => 2 * quant8_layout(numel).total_bytes,
+        OptimizerKind::AdamW4BitCpuOffload => 2 * quant4_layout(numel).total_bytes,
+        _ => 0,
+    }
+}
+
+/// Computes exact byte-for-byte Region 1 / 2 / 3 GPU VRAM and Host DDR4 RAM requirements for
+/// `cfg` purely on CPU (zero GPU or host tensor allocation).
+pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<TransformerMemoryStats> {
+    cfg.validate()?;
+    let d = cfg.d_model;
+    let d_qkv = cfg.d_qkv();
+    let f = cfg.d_ffn;
+    let two_f = 2 * f;
+    let v = cfg.vocab_size;
+    let gs = cfg.q4_group_size;
+
+    let q4_bytes = |numel: usize| -> Result<usize> { Ok(q4_layout(numel, gs)?.total_bytes) };
+    let f32_bytes = |numel: usize| -> usize { numel * 4 };
+
+    // Region 1 weights
+    let mut r1_w = BumpPlanner::new();
+    if !cfg.tie_embeddings {
+        let emb_b = if cfg.q4_embeddings {
+            q4_bytes(v * d)?
+        } else {
+            f32_bytes(v * d)
+        };
+        let _ = r1_w.alloc(emb_b);
+    }
+    for _ in 0..cfg.n_layers {
+        let _ = r1_w.alloc(f32_bytes(d));
+        let _ = r1_w.alloc(q4_bytes(d_qkv * d)?);
+        let _ = r1_w.alloc(q4_bytes(d * d)?);
+        let _ = r1_w.alloc(f32_bytes(d));
+        let _ = r1_w.alloc(q4_bytes(two_f * d)?);
+        let _ = r1_w.alloc(q4_bytes(d * f)?);
+    }
+    let _ = r1_w.alloc(f32_bytes(d));
+    let _ = r1_w.alloc(q4_bytes(v * d)?);
+    let region1_weights_bytes = r1_w.total_aligned();
+
+    // Region 1 grads
+    let (region1_grad_end, region1_grad_bytes) = if cfg.streaming_optimizer {
+        (region1_weights_bytes, 0usize)
+    } else {
+        let mut r1_g = BumpPlanner {
+            cursor: region1_weights_bytes,
+        };
+        if !cfg.tie_embeddings {
+            let _ = r1_g.alloc(f32_bytes(v * d));
+        }
+        for _ in 0..cfg.n_layers {
+            let _ = r1_g.alloc(f32_bytes(d));
+            let _ = r1_g.alloc(f32_bytes(d_qkv * d));
+            let _ = r1_g.alloc(f32_bytes(d * d));
+            let _ = r1_g.alloc(f32_bytes(d));
+            let _ = r1_g.alloc(f32_bytes(two_f * d));
+            let _ = r1_g.alloc(f32_bytes(d * f));
+        }
+        let _ = r1_g.alloc(f32_bytes(d));
+        let _ = r1_g.alloc(f32_bytes(v * d));
+        let end = r1_g.total_aligned();
+        (end, end - region1_weights_bytes)
+    };
+
+    // Region 1 optimizer states (VRAM) + Host optimizer states (DDR4)
+    let mut r1_opt = BumpPlanner {
+        cursor: region1_grad_end,
+    };
+    let mut host_opt_bytes = 0usize;
+    let mut max_param_numel = 0usize;
+    let mut add_opt = |numel: usize, rows: usize, cols: usize, is_2d: bool| {
+        max_param_numel = max_param_numel.max(numel);
+        let (mb, vb) = opt_vram_state_sizes(cfg.optimizer_kind, numel, rows, cols, is_2d);
+        if mb > 0 {
+            let _ = r1_opt.alloc(mb);
+        }
+        if vb > 0 {
+            let _ = r1_opt.alloc(vb);
+        }
+        host_opt_bytes += opt_host_state_bytes(cfg.optimizer_kind, numel);
+    };
+    if !cfg.tie_embeddings {
+        add_opt(v * d, v, d, true);
+    }
+    for _ in 0..cfg.n_layers {
+        add_opt(d, 1, d, false);
+        add_opt(d_qkv * d, d_qkv, d, true);
+        add_opt(d * d, d, d, true);
+        add_opt(d, 1, d, false);
+        add_opt(two_f * d, two_f, d, true);
+        add_opt(d * f, d, f, true);
+    }
+    add_opt(d, 1, d, false);
+    add_opt(v * d, v, d, true);
+    let region1_total_bytes = r1_opt.total_aligned();
+    let region1_opt_bytes = region1_total_bytes - region1_grad_end;
+
+    let act_plan = resolve_activation_plan(cfg, region1_total_bytes)?;
+    let spec = ThreeRegionSpec::new(
+        region1_total_bytes,
+        act_plan.slot_bytes,
+        cfg.num_slots,
+        act_plan.region3_transient_bytes,
+    );
+    let total_vram_bytes = spec.total_bytes()?;
+    let region2_saved_bytes = act_plan.slot_bytes * cfg.num_slots;
+
+    // Pinned host staging for offload: 4 chunks (2 H2D + 2 D2H) of min(max_param_numel, chunk)
+    let host_staging_bytes = if cfg.optimizer_kind.is_cpu_offloaded() {
+        let chunk_elems = max_param_numel.min(DEFAULT_OFFLOAD_CHUNK_ELEMS);
+        let one_chunk_mv = opt_host_state_bytes(cfg.optimizer_kind, chunk_elems);
+        4 * one_chunk_mv
+    } else {
+        0
+    };
+
+    Ok(TransformerMemoryStats {
+        vram: TransformerVramStats {
+            region1_weights_bytes,
+            region1_grad_bytes,
+            region1_opt_bytes,
+            region2_saved_bytes,
+            region3_transient_bytes: act_plan.region3_transient_bytes,
+            total_vram_bytes,
+        },
+        host_opt_bytes,
+        host_staging_bytes,
+        total_host_bytes: host_opt_bytes + host_staging_bytes,
+    })
+}
+
+enum EngineOptimizer {
+    Fp32 {
+        f32_k: AdamWF32Kernel,
+        q4_k: AdamWQ4StochasticKernel,
+    },
+    Quant8 {
+        f32_k: AdamW8BitF32Kernel,
+        q4_k: AdamW8BitQ4Kernel,
+    },
+    Quant4 {
+        f32_k: AdamW4BitF32Kernel,
+        q4_k: AdamW4BitQ4Kernel,
+    },
+    Adafactor {
+        vec_k: AdafactorF32VectorKernel,
+        factors_k: AdafactorFactors2DKernel,
+        f32_mat_k: AdafactorF32MatrixKernel,
+        q4_mat_k: AdafactorQ4Kernel,
+    },
+}
+
+// ============================================================================
 // Transformer4BitEngine
 // ============================================================================
 
@@ -5556,6 +5861,7 @@ pub struct Transformer4BitEngine {
     effective_lm_head_chunk_tokens: usize,
     pub(crate) arena: ThreeRegionArena,
     pub(crate) vram_stats: TransformerVramStats,
+    pub(crate) memory_stats: TransformerMemoryStats,
 
     // Region 1 parameter descriptors
     pub(crate) w_emb: ParamBuffers,
@@ -5574,8 +5880,7 @@ pub struct Transformer4BitEngine {
     gemm_f32_tn: GemmF32Kernel,
     flash_fwd: FlashAttnFwdKernel,
     flash_bwd: FlashAttnBwdKernel,
-    adamw_f32: AdamWF32Kernel,
-    adamw_q4: AdamWQ4StochasticKernel,
+    optimizer: EngineOptimizer,
     emb_fwd: EmbeddingFwdKernel,
     emb_fwd_f16: Option<EmbeddingFwdF16Kernel>,
     emb_bwd: EmbeddingBwdKernel,
@@ -5639,14 +5944,41 @@ impl Transformer4BitEngine {
         };
         let flash_fwd = FlashAttnFwdKernel::compile(ctx, flash_cfg)?;
         let flash_bwd = FlashAttnBwdKernel::compile(ctx, flash_cfg)?;
-        let adamw_f32 = AdamWF32Kernel::compile(ctx, cfg.arch)?;
-        let adamw_q4 = AdamWQ4StochasticKernel::compile(
-            ctx,
-            AdamWQ4Config {
-                group_size: cfg.q4_group_size,
-                arch: cfg.arch,
+        if cfg.q4_embeddings || cfg.tie_embeddings {
+            return Err(CodegenError::InvalidConfig(
+                "q4_embeddings / tie_embeddings not yet enabled in Phase 1 (lands in Phase 2)"
+                    .into(),
+            ));
+        }
+        let q4_opt_cfg = AdamWQ4Config {
+            group_size: cfg.q4_group_size,
+            arch: cfg.arch,
+        };
+        let optimizer = match cfg.optimizer_kind {
+            OptimizerKind::AdamWFp32 => EngineOptimizer::Fp32 {
+                f32_k: AdamWF32Kernel::compile(ctx, cfg.arch)?,
+                q4_k: AdamWQ4StochasticKernel::compile(ctx, q4_opt_cfg)?,
             },
-        )?;
+            OptimizerKind::AdamW8Bit => EngineOptimizer::Quant8 {
+                f32_k: AdamW8BitF32Kernel::compile(ctx, cfg.arch)?,
+                q4_k: AdamW8BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
+            },
+            OptimizerKind::AdamW4Bit => EngineOptimizer::Quant4 {
+                f32_k: AdamW4BitF32Kernel::compile(ctx, cfg.arch)?,
+                q4_k: AdamW4BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
+            },
+            OptimizerKind::Adafactor => EngineOptimizer::Adafactor {
+                vec_k: AdafactorF32VectorKernel::compile(ctx, cfg.arch)?,
+                factors_k: AdafactorFactors2DKernel::compile(ctx, cfg.arch)?,
+                f32_mat_k: AdafactorF32MatrixKernel::compile(ctx, cfg.arch)?,
+                q4_mat_k: AdafactorQ4Kernel::compile(ctx, q4_opt_cfg)?,
+            },
+            OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => {
+                return Err(CodegenError::InvalidConfig(
+                    "CPU-offloaded optimizer not yet enabled in Phase 1 (lands in Phase 3)".into(),
+                ));
+            }
+        };
         let emb_fwd = EmbeddingFwdKernel::compile(ctx, cfg.arch)?;
         let emb_bwd = EmbeddingBwdKernel::compile(ctx, cfg.arch)?;
         let rmsnorm_fwd = RmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
@@ -5746,29 +6078,35 @@ impl Transformer4BitEngine {
                 )
             };
 
-        // Optimizer m & v ranges
+        // Optimizer m & v (or factored v_r & v_c) ranges
         let mut r1_opt = BumpPlanner {
             cursor: region1_grad_end,
         };
-        let alloc_mv = |p: &mut BumpPlanner, numel: usize| -> ((usize, usize), (usize, usize)) {
-            let m = p.alloc(f32_bytes(numel));
-            let vv = p.alloc(f32_bytes(numel));
+        let alloc_mv = |p: &mut BumpPlanner,
+                        numel: usize,
+                        rows: usize,
+                        cols: usize,
+                        is_2d: bool|
+         -> ((usize, usize), (usize, usize)) {
+            let (mb, vb) = opt_vram_state_sizes(cfg.optimizer_kind, numel, rows, cols, is_2d);
+            let m = if mb > 0 { p.alloc(mb) } else { (0, 0) };
+            let vv = if vb > 0 { p.alloc(vb) } else { (0, 0) };
             (m, vv)
         };
-        let mv_emb_r = alloc_mv(&mut r1_opt, v * d);
+        let mv_emb_r = alloc_mv(&mut r1_opt, v * d, v, d, true);
         let mut layer_mv_r = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
             layer_mv_r.push((
-                alloc_mv(&mut r1_opt, d),
-                alloc_mv(&mut r1_opt, d_qkv * d),
-                alloc_mv(&mut r1_opt, d * d),
-                alloc_mv(&mut r1_opt, d),
-                alloc_mv(&mut r1_opt, two_f * d),
-                alloc_mv(&mut r1_opt, d * f),
+                alloc_mv(&mut r1_opt, d, 1, d, false),
+                alloc_mv(&mut r1_opt, d_qkv * d, d_qkv, d, true),
+                alloc_mv(&mut r1_opt, d * d, d, d, true),
+                alloc_mv(&mut r1_opt, d, 1, d, false),
+                alloc_mv(&mut r1_opt, two_f * d, two_f, d, true),
+                alloc_mv(&mut r1_opt, d * f, d, f, true),
             ));
         }
-        let mv_gamma_final_r = alloc_mv(&mut r1_opt, d);
-        let mv_w_lm_r = alloc_mv(&mut r1_opt, v * d);
+        let mv_gamma_final_r = alloc_mv(&mut r1_opt, d, 1, d, false);
+        let mv_w_lm_r = alloc_mv(&mut r1_opt, v * d, v, d, true);
         let region1_total_bytes = r1_opt.total_aligned();
         let region1_opt_bytes = region1_total_bytes - region1_grad_end;
 
@@ -5794,12 +6132,20 @@ impl Transformer4BitEngine {
             region3_transient_bytes: arena.transient_region().len,
             total_vram_bytes: arena.total_bytes(),
         };
+        let memory_stats = TransformerMemoryStats {
+            vram: vram_stats,
+            host_opt_bytes: 0,
+            host_staging_bytes: 0,
+            total_host_bytes: 0,
+        };
 
         // 6. Resolve Region 1 slices
         let mk_param = |w: (usize, usize),
                         g: Option<(usize, usize)>,
                         mv: ((usize, usize), (usize, usize)),
-                        numel: usize|
+                        numel: usize,
+                        rows: usize,
+                        cols: usize|
          -> Result<ParamBuffers> {
             Ok(ParamBuffers {
                 w: arena.layout().weight_subslice(w.0, w.1)?,
@@ -5810,26 +6156,28 @@ impl Transformer4BitEngine {
                 m: arena.layout().weight_subslice(mv.0 .0, mv.0 .1)?,
                 v: arena.layout().weight_subslice(mv.1 .0, mv.1 .1)?,
                 numel,
+                rows,
+                cols,
             })
         };
 
-        let w_emb = mk_param(w_emb_r, g_emb_r, mv_emb_r, v * d)?;
+        let w_emb = mk_param(w_emb_r, g_emb_r, mv_emb_r, v * d, v, d)?;
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
             let lw = layer_w_r[l];
             let lg = layer_g_r[l];
             let lmv = layer_mv_r[l];
             layers.push(LayerParams {
-                gamma1: mk_param(lw.0, lg.0, lmv.0, d)?,
-                w_qkv: mk_param(lw.1, lg.1, lmv.1, d_qkv * d)?,
-                w_o: mk_param(lw.2, lg.2, lmv.2, d * d)?,
-                gamma2: mk_param(lw.3, lg.3, lmv.3, d)?,
-                w_gate_up: mk_param(lw.4, lg.4, lmv.4, two_f * d)?,
-                w_down: mk_param(lw.5, lg.5, lmv.5, d * f)?,
+                gamma1: mk_param(lw.0, lg.0, lmv.0, d, 1, d)?,
+                w_qkv: mk_param(lw.1, lg.1, lmv.1, d_qkv * d, d_qkv, d)?,
+                w_o: mk_param(lw.2, lg.2, lmv.2, d * d, d, d)?,
+                gamma2: mk_param(lw.3, lg.3, lmv.3, d, 1, d)?,
+                w_gate_up: mk_param(lw.4, lg.4, lmv.4, two_f * d, two_f, d)?,
+                w_down: mk_param(lw.5, lg.5, lmv.5, d * f, d, f)?,
             });
         }
-        let gamma_final = mk_param(gamma_final_w_r, gamma_final_g_r, mv_gamma_final_r, d)?;
-        let w_lm = mk_param(w_lm_w_r, w_lm_g_r, mv_w_lm_r, v * d)?;
+        let gamma_final = mk_param(gamma_final_w_r, gamma_final_g_r, mv_gamma_final_r, d, 1, d)?;
+        let w_lm = mk_param(w_lm_w_r, w_lm_g_r, mv_w_lm_r, v * d, v, d)?;
 
         // 7. Resolve Region 3 transient slices (base + 3 phase-disjoint overlays)
         let tsub = |r: (usize, usize)| -> Result<BufferSlice> {
@@ -5846,6 +6194,7 @@ impl Transformer4BitEngine {
             x_norm: tsub(act_plan.x_norm_r)?,
             d_x: tsub(act_plan.d_x_r)?,
             d_branch: tsub(act_plan.d_branch_r)?,
+            adafactor_scratch: tsub_opt(act_plan.adafactor_scratch_r)?,
             logits: tsub(act_plan.logits_r)?,
             dw_lm: tsub_opt(act_plan.dw_lm_r)?,
             dw_lm_chunk: tsub_opt(act_plan.dw_lm_chunk_r)?,
@@ -5868,6 +6217,7 @@ impl Transformer4BitEngine {
             effective_lm_head_chunk_tokens,
             arena,
             vram_stats,
+            memory_stats,
             w_emb,
             layers,
             gamma_final,
@@ -5880,8 +6230,7 @@ impl Transformer4BitEngine {
             gemm_f32_tn,
             flash_fwd,
             flash_bwd,
-            adamw_f32,
-            adamw_q4,
+            optimizer,
             emb_fwd,
             emb_fwd_f16,
             emb_bwd,
@@ -5929,30 +6278,61 @@ impl Transformer4BitEngine {
             stream.synchronize()?;
             Ok(())
         };
-        let upload_q4 = |dst: BufferSlice, data: &[f32]| -> Result<()> {
-            let bytes = quantize_q4_host(data, gs)?;
-            unsafe { a.copy_htod_async(dst, &bytes, stream)? };
-            stream.synchronize()?;
-            Ok(())
-        };
+        // Streaming block-by-block Q4 init: bit-for-bit identical to `quantize_q4_host(rng.fill_vec(...))`
+        // without allocating an ephemeral multi-hundred-MiB FP32 Vec on large 2.5B-10B models!
+        let upload_q4_rng =
+            |rng: &mut SplitMix64, dst: BufferSlice, numel: usize, bound: f32| -> Result<()> {
+                let layout = q4_layout(numel, gs)?;
+                let mut buf = vec![0u8; layout.total_bytes];
+                let mut block_vals = vec![0.0f32; gs];
+                for b in 0..layout.num_blocks {
+                    let start = b * gs;
+                    let end = (start + gs).min(numel);
+                    let len = end - start;
+                    let mut max_abs = 0.0f32;
+                    for val_slot in block_vals.iter_mut().take(len) {
+                        let v = rng.uniform_sym(bound);
+                        max_abs = max_abs.max(v.abs());
+                        *val_slot = v;
+                    }
+                    let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 7.0 };
+                    let scale_off = layout.scales_offset + b * 4;
+                    buf[scale_off..scale_off + 4].copy_from_slice(&scale.to_le_bytes());
+                    for (o, &val) in block_vals.iter().take(len).enumerate() {
+                        let i = start + o;
+                        let q = if scale == 0.0 {
+                            8u8
+                        } else {
+                            ((val / scale).round().clamp(-8.0, 7.0) as i32 + 8) as u8
+                        };
+                        let byte_idx = i / 2;
+                        if i.is_multiple_of(2) {
+                            buf[byte_idx] = (buf[byte_idx] & 0xF0) | (q & 0x0F);
+                        } else {
+                            buf[byte_idx] = (buf[byte_idx] & 0x0F) | ((q & 0x0F) << 4);
+                        }
+                    }
+                }
+                unsafe { a.copy_htod_async(dst, &buf, stream)? };
+                stream.synchronize()?;
+                Ok(())
+            };
 
         let emb_vals = rng.fill_vec(self.w_emb.numel, 0.05);
         upload_f32(self.w_emb.w, &emb_vals)?;
+        drop(emb_vals);
 
         let ones_d = vec![1.0f32; d];
         for lp in &self.layers {
             upload_f32(lp.gamma1.w, &ones_d)?;
-            upload_q4(lp.w_qkv.w, &rng.fill_vec(lp.w_qkv.numel, bound_d))?;
-            upload_q4(lp.w_o.w, &rng.fill_vec(lp.w_o.numel, bound_d * resid_scale))?;
+            upload_q4_rng(&mut rng, lp.w_qkv.w, lp.w_qkv.numel, bound_d)?;
+            upload_q4_rng(&mut rng, lp.w_o.w, lp.w_o.numel, bound_d * resid_scale)?;
             upload_f32(lp.gamma2.w, &ones_d)?;
-            upload_q4(lp.w_gate_up.w, &rng.fill_vec(lp.w_gate_up.numel, bound_d))?;
-            upload_q4(
-                lp.w_down.w,
-                &rng.fill_vec(lp.w_down.numel, bound_f * resid_scale),
-            )?;
+            upload_q4_rng(&mut rng, lp.w_gate_up.w, lp.w_gate_up.numel, bound_d)?;
+            upload_q4_rng(&mut rng, lp.w_down.w, lp.w_down.numel, bound_f * resid_scale)?;
         }
         upload_f32(self.gamma_final.w, &ones_d)?;
-        upload_q4(self.w_lm.w, &rng.fill_vec(self.w_lm.numel, bound_d))?;
+        upload_q4_rng(&mut rng, self.w_lm.w, self.w_lm.numel, bound_d)?;
 
         Ok(())
     }
@@ -5977,6 +6357,12 @@ impl Transformer4BitEngine {
     #[inline]
     pub fn vram_stats(&self) -> TransformerVramStats {
         self.vram_stats
+    }
+
+    /// Combined GPU VRAM + Host DDR4 RAM statistics for this engine.
+    #[inline]
+    pub fn memory_stats(&self) -> TransformerMemoryStats {
+        self.memory_stats
     }
 
     #[inline]
@@ -6150,20 +6536,100 @@ impl Transformer4BitEngine {
             FLASH_ATTN_THREADS,
             self.flash_bwd.smem_bytes(),
         );
-        push(
-            "adamw_f32",
-            self.adamw_f32.jit_stats(),
-            self.adamw_f32.occupancy(),
-            OPTIMIZER_THREADS,
-            0,
-        );
-        push(
-            "adamw_q4_stochastic",
-            self.adamw_q4.jit_stats(),
-            self.adamw_q4.occupancy(),
-            OPTIMIZER_THREADS,
-            0,
-        );
+        match &self.optimizer {
+            EngineOptimizer::Fp32 { f32_k, q4_k } => {
+                push(
+                    "adamw_f32",
+                    f32_k.jit_stats(),
+                    f32_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    0,
+                );
+                push(
+                    "adamw_q4_stochastic",
+                    q4_k.jit_stats(),
+                    q4_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    0,
+                );
+            }
+            EngineOptimizer::Quant8 { f32_k, q4_k } => {
+                push(
+                    "adamw_8bit_f32",
+                    f32_k.jit_stats(),
+                    f32_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    64,
+                );
+                let q4_smem = if self.cfg.q4_group_size > 32 { 96 } else { 64 };
+                push(
+                    "adamw_8bit_q4",
+                    q4_k.jit_stats(),
+                    q4_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    q4_smem,
+                );
+            }
+            EngineOptimizer::Quant4 { f32_k, q4_k } => {
+                push(
+                    "adamw_4bit_f32",
+                    f32_k.jit_stats(),
+                    f32_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    64,
+                );
+                let q4_smem = if self.cfg.q4_group_size > 32 { 96 } else { 64 };
+                push(
+                    "adamw_4bit_q4",
+                    q4_k.jit_stats(),
+                    q4_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    q4_smem,
+                );
+            }
+            EngineOptimizer::Adafactor {
+                vec_k,
+                factors_k,
+                f32_mat_k,
+                q4_mat_k,
+            } => {
+                push(
+                    "adafactor_1d_f32",
+                    vec_k.jit_stats(),
+                    vec_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    0,
+                );
+                push(
+                    "adafactor_reduce_2d",
+                    factors_k.reduce_jit_stats(),
+                    factors_k.reduce_occupancy(),
+                    OPTIMIZER_THREADS,
+                    1024,
+                );
+                push(
+                    "adafactor_finalize_2d",
+                    factors_k.finalize_jit_stats(),
+                    factors_k.finalize_occupancy(),
+                    OPTIMIZER_THREADS,
+                    32,
+                );
+                push(
+                    "adafactor_2d_f32",
+                    f32_mat_k.jit_stats(),
+                    f32_mat_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    0,
+                );
+                push(
+                    "adafactor_2d_q4",
+                    q4_mat_k.jit_stats(),
+                    q4_mat_k.occupancy(),
+                    OPTIMIZER_THREADS,
+                    0,
+                );
+            }
+        }
         push(
             "gemm_q4_nt",
             self.gemm_q4_nt.jit_stats(),
@@ -6793,18 +7259,84 @@ impl Transformer4BitEngine {
         grad: BufferSlice,
         opt: AdamWParams,
     ) -> Result<()> {
-        self.adamw_f32.launch(
-            self.arena.arena(),
-            stream,
-            &AdamWF32LaunchArgs {
-                w: p.w,
-                grad,
-                m: p.m,
-                v: p.v,
-                numel: p.numel as u32,
-                params: opt,
-            },
-        )
+        let arena = self.arena.arena();
+        match &self.optimizer {
+            EngineOptimizer::Fp32 { f32_k, .. } => f32_k.launch(
+                arena,
+                stream,
+                &AdamWF32LaunchArgs {
+                    w: p.w,
+                    grad,
+                    m: p.m,
+                    v: p.v,
+                    numel: p.numel as u32,
+                    params: opt,
+                },
+            ),
+            EngineOptimizer::Quant8 { f32_k, .. } => f32_k.launch(
+                arena,
+                stream,
+                &AdamWQuantF32LaunchArgs::full(p.w, grad, p.m, p.v, p.numel as u32, opt),
+            ),
+            EngineOptimizer::Quant4 { f32_k, .. } => f32_k.launch(
+                arena,
+                stream,
+                &AdamWQuantF32LaunchArgs::full(p.w, grad, p.m, p.v, p.numel as u32, opt),
+            ),
+            EngineOptimizer::Adafactor {
+                vec_k,
+                factors_k,
+                f32_mat_k,
+                ..
+            } => {
+                if p.v.len > 0 {
+                    let scratch = self
+                        .tmp
+                        .adafactor_scratch
+                        .expect("adafactor_scratch allocated for Adafactor");
+                    factors_k.launch(
+                        arena,
+                        stream,
+                        &AdafactorFactors2DLaunchArgs {
+                            grad,
+                            v_r: p.m,
+                            v_c: p.v,
+                            scratch,
+                            rows: p.rows as u32,
+                            cols: p.cols as u32,
+                            params: opt,
+                        },
+                    )?;
+                    let mean_vr = AdafactorFactors2DKernel::mean_vr_slice(scratch, p.rows, p.cols)?;
+                    f32_mat_k.launch(
+                        arena,
+                        stream,
+                        &Adafactor2DF32LaunchArgs {
+                            w: p.w,
+                            grad,
+                            v_r: p.m,
+                            v_c: p.v,
+                            mean_vr,
+                            rows: p.rows as u32,
+                            cols: p.cols as u32,
+                            params: opt,
+                        },
+                    )
+                } else {
+                    vec_k.launch(
+                        arena,
+                        stream,
+                        &Adafactor1DLaunchArgs {
+                            w: p.w,
+                            grad,
+                            v: p.m,
+                            numel: p.numel as u32,
+                            params: opt,
+                        },
+                    )
+                }
+            }
+        }
     }
 
     #[inline]
@@ -6820,18 +7352,69 @@ impl Transformer4BitEngine {
         p_opt.rng_seed = opt
             .rng_seed
             .wrapping_add(tensor_idx.wrapping_mul(SEED_STRIDE));
-        self.adamw_q4.launch(
-            self.arena.arena(),
-            stream,
-            &AdamWQ4LaunchArgs {
-                w_q4: p.w,
-                grad,
-                m: p.m,
-                v: p.v,
-                numel: p.numel as u32,
-                params: p_opt,
-            },
-        )
+        let arena = self.arena.arena();
+        match &self.optimizer {
+            EngineOptimizer::Fp32 { q4_k, .. } => q4_k.launch(
+                arena,
+                stream,
+                &AdamWQ4LaunchArgs {
+                    w_q4: p.w,
+                    grad,
+                    m: p.m,
+                    v: p.v,
+                    numel: p.numel as u32,
+                    params: p_opt,
+                },
+            ),
+            EngineOptimizer::Quant8 { q4_k, .. } => q4_k.launch(
+                arena,
+                stream,
+                &AdamWQuantQ4LaunchArgs::full(p.w, grad, p.m, p.v, p.numel as u32, p_opt),
+            ),
+            EngineOptimizer::Quant4 { q4_k, .. } => q4_k.launch(
+                arena,
+                stream,
+                &AdamWQuantQ4LaunchArgs::full(p.w, grad, p.m, p.v, p.numel as u32, p_opt),
+            ),
+            EngineOptimizer::Adafactor {
+                factors_k,
+                q4_mat_k,
+                ..
+            } => {
+                let scratch = self
+                    .tmp
+                    .adafactor_scratch
+                    .expect("adafactor_scratch allocated for Adafactor");
+                factors_k.launch(
+                    arena,
+                    stream,
+                    &AdafactorFactors2DLaunchArgs {
+                        grad,
+                        v_r: p.m,
+                        v_c: p.v,
+                        scratch,
+                        rows: p.rows as u32,
+                        cols: p.cols as u32,
+                        params: p_opt,
+                    },
+                )?;
+                let mean_vr = AdafactorFactors2DKernel::mean_vr_slice(scratch, p.rows, p.cols)?;
+                q4_mat_k.launch(
+                    arena,
+                    stream,
+                    &Adafactor2DQ4LaunchArgs {
+                        w_q4: p.w,
+                        grad,
+                        v_r: p.m,
+                        v_c: p.v,
+                        mean_vr,
+                        rows: p.rows as u32,
+                        cols: p.cols as u32,
+                        params: p_opt,
+                    },
+                )
+            }
+        }
     }
 
     fn forward_backward_async(
@@ -7742,6 +8325,10 @@ mod tests {
             streaming_optimizer: false,
             f16_gate_up: false,
             f16_residual: false,
+            optimizer_kind: OptimizerKind::AdamWFp32,
+            q4_embeddings: false,
+            tie_embeddings: false,
+            max_host_ram_bytes: None,
             lm_head_chunk_tokens: 32,
             num_slots: 1,
             arch: TargetArch::Sm61,
@@ -9778,6 +10365,206 @@ mod tests {
             assert_eq!(
                 saved_mib, expected_mib,
                 "{label}: expected {expected_mib} MiB R2 saving, got {saved_mib} MiB"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_transformer_memory_high_capacity_configs_cpu() {
+        let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+        // 134M baseline vs quantized/factored/offloaded
+        let c134 = Transformer4BitConfig::preset_100m_with_policy(
+            4,
+            512,
+            RematPolicy::Full,
+            TargetArch::Sm61,
+        )
+        .with_streaming_optimizer(true);
+        let s_fp32 = plan_transformer_memory(&c134).unwrap();
+        let s_8bit = plan_transformer_memory(&c134.with_optimizer_kind(OptimizerKind::AdamW8Bit)).unwrap();
+        let s_4bit = plan_transformer_memory(&c134.with_optimizer_kind(OptimizerKind::AdamW4Bit)).unwrap();
+        let s_ada = plan_transformer_memory(&c134.with_optimizer_kind(OptimizerKind::Adafactor)).unwrap();
+        assert!(s_8bit.vram.region1_opt_bytes < s_fp32.vram.region1_opt_bytes / 3);
+        assert!(s_4bit.vram.region1_opt_bytes < s_8bit.vram.region1_opt_bytes * 6 / 10);
+        assert!(s_ada.vram.region1_opt_bytes < 4 * 1024 * 1024);
+
+        // Large-scale configs (pure-CPU byte-exact planning — zero GPU allocation!)
+        let make_large = |n_layers: usize,
+                          d_model: usize,
+                          n_heads: usize,
+                          n_kv_heads: usize,
+                          d_ffn: usize,
+                          kind: OptimizerKind,
+                          tie: bool| {
+            Transformer4BitConfig {
+                vocab_size: 32_000,
+                n_layers,
+                d_model,
+                n_heads,
+                n_kv_heads,
+                head_dim: d_model / n_heads,
+                d_ffn,
+                q4_group_size: 128,
+                batch_size: 1,
+                seq_len: 512,
+                rope_theta: 10_000.0,
+                rms_eps: 1e-5,
+                checkpoint_layers: true,
+                remat_policy: Some(RematPolicy::Full),
+                streaming_optimizer: true,
+                f16_gate_up: true,
+                f16_residual: true,
+                optimizer_kind: kind,
+                q4_embeddings: tie,
+                tie_embeddings: tie,
+                max_host_ram_bytes: None,
+                lm_head_chunk_tokens: 512,
+                num_slots: 1,
+                arch: TargetArch::Sm61,
+            }
+        };
+
+        // ~2.45B AdamW8Bit all-VRAM (< 7.57 GiB headless)
+        let c_2p5b = make_large(34, 2560, 20, 4, 6912, OptimizerKind::AdamW8Bit, true);
+        let (p_2p5b, _, _) = c_2p5b.param_count();
+        let m_2p5b = plan_transformer_memory(&c_2p5b).unwrap();
+        assert!(p_2p5b >= 2_200_000_000, "2.5B config params={p_2p5b}");
+        assert!(
+            mib(m_2p5b.vram.total_vram_bytes) < 7570.0,
+            "2.5B AdamW8Bit VRAM={:.1} MiB",
+            mib(m_2p5b.vram.total_vram_bytes)
+        );
+
+        // ~4.0B AdamW4Bit all-VRAM (< 7.57 GiB headless)
+        let c_4b = make_large(38, 3072, 24, 8, 8192, OptimizerKind::AdamW4Bit, true);
+        let (p_4b, _, _) = c_4b.param_count();
+        let m_4b = plan_transformer_memory(&c_4b).unwrap();
+        assert!(p_4b >= 3_500_000_000, "4B config params={p_4b}");
+        assert!(
+            mib(m_4b.vram.total_vram_bytes) < 7570.0,
+            "4B AdamW4Bit VRAM={:.1} MiB",
+            mib(m_4b.vram.total_vram_bytes)
+        );
+
+        // ~5.0B AdamW8BitCpuOffload (< 10.5 GiB host RAM, < 4.5 GiB VRAM)
+        let c_5b = make_large(28, 4096, 32, 8, 11008, OptimizerKind::AdamW8BitCpuOffload, true);
+        let (p_5b, _, _) = c_5b.param_count();
+        let m_5b = plan_transformer_memory(&c_5b).unwrap();
+        assert!(p_5b >= 4_900_000_000, "5B config params={p_5b}");
+        assert!(
+            mib(m_5b.host_opt_bytes) < 10_500.0,
+            "5B 8-bit offload host_opt={:.1} MiB",
+            mib(m_5b.host_opt_bytes)
+        );
+
+        // ~10.0B Adafactor & AdamW4BitCpuOffload (< 6.2 GiB VRAM!)
+        let c_10b = make_large(56, 4096, 32, 8, 11008, OptimizerKind::Adafactor, true);
+        let (p_10b, _, _) = c_10b.param_count();
+        let m_10b = plan_transformer_memory(&c_10b).unwrap();
+        assert!(p_10b >= 9_800_000_000, "10B config params={p_10b}");
+        assert!(
+            mib(m_10b.vram.total_vram_bytes) < 6_300.0,
+            "10B Adafactor VRAM={:.1} MiB",
+            mib(m_10b.vram.total_vram_bytes)
+        );
+    }
+
+    #[test]
+    fn transformer_50_step_convergence_quantized_and_adafactor() {
+        let ctx = DeviceContext::new(0).expect("CUDA init");
+        let base_cfg = Transformer4BitConfig {
+            vocab_size: 256,
+            n_layers: 2,
+            d_model: 128,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 64,
+            d_ffn: 256,
+            q4_group_size: 32,
+            batch_size: 2,
+            seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_eps: 1e-5,
+            checkpoint_layers: true,
+            remat_policy: Some(RematPolicy::Full),
+            streaming_optimizer: true,
+            f16_gate_up: true,
+            f16_residual: true,
+            optimizer_kind: OptimizerKind::AdamWFp32,
+            q4_embeddings: false,
+            tie_embeddings: false,
+            max_host_ram_bytes: None,
+            lm_head_chunk_tokens: 64,
+            num_slots: 1,
+            arch: TargetArch::Sm61,
+        };
+        let (tokens, targets) = make_structured_batch(
+            base_cfg.batch_size,
+            base_cfg.seq_len,
+            base_cfg.vocab_size,
+        );
+
+        for kind in [
+            OptimizerKind::AdamW8Bit,
+            OptimizerKind::AdamW4Bit,
+            OptimizerKind::Adafactor,
+        ] {
+            let cfg = base_cfg.with_optimizer_kind(kind);
+            let planned = plan_transformer_memory(&cfg).unwrap();
+            let mut engine = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+            assert_eq!(
+                planned,
+                engine.memory_stats(),
+                "{kind:?}: plan_transformer_memory must match live engine.memory_stats() byte-for-byte"
+            );
+
+            // Audit zero spills & zero stack across all compiled kernels
+            for ks in engine.jit_kernel_stats() {
+                assert_eq!(
+                    ks.jit_stats.spill_stores_bytes,
+                    Some(0),
+                    "{kind:?} kernel {} had spill stores",
+                    ks.name
+                );
+                assert_eq!(
+                    ks.jit_stats.spill_loads_bytes,
+                    Some(0),
+                    "{kind:?} kernel {} had spill loads",
+                    ks.name
+                );
+                assert_eq!(
+                    ks.jit_stats.stack_frame_bytes,
+                    Some(0),
+                    "{kind:?} kernel {} had stack frame",
+                    ks.name
+                );
+            }
+
+            let mut losses = Vec::with_capacity(50);
+            for step in 1..=50u32 {
+                let opt = AdamWParams {
+                    lr: 3e-3,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    eps: 1e-8,
+                    weight_decay: 0.01,
+                    step,
+                    grad_scale: 1.0,
+                    rng_seed: step.wrapping_mul(0x9E37_79B9),
+                };
+                let loss = engine.train_step(&ctx, &tokens, &targets, opt).unwrap();
+                assert!(loss.is_finite(), "{kind:?} step {step} non-finite loss {loss}");
+                losses.push(loss);
+            }
+            let first = losses[0];
+            let last = *losses.last().unwrap();
+            eprintln!(
+                "[{kind:?} 50-step tiny-LM] loss: s1={first:.4} -> s10={:.4} -> s25={:.4} -> s50={last:.4} | R1_opt={} B",
+                losses[9], losses[24], engine.vram_stats().region1_opt_bytes
+            );
+            assert!(
+                last < first * 0.35,
+                "{kind:?} failed to converge strongly over 50 steps: first={first:.4}, last={last:.4}"
             );
         }
     }

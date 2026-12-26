@@ -15,7 +15,10 @@ pub mod pinned;
 pub mod ptx;
 
 pub use arena::{BufferSlice, VramArena, DEFAULT_ALIGN};
-pub use context::{DeviceContext, DeviceProps, GpuEvent, GpuStream, StreamKind, TimingEvent};
+pub use context::{
+    host_mem_available_bytes, process_vm_hwm_bytes, DeviceContext, DeviceProps, GpuEvent,
+    GpuStream, StreamKind, TimingEvent,
+};
 pub use error::{Result, RuntimeError};
 pub use layout::{RegionKind, RegionLayout, ThreeRegionArena, ThreeRegionSpec};
 pub use pinned::{

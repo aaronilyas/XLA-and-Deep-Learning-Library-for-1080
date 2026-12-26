@@ -503,6 +503,44 @@ impl DeviceContext {
     pub fn create_timing_event(&self) -> Result<TimingEvent> {
         TimingEvent::new(self)
     }
+
+    /// Queries live `(free_bytes, total_bytes)` of CUDA-visible VRAM via `cuMemGetInfo_v2`.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        self.bind_to_thread()?;
+        let mut free: usize = 0;
+        let mut total: usize = 0;
+        unsafe {
+            check_cu("cuMemGetInfo_v2", sys::cuMemGetInfo_v2(&mut free, &mut total))?;
+        }
+        Ok((free, total))
+    }
+}
+
+/// Reads Linux `/proc/meminfo` (`MemAvailable`) and returns available physical RAM in bytes.
+///
+/// Intentionally ignores swap/zram because zram lives inside physical RAM and high-entropy
+/// optimizer floats compress poorly (~1.0–1.2x). Returns `None` on non-Linux or parse failure.
+pub fn host_mem_available_bytes() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Reads Linux `/proc/self/status` (`VmHWM`) and returns peak process resident set size in bytes.
+pub fn process_vm_hwm_bytes() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
 }
 
 #[inline]

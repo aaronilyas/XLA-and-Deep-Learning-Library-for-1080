@@ -37,6 +37,106 @@ const ADAMW_F32_KERNEL_NAME: &str = "adamw_f32";
 const SEED_MIX_MUL: u32 = 0x9E37_79B9;
 
 // ============================================================================
+// Optimizer Selection Enum
+// ============================================================================
+
+/// Optimizer state representation & placement for [`crate::Transformer4BitEngine`].
+///
+/// Defaults to [`OptimizerKind::AdamWFp32`] for 100% backward compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OptimizerKind {
+    /// Standard FP32 AdamW moments `(m, v)` in VRAM (`8.0 B/param`).
+    #[default]
+    AdamWFp32,
+    /// Blockwise 8-bit quantized `(m, v)` in VRAM (`block_size=256`, `~2.03 B/param`).
+    AdamW8Bit,
+    /// Blockwise 4-bit packed `(m, v)` in VRAM (`block_size=128`, `~1.06 B/param`).
+    AdamW4Bit,
+    /// Factored row/column second-moment Adafactor in VRAM (`~0.02 B/param`, zero `m` buffer).
+    Adafactor,
+    /// Blockwise 8-bit `(m, v)` offloaded to host DDR4 with async double-buffered PCIe streaming (`~2.03 B/param` host RAM).
+    AdamW8BitCpuOffload,
+    /// Blockwise 4-bit `(m, v)` offloaded to host DDR4 with async double-buffered PCIe streaming (`~1.06 B/param` host RAM).
+    AdamW4BitCpuOffload,
+}
+
+impl OptimizerKind {
+    /// Returns `true` if optimizer state lives in host DDR4 RAM with async PCIe streaming.
+    #[inline]
+    pub const fn is_cpu_offloaded(self) -> bool {
+        matches!(
+            self,
+            OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload
+        )
+    }
+
+    /// Returns `true` if this optimizer uses 8-bit blockwise `(m, v)` states.
+    #[inline]
+    pub const fn is_8bit(self) -> bool {
+        matches!(
+            self,
+            OptimizerKind::AdamW8Bit | OptimizerKind::AdamW8BitCpuOffload
+        )
+    }
+
+    /// Returns `true` if this optimizer uses 4-bit blockwise `(m, v)` states.
+    #[inline]
+    pub const fn is_4bit(self) -> bool {
+        matches!(
+            self,
+            OptimizerKind::AdamW4Bit | OptimizerKind::AdamW4BitCpuOffload
+        )
+    }
+
+    /// Returns `true` if this optimizer uses factored Adafactor states.
+    #[inline]
+    pub const fn is_adafactor(self) -> bool {
+        matches!(self, OptimizerKind::Adafactor)
+    }
+
+    /// Stable binary tag used by Checkpoint v2.
+    #[inline]
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            OptimizerKind::AdamWFp32 => 0,
+            OptimizerKind::AdamW8Bit => 1,
+            OptimizerKind::AdamW4Bit => 2,
+            OptimizerKind::Adafactor => 3,
+            OptimizerKind::AdamW8BitCpuOffload => 4,
+            OptimizerKind::AdamW4BitCpuOffload => 5,
+        }
+    }
+
+    /// Reconstructs [`OptimizerKind`] from a Checkpoint v2 binary tag.
+    pub fn from_tag(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(OptimizerKind::AdamWFp32),
+            1 => Ok(OptimizerKind::AdamW8Bit),
+            2 => Ok(OptimizerKind::AdamW4Bit),
+            3 => Ok(OptimizerKind::Adafactor),
+            4 => Ok(OptimizerKind::AdamW8BitCpuOffload),
+            5 => Ok(OptimizerKind::AdamW4BitCpuOffload),
+            other => Err(CodegenError::Checkpoint(format!(
+                "unknown OptimizerKind tag {other}"
+            ))),
+        }
+    }
+
+    /// Short human-readable label for benchmark tables and diagnostics.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            OptimizerKind::AdamWFp32 => "adamw_fp32",
+            OptimizerKind::AdamW8Bit => "adamw_8bit",
+            OptimizerKind::AdamW4Bit => "adamw_4bit",
+            OptimizerKind::Adafactor => "adafactor",
+            OptimizerKind::AdamW8BitCpuOffload => "adamw_8bit_offload",
+            OptimizerKind::AdamW4BitCpuOffload => "adamw_4bit_offload",
+        }
+    }
+}
+
+// ============================================================================
 // Public Hyperparameters & Launch Args
 // ============================================================================
 
