@@ -7,12 +7,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use xla_codegen::checkpoint::{
+    optimizer_state_compatible, CHECKPOINT_DATA_ALIGN, CHECKPOINT_VERSION_V1,
+};
 use xla_codegen::{
-    dequantize_q4_host, quantize_q4_host, read_checkpoint_header, validate_q4_bytes,
-    verify_checkpoint_file, AdamWParams, CheckpointMode, CodegenError, LoadCheckpointOptions,
-    PlannedTrainingStep, RematPolicy, TargetArch, TrainingCheckpointMeta, TrainingPlanConfig,
-    Transformer4BitConfig, Transformer4BitEngine, TransformerTensorRole, CHECKPOINT_MAGIC,
-    CHECKPOINT_VERSION,
+    crc32, dequantize_q4_host, quantize_q4_host, read_checkpoint_header, validate_q4_bytes,
+    verify_checkpoint_file, AdamWParams, CheckpointArchConfig, CheckpointMode, CodegenError,
+    LoadCheckpointOptions, OptimizerKind, PlannedTrainingStep, RematPolicy, TargetArch,
+    TrainingCheckpointMeta, TrainingPlanConfig, Transformer4BitConfig, Transformer4BitEngine,
+    TransformerTensorRole, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
 };
 use xla_cpu_ref::{dequantize_q4_bytes, quantize_q4_bytes};
 use xla_ir::{AutogradConfig, DType, GemmEpilogue, GraphBuilder};
@@ -892,4 +895,606 @@ fn planned_training_step_parameter_save_and_load_roundtrip() {
 
     assert!(step_b.load_parameters(&path, stream).is_err());
     assert_eq!(step_b.download_parameter("w1", stream).unwrap(), w1_bytes);
+}
+
+// ============================================================================
+// 8. Pure-CPU Checkpoint v1 Backward-Compatibility & v2 Compatibility Matrix
+// ============================================================================
+
+#[test]
+fn checkpoint_v1_binary_header_backward_compat_and_optimizer_matrix_cpu() {
+    let dir = TempDir::new("v1_compat_cpu");
+    let v1_path = dir.file("legacy_v1.xla1080c");
+
+    // 1. Verify optimizer_state_compatible matrix across all 6x6 OptimizerKind pairs
+    let all_kinds = [
+        OptimizerKind::AdamWFp32,
+        OptimizerKind::AdamW8Bit,
+        OptimizerKind::AdamW4Bit,
+        OptimizerKind::Adafactor,
+        OptimizerKind::AdamW8BitCpuOffload,
+        OptimizerKind::AdamW4BitCpuOffload,
+    ];
+    for &ckpt in &all_kinds {
+        for &eng in &all_kinds {
+            let expected = ckpt == eng
+                || matches!(
+                    (ckpt, eng),
+                    (OptimizerKind::AdamW8Bit, OptimizerKind::AdamW8BitCpuOffload)
+                        | (OptimizerKind::AdamW8BitCpuOffload, OptimizerKind::AdamW8Bit)
+                        | (OptimizerKind::AdamW4Bit, OptimizerKind::AdamW4BitCpuOffload)
+                        | (OptimizerKind::AdamW4BitCpuOffload, OptimizerKind::AdamW4Bit)
+                );
+            assert_eq!(
+                optimizer_state_compatible(ckpt, eng),
+                expected,
+                "optimizer_state_compatible({ckpt:?}, {eng:?}) mismatch"
+            );
+        }
+    }
+
+    // 2. Verify CheckpointArchConfig::validate_compatible allows differing optimizer_kind
+    //    but rejects q4_embeddings / tie_embeddings mismatches.
+    let base_cfg = small_cfg(TargetArch::Sm61);
+    let mut arch = CheckpointArchConfig::from_engine_config(&base_cfg);
+    arch.validate_compatible(&base_cfg).unwrap();
+    arch.optimizer_kind = OptimizerKind::Adafactor;
+    arch.validate_compatible(&base_cfg)
+        .expect("validate_compatible must not reject differing optimizer_kind");
+    let mut q4_emb_cfg = base_cfg;
+    q4_emb_cfg.q4_embeddings = true;
+    assert!(arch
+        .validate_compatible(&q4_emb_cfg)
+        .unwrap_err()
+        .to_string()
+        .contains("q4_embeddings"));
+    let mut tied_cfg = base_cfg.with_tie_embeddings(true);
+    tied_cfg.q4_embeddings = true;
+    assert!(arch
+        .validate_compatible(&tied_cfg)
+        .unwrap_err()
+        .to_string()
+        .contains("tie_embeddings"));
+
+    // 3. Construct a byte-exact legacy v1 checkpoint file (version == 1, NO 4-byte v2 arch ext)
+    //    with F32 weight, Q4 weight, AdamM, and AdamV payloads and verify read + full verify.
+    let w_f32_vals: Vec<f32> = (0..16).map(|i| (i as f32) * 0.25 - 2.0).collect();
+    let w_f32_bytes: Vec<u8> = w_f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let w_q4_vals: Vec<f32> = (0..64).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+    let w_q4_bytes = quantize_q4_host(&w_q4_vals, 32).unwrap();
+    let adam_m_bytes: Vec<u8> = (0..16)
+        .map(|i| (i as f32) * 0.01)
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let adam_v_bytes: Vec<u8> = (0..16)
+        .map(|i| (i as f32 + 1.0) * 0.001)
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+
+    let adamw = AdamWParams {
+        lr: 1.5e-3,
+        beta1: 0.9,
+        beta2: 0.95,
+        eps: 1e-8,
+        weight_decay: 0.02,
+        step: 17,
+        grad_scale: 0.5,
+        rng_seed: 0xDEAD_BEEF,
+    };
+    let last_loss = 2.75f32;
+    let flags: u32 = (1 << 0) | (1 << 2) | (1 << 3); // INCLUDE_OPTIMIZER | HAS_LAST_LOSS | HAS_ADAMW
+
+    struct V1Entry<'a> {
+        name: &'a str,
+        role: u8,
+        dtype_tag: u8,
+        q4_gs: u32,
+        shape: &'a [usize],
+        payload: &'a [u8],
+    }
+
+    let entries = [
+        V1Entry {
+            name: "gamma_final",
+            role: 0, // Weight
+            dtype_tag: 0, // F32
+            q4_gs: 0,
+            shape: &[16],
+            payload: &w_f32_bytes,
+        },
+        V1Entry {
+            name: "layers.0.w_o",
+            role: 0, // Weight
+            dtype_tag: 3, // Q4Block
+            q4_gs: 32,
+            shape: &[8, 8],
+            payload: &w_q4_bytes,
+        },
+        V1Entry {
+            name: "gamma_final",
+            role: 2, // AdamM
+            dtype_tag: 0, // F32
+            q4_gs: 0,
+            shape: &[16],
+            payload: &adam_m_bytes,
+        },
+        V1Entry {
+            name: "gamma_final",
+            role: 3, // AdamV
+            dtype_tag: 0, // F32
+            q4_gs: 0,
+            shape: &[16],
+            payload: &adam_v_bytes,
+        },
+    ];
+
+    let build_v1_header = |offsets: &[u64]| -> Vec<u8> {
+        let mut h = Vec::new();
+        // Exact v1 architectural config (10 fields, 72 bytes, NO v2 extension!)
+        h.extend_from_slice(&(256u64).to_le_bytes()); // vocab_size
+        h.extend_from_slice(&(2u64).to_le_bytes()); // n_layers
+        h.extend_from_slice(&(128u64).to_le_bytes()); // d_model
+        h.extend_from_slice(&(2u64).to_le_bytes()); // n_heads
+        h.extend_from_slice(&(2u64).to_le_bytes()); // n_kv_heads
+        h.extend_from_slice(&(64u64).to_le_bytes()); // head_dim
+        h.extend_from_slice(&(256u64).to_le_bytes()); // d_ffn
+        h.extend_from_slice(&(32u64).to_le_bytes()); // q4_group_size
+        h.extend_from_slice(&10_000.0f32.to_bits().to_le_bytes()); // rope_theta
+        h.extend_from_slice(&1e-5f32.to_bits().to_le_bytes()); // rms_eps
+
+        // Training metadata
+        h.extend_from_slice(&17u32.to_le_bytes()); // step
+        h.extend_from_slice(&0xCAFE_BABEu32.to_le_bytes()); // rng_seed
+        h.extend_from_slice(&last_loss.to_bits().to_le_bytes());
+        h.extend_from_slice(&adamw.lr.to_bits().to_le_bytes());
+        h.extend_from_slice(&adamw.beta1.to_bits().to_le_bytes());
+        h.extend_from_slice(&adamw.beta2.to_bits().to_le_bytes());
+        h.extend_from_slice(&adamw.eps.to_bits().to_le_bytes());
+        h.extend_from_slice(&adamw.weight_decay.to_bits().to_le_bytes());
+        h.extend_from_slice(&adamw.step.to_le_bytes());
+        h.extend_from_slice(&adamw.grad_scale.to_bits().to_le_bytes());
+        h.extend_from_slice(&adamw.rng_seed.to_le_bytes());
+
+        // Tensor table
+        h.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, e) in entries.iter().enumerate() {
+            h.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+            h.extend_from_slice(e.name.as_bytes());
+            h.push(e.role);
+            h.push(e.dtype_tag);
+            h.extend_from_slice(&e.q4_gs.to_le_bytes());
+            h.extend_from_slice(&(e.shape.len() as u16).to_le_bytes());
+            for &dim in e.shape {
+                h.extend_from_slice(&(dim as u64).to_le_bytes());
+            }
+            h.extend_from_slice(&offsets[i].to_le_bytes());
+            h.extend_from_slice(&(e.payload.len() as u64).to_le_bytes());
+            h.extend_from_slice(&crc32(e.payload).to_le_bytes());
+        }
+        h
+    };
+
+    let dummy_offsets = vec![0u64; entries.len()];
+    let header_len = build_v1_header(&dummy_offsets).len() as u64;
+    let align_up = |v: u64| (v + CHECKPOINT_DATA_ALIGN - 1) & !(CHECKPOINT_DATA_ALIGN - 1);
+    let mut cursor = align_up(32 + header_len);
+    let mut offsets = Vec::with_capacity(entries.len());
+    for e in &entries {
+        cursor = align_up(cursor);
+        offsets.push(cursor);
+        cursor += e.payload.len() as u64;
+    }
+
+    let header_bytes = build_v1_header(&offsets);
+    assert_eq!(header_bytes.len() as u64, header_len);
+    let header_crc = crc32(&header_bytes);
+
+    let mut preamble = [0u8; 32];
+    preamble[0..8].copy_from_slice(&CHECKPOINT_MAGIC);
+    preamble[8..12].copy_from_slice(&CHECKPOINT_VERSION_V1.to_le_bytes());
+    preamble[12..16].copy_from_slice(&flags.to_le_bytes());
+    preamble[16..24].copy_from_slice(&header_len.to_le_bytes());
+    preamble[24..28].copy_from_slice(&header_crc.to_le_bytes());
+    let preamble_crc = crc32(&preamble[0..28]);
+    preamble[28..32].copy_from_slice(&preamble_crc.to_le_bytes());
+
+    let mut file_bytes = Vec::with_capacity(cursor as usize);
+    file_bytes.extend_from_slice(&preamble);
+    file_bytes.extend_from_slice(&header_bytes);
+    for (i, e) in entries.iter().enumerate() {
+        while (file_bytes.len() as u64) < offsets[i] {
+            file_bytes.push(0);
+        }
+        file_bytes.extend_from_slice(e.payload);
+    }
+    fs::write(&v1_path, &file_bytes).unwrap();
+
+    // Verify read_checkpoint_header & verify_checkpoint_file both succeed and populate v2 defaults
+    let hdr = read_checkpoint_header(&v1_path).expect("read v1 checkpoint header");
+    assert_eq!(hdr.version, CHECKPOINT_VERSION_V1);
+    assert!(!hdr.arch.q4_embeddings);
+    assert!(!hdr.arch.tie_embeddings);
+    assert_eq!(hdr.arch.optimizer_kind, OptimizerKind::AdamWFp32);
+    assert_eq!(hdr.arch.vocab_size, 256);
+    assert_eq!(hdr.arch.n_layers, 2);
+    assert_eq!(hdr.arch.d_model, 128);
+    assert_eq!(hdr.arch.q4_group_size, 32);
+    assert_eq!(hdr.meta.step, 17);
+    assert_eq!(hdr.meta.rng_seed, 0xCAFE_BABE);
+    assert_eq!(hdr.meta.last_loss.map(f32::to_bits), Some(last_loss.to_bits()));
+    assert_eq!(hdr.meta.adamw, Some(adamw));
+    assert!(hdr.meta.include_optimizer_state);
+    assert!(!hdr.meta.include_grads);
+    assert_eq!(hdr.tensors.len(), 4);
+    assert_eq!(hdr.tensors[0].role, TransformerTensorRole::Weight);
+    assert_eq!(hdr.tensors[1].dtype, DType::Q4Block { group_size: 32 });
+    assert_eq!(hdr.tensors[2].role, TransformerTensorRole::AdamM);
+    assert_eq!(hdr.tensors[3].role, TransformerTensorRole::AdamV);
+
+    let verified = verify_checkpoint_file(&v1_path).expect("verify v1 checkpoint payloads");
+    assert_eq!(verified, hdr);
+}
+
+// ============================================================================
+// 9. Checkpoint v2 GPU Roundtrip: All Optimizers & Cross-Placement Offload Resume
+// ============================================================================
+
+#[test]
+fn checkpoint_v2_all_optimizers_and_cross_placement_resume() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let stream = ctx.compute_stream();
+    let dir = TempDir::new("v2_optimizers");
+
+    let base_single_cfg = |opt_kind: OptimizerKind| {
+        let mut c = small_cfg(TargetArch::Sm61)
+            .with_streaming_optimizer(true)
+            .with_optimizer_kind(opt_kind);
+        c.batch_size = 1;
+        c.seq_len = 1;
+        c.lm_head_chunk_tokens = 1;
+        c
+    };
+
+    // Part A: Exact resume roundtrip for AdamW8Bit, AdamW4Bit, and Adafactor
+    for &(kind, expected_role_a, expected_role_b) in &[
+        (
+            OptimizerKind::AdamW8Bit,
+            TransformerTensorRole::Quant8M,
+            TransformerTensorRole::Quant8V,
+        ),
+        (
+            OptimizerKind::AdamW4Bit,
+            TransformerTensorRole::Quant4M,
+            TransformerTensorRole::Quant4V,
+        ),
+        (
+            OptimizerKind::Adafactor,
+            TransformerTensorRole::AdafactorVr,
+            TransformerTensorRole::AdafactorVc,
+        ),
+    ] {
+        let cfg = base_single_cfg(kind);
+        let mut ref_eng = Transformer4BitEngine::new(&ctx, cfg).expect("ref engine");
+        let mut ref_losses = Vec::with_capacity(6);
+        for step in 1..=6u32 {
+            let (toks, tgts) = make_batch(cfg.batch_size, cfg.seq_len, cfg.vocab_size, step);
+            ref_losses.push(ref_eng.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap());
+        }
+        let ref_w = snapshot_all_weights(&ref_eng, &ctx);
+        let ref_o = snapshot_all_opt(&ref_eng, &ctx);
+
+        let mut split = Transformer4BitEngine::new(&ctx, cfg).expect("split engine");
+        for step in 1..=3u32 {
+            let (toks, tgts) = make_batch(cfg.batch_size, cfg.seq_len, cfg.vocab_size, step);
+            let _ = split.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+        }
+        let step3_w = snapshot_all_weights(&split, &ctx);
+        let step3_o = snapshot_all_opt(&split, &ctx);
+
+        let ckpt_path = dir.file(&format!("{}.xla1080c", kind.label()));
+        let saved = split
+            .save_checkpoint(
+                &ckpt_path,
+                &TrainingCheckpointMeta::new(3, step_opt(3).rng_seed),
+                stream,
+            )
+            .expect("save v2 checkpoint");
+        assert_eq!(saved.version, CHECKPOINT_VERSION);
+        assert_eq!(saved.arch.optimizer_kind, kind);
+        assert!(saved.tensors.iter().any(|t| t.role == expected_role_a));
+        assert!(saved.tensors.iter().any(|t| t.role == expected_role_b));
+        if kind == OptimizerKind::Adafactor {
+            assert!(
+                saved
+                    .tensors
+                    .iter()
+                    .any(|t| t.role == TransformerTensorRole::AdafactorV),
+                "Adafactor checkpoint must include 1D AdafactorV tensors"
+            );
+        }
+        verify_checkpoint_file(&ckpt_path).expect("verify v2 file");
+
+        let mut resumed = Transformer4BitEngine::new(&ctx, cfg).expect("resumed engine");
+        let loaded = resumed.load_checkpoint(&ckpt_path, stream).expect("load v2");
+        assert!(loaded.loaded_optimizer_state);
+        assert_eq!(snapshot_all_weights(&resumed, &ctx), step3_w);
+        assert_eq!(snapshot_all_opt(&resumed, &ctx), step3_o);
+
+        for step in 4..=6u32 {
+            let (toks, tgts) = make_batch(cfg.batch_size, cfg.seq_len, cfg.vocab_size, step);
+            let loss = resumed.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+            let expected = ref_losses[(step - 1) as usize];
+            if kind.is_adafactor() {
+                assert!(
+                    (loss - expected).abs() <= 1e-4,
+                    "{kind:?} step {step} resumed loss mismatch: got={loss} ref={expected} diff={:.3e}",
+                    (loss - expected).abs()
+                );
+            } else {
+                assert_eq!(
+                    loss.to_bits(),
+                    expected.to_bits(),
+                    "{kind:?} step {step} resumed loss not bit-exact"
+                );
+            }
+        }
+        if !kind.is_adafactor() {
+            assert_eq!(snapshot_all_weights(&resumed, &ctx), ref_w);
+            assert_eq!(snapshot_all_opt(&resumed, &ctx), ref_o);
+        }
+    }
+
+    // Part B: Cross-placement resume in BOTH directions:
+    //   AdamW8Bit <-> AdamW8BitCpuOffload AND AdamW4Bit <-> AdamW4BitCpuOffload
+    for &(in_vram, cpu_offload) in &[
+        (OptimizerKind::AdamW8Bit, OptimizerKind::AdamW8BitCpuOffload),
+        (OptimizerKind::AdamW4Bit, OptimizerKind::AdamW4BitCpuOffload),
+    ] {
+        let cfg_vram = base_single_cfg(in_vram);
+        let cfg_offload = base_single_cfg(cpu_offload);
+
+        // Uninterrupted reference on in-VRAM engine
+        let mut ref_eng = Transformer4BitEngine::new(&ctx, cfg_vram).unwrap();
+        let mut ref_losses = Vec::with_capacity(6);
+        for step in 1..=6u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg_vram.vocab_size, step);
+            ref_losses.push(ref_eng.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap());
+        }
+        let ref_w = snapshot_all_weights(&ref_eng, &ctx);
+        let ref_o = snapshot_all_opt(&ref_eng, &ctx);
+
+        // Direction 1: Train 3 steps on CpuOffload -> save -> load into InVram -> train 4..=6
+        let mut eng_off = Transformer4BitEngine::new(&ctx, cfg_offload).unwrap();
+        for step in 1..=3u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg_offload.vocab_size, step);
+            let _ = eng_off.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+        }
+        let off_ckpt = dir.file(&format!("{}_to_{}.xla1080c", cpu_offload.label(), in_vram.label()));
+        eng_off
+            .save_checkpoint(&off_ckpt, &TrainingCheckpointMeta::new(3, step_opt(3).rng_seed), stream)
+            .unwrap();
+
+        let mut eng_vram = Transformer4BitEngine::new(&ctx, cfg_vram).unwrap();
+        let loaded = eng_vram.load_checkpoint(&off_ckpt, stream).unwrap();
+        assert!(loaded.loaded_optimizer_state);
+        for step in 4..=6u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg_vram.vocab_size, step);
+            let loss = eng_vram.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+            assert_eq!(
+                loss.to_bits(),
+                ref_losses[(step - 1) as usize].to_bits(),
+                "{cpu_offload:?}->{in_vram:?} step {step} loss mismatch"
+            );
+        }
+        assert_eq!(snapshot_all_weights(&eng_vram, &ctx), ref_w);
+        assert_eq!(snapshot_all_opt(&eng_vram, &ctx), ref_o);
+
+        // Direction 2: Train 3 steps on InVram -> save -> load into CpuOffload -> train 4..=6
+        let mut eng_vram2 = Transformer4BitEngine::new(&ctx, cfg_vram).unwrap();
+        for step in 1..=3u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg_vram.vocab_size, step);
+            let _ = eng_vram2.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+        }
+        let vram_ckpt = dir.file(&format!("{}_to_{}.xla1080c", in_vram.label(), cpu_offload.label()));
+        eng_vram2
+            .save_checkpoint(&vram_ckpt, &TrainingCheckpointMeta::new(3, step_opt(3).rng_seed), stream)
+            .unwrap();
+
+        let mut eng_off2 = Transformer4BitEngine::new(&ctx, cfg_offload).unwrap();
+        let loaded2 = eng_off2.load_checkpoint(&vram_ckpt, stream).unwrap();
+        assert!(loaded2.loaded_optimizer_state);
+        for step in 4..=6u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg_offload.vocab_size, step);
+            let loss = eng_off2.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+            assert_eq!(
+                loss.to_bits(),
+                ref_losses[(step - 1) as usize].to_bits(),
+                "{in_vram:?}->{cpu_offload:?} step {step} loss mismatch"
+            );
+        }
+        assert_eq!(snapshot_all_weights(&eng_off2, &ctx), ref_w);
+        assert_eq!(snapshot_all_opt(&eng_off2, &ctx), ref_o);
+    }
+
+    // Part C: Incompatible optimizer kind fails cleanly on load_checkpoint (preserving VRAM),
+    //         while load_weights() succeeds across differing optimizer kinds!
+    let ckpt_8bit = dir.file("adamw_8bit.xla1080c");
+    let mut eng_4bit = Transformer4BitEngine::new(&ctx, base_single_cfg(OptimizerKind::AdamW4Bit)).unwrap();
+    let before_w = snapshot_all_weights(&eng_4bit, &ctx);
+    let err = eng_4bit.load_checkpoint(&ckpt_8bit, stream).unwrap_err();
+    assert!(
+        err.to_string().contains("optimizer_kind"),
+        "expected optimizer_kind mismatch error, got: {err}"
+    );
+    assert_eq!(
+        snapshot_all_weights(&eng_4bit, &ctx),
+        before_w,
+        "incompatible optimizer load must not mutate GPU weights"
+    );
+    let loaded_w = eng_4bit.load_weights(&ckpt_8bit, stream).unwrap();
+    assert!(!loaded_w.loaded_optimizer_state);
+}
+
+// ============================================================================
+// 10. Checkpoint v2 GPU Roundtrip: q4_embeddings, tie_embeddings, g=128 & v1 Load
+// ============================================================================
+
+#[test]
+fn checkpoint_v2_q4_embeddings_tie_embeddings_g128_and_v1_gpu_load() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let stream = ctx.compute_stream();
+    let dir = TempDir::new("v2_emb_tied_v1");
+
+    // 1. Untied q4_embeddings=true with q4_group_size=128
+    {
+        let mut cfg = small_cfg(TargetArch::Sm61)
+            .with_q4_embeddings(true)
+            .with_streaming_optimizer(true)
+            .with_optimizer_kind(OptimizerKind::AdamW8Bit);
+        cfg.q4_group_size = 128;
+        cfg.batch_size = 1;
+        cfg.seq_len = 1;
+        cfg.lm_head_chunk_tokens = 1;
+
+        let mut eng = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        let emb_desc = eng.weight_descriptor("w_emb").unwrap();
+        assert_eq!(emb_desc.dtype, DType::Q4Block { group_size: 128 });
+        assert_eq!(eng.weight_descriptors().len(), 3 + 6 * cfg.n_layers);
+
+        for step in 1..=3u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg.vocab_size, step);
+            let _ = eng.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+        }
+        let w_snap = snapshot_all_weights(&eng, &ctx);
+        let o_snap = snapshot_all_opt(&eng, &ctx);
+        let p = dir.file("q4_emb_g128.xla1080c");
+        let hdr = eng
+            .save_checkpoint(&p, &TrainingCheckpointMeta::new(3, step_opt(3).rng_seed), stream)
+            .unwrap();
+        assert!(hdr.arch.q4_embeddings);
+        assert!(!hdr.arch.tie_embeddings);
+        assert_eq!(hdr.arch.q4_group_size, 128);
+
+        let mut dst = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        dst.load_checkpoint(&p, stream).unwrap();
+        assert_eq!(snapshot_all_weights(&dst, &ctx), w_snap);
+        assert_eq!(snapshot_all_opt(&dst, &ctx), o_snap);
+    }
+
+    // 2. Tied embeddings (tie_embeddings=true, q4_embeddings=true, q4_group_size=128)
+    {
+        let mut cfg = small_cfg(TargetArch::Sm61)
+            .with_tie_embeddings(true)
+            .with_streaming_optimizer(true)
+            .with_optimizer_kind(OptimizerKind::AdamW4Bit);
+        cfg.q4_group_size = 128;
+        cfg.batch_size = 1;
+        cfg.seq_len = 1;
+        cfg.lm_head_chunk_tokens = 1;
+
+        let mut ref_eng = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        let descs = ref_eng.weight_descriptors();
+        assert_eq!(
+            descs.len(),
+            2 + 6 * cfg.n_layers,
+            "tied embeddings must omit duplicate w_emb from weight_descriptors"
+        );
+        assert!(descs.iter().all(|d| d.name != "w_emb"));
+        assert!(descs.iter().any(|d| d.name == "w_lm"));
+        // resolve_param("w_emb") still resolves to w_lm for convenience
+        let emb_alias = ref_eng.weight_descriptor("w_emb").unwrap();
+        assert_eq!(emb_alias.dtype, DType::Q4Block { group_size: 128 });
+        assert_eq!(
+            ref_eng.download_weight_bytes("w_emb", stream).unwrap(),
+            ref_eng.download_weight_bytes("w_lm", stream).unwrap()
+        );
+
+        let mut ref_losses = Vec::new();
+        for step in 1..=6u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg.vocab_size, step);
+            ref_losses.push(ref_eng.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap());
+        }
+
+        let mut split = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        for step in 1..=3u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg.vocab_size, step);
+            let _ = split.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+        }
+        let p = dir.file("tied_g128.xla1080c");
+        let hdr = split
+            .save_checkpoint(&p, &TrainingCheckpointMeta::new(3, step_opt(3).rng_seed), stream)
+            .unwrap();
+        assert!(hdr.arch.q4_embeddings);
+        assert!(hdr.arch.tie_embeddings);
+        assert!(hdr.tensors.iter().all(|t| t.name != "w_emb"));
+
+        let mut resumed = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        resumed.load_checkpoint(&p, stream).unwrap();
+        for step in 4..=6u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg.vocab_size, step);
+            let loss = resumed.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+            assert_eq!(
+                loss.to_bits(),
+                ref_losses[(step - 1) as usize].to_bits(),
+                "tied g=128 step {step} resumed loss not bit-exact"
+            );
+        }
+    }
+
+    // 3. Real v1 binary checkpoint loaded seamlessly into a v2 engine on GPU!
+    {
+        let mut cfg = small_cfg(TargetArch::Sm61);
+        cfg.batch_size = 1;
+        cfg.seq_len = 1;
+        cfg.lm_head_chunk_tokens = 1;
+
+        let mut src = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        for step in 1..=3u32 {
+            let (toks, tgts) = make_batch(1, 1, cfg.vocab_size, step);
+            let _ = src.train_step(&ctx, &toks, &tgts, step_opt(step)).unwrap();
+        }
+        let expected_w = snapshot_all_weights(&src, &ctx);
+        let expected_o = snapshot_all_opt(&src, &ctx);
+
+        let v2_path = dir.file("src_v2.xla1080c");
+        src.save_checkpoint(&v2_path, &TrainingCheckpointMeta::new(3, step_opt(3).rng_seed), stream)
+            .unwrap();
+
+        // Convert the v2 AdamWFp32 file into a byte-exact v1 file by stripping the 4 v2 arch bytes
+        // at header offset 72..76, padding 4 zero bytes after the shorter v1 header so payload
+        // offsets remain identical, setting version=1, and recomputing header & preamble CRC32s.
+        let v2_bytes = fs::read(&v2_path).unwrap();
+        let v2_hdr_len = u64::from_le_bytes(v2_bytes[16..24].try_into().unwrap()) as usize;
+        let v2_hdr = &v2_bytes[32..32 + v2_hdr_len];
+        let mut v1_hdr = Vec::with_capacity(v2_hdr_len - 4);
+        v1_hdr.extend_from_slice(&v2_hdr[..72]);
+        v1_hdr.extend_from_slice(&v2_hdr[76..]);
+        let v1_hdr_len = v1_hdr.len() as u64;
+        let v1_hdr_crc = crc32(&v1_hdr);
+
+        let mut v1_bytes = Vec::with_capacity(v2_bytes.len());
+        let mut preamble = [0u8; 32];
+        preamble[0..8].copy_from_slice(&CHECKPOINT_MAGIC);
+        preamble[8..12].copy_from_slice(&CHECKPOINT_VERSION_V1.to_le_bytes());
+        preamble[12..16].copy_from_slice(&v2_bytes[12..16]);
+        preamble[16..24].copy_from_slice(&v1_hdr_len.to_le_bytes());
+        preamble[24..28].copy_from_slice(&v1_hdr_crc.to_le_bytes());
+        let preamble_crc = crc32(&preamble[0..28]);
+        preamble[28..32].copy_from_slice(&preamble_crc.to_le_bytes());
+        v1_bytes.extend_from_slice(&preamble);
+        v1_bytes.extend_from_slice(&v1_hdr);
+        v1_bytes.extend_from_slice(&[0u8; 4]);
+        v1_bytes.extend_from_slice(&v2_bytes[32 + v2_hdr_len..]);
+
+        let v1_path = dir.file("downgraded_v1.xla1080c");
+        fs::write(&v1_path, &v1_bytes).unwrap();
+
+        let mut dst = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        let loaded = dst.load_checkpoint(&v1_path, stream).expect("load v1 into v2 engine");
+        assert_eq!(loaded.header.version, CHECKPOINT_VERSION_V1);
+        assert_eq!(loaded.header.arch.optimizer_kind, OptimizerKind::AdamWFp32);
+        assert!(loaded.loaded_optimizer_state);
+        assert_eq!(snapshot_all_weights(&dst, &ctx), expected_w);
+        assert_eq!(snapshot_all_opt(&dst, &ctx), expected_o);
+    }
 }

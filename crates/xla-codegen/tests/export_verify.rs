@@ -1210,3 +1210,184 @@ fn gguf_llama_cli_load_and_infer_smoke() {
         );
     }
 }
+
+// ============================================================================
+// 4. Q4 Embeddings, Tied Embeddings, & q4_group_size=128 Export/Import Tests
+// ============================================================================
+
+#[test]
+fn gguf_and_safetensors_q4_embeddings_tie_embeddings_and_g128_roundtrip() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let stream = ctx.compute_stream();
+    let dir = TempDir::new("q4_emb_tied_g128");
+
+    // Case 1: Untied q4_embeddings=true with q4_group_size=128
+    {
+        let cfg = mha_cfg(TargetArch::Sm61, 128).with_q4_embeddings(true);
+        let mut engine = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        for step in 1..=3u32 {
+            let (tok, tgt) = make_batch(cfg.batch_size, cfg.seq_len, cfg.vocab_size, step);
+            engine.train_step(&ctx, &tok, &tgt, step_opt(step)).unwrap();
+        }
+        let (eval_tok, eval_tgt) = make_batch(cfg.batch_size, cfg.seq_len, cfg.vocab_size, 88);
+        let ref_loss = engine.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+
+        // GGUF F32, F16, and Q4_0 (including Q4_0 embeddings)
+        let gguf_f32 = dir.file("q4emb_g128_f32.gguf");
+        let gguf_q4 = dir.file("q4emb_g128_q4_0.gguf");
+        engine
+            .export_gguf(&gguf_f32, &GgufExportOptions::new(GgufExportDType::F32), stream)
+            .unwrap();
+        engine
+            .export_gguf(
+                &gguf_q4,
+                &GgufExportOptions::new(GgufExportDType::Q4_0)
+                    .with_embd_dtype(GgufExportDType::Q4_0),
+                stream,
+            )
+            .unwrap();
+
+        let info_f32 = read_gguf_info(&gguf_f32).unwrap();
+        assert_eq!(info_f32.tensors.len(), 3 + 9 * cfg.n_layers);
+        assert!(info_f32.get_tensor("token_embd.weight").is_some());
+        assert!(info_f32.get_tensor("output.weight").is_some());
+
+        let mut fresh = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        fresh.import_gguf(&gguf_f32, stream).unwrap();
+        let loss_f32 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_f32 - ref_loss).abs() < 5e-6,
+            "q4_embeddings g=128 GGUF F32 roundtrip mismatch: ref={ref_loss}, got={loss_f32}"
+        );
+
+        fresh.import_gguf(&gguf_q4, stream).unwrap();
+        let loss_q4 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_q4 - ref_loss).abs() < 0.25,
+            "q4_embeddings g=128 GGUF Q4_0 roundtrip drift too large: ref={ref_loss}, got={loss_q4}"
+        );
+
+        // Safetensors F32 & F16
+        assert!(engine.hf_config_json().contains("\"tie_word_embeddings\": false"));
+        let st_f32 = dir.file("q4emb_g128_f32.safetensors");
+        let st_f16 = dir.file("q4emb_g128_f16.safetensors");
+        engine
+            .export_safetensors(&st_f32, &SafetensorsExportOptions::new(SafetensorsDType::F32), stream)
+            .unwrap();
+        engine
+            .export_safetensors(&st_f16, &SafetensorsExportOptions::new(SafetensorsDType::F16), stream)
+            .unwrap();
+
+        let st_hdr = read_safetensors_header(&st_f32).unwrap();
+        assert_eq!(st_hdr.tensors.len(), 3 + 9 * cfg.n_layers);
+        assert!(st_hdr.tensors.contains_key("model.embed_tokens.weight"));
+        assert!(st_hdr.tensors.contains_key("lm_head.weight"));
+
+        fresh.import_safetensors(&st_f32, true, stream).unwrap();
+        let loss_st_f32 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_st_f32 - ref_loss).abs() < 5e-6,
+            "q4_embeddings g=128 Safetensors F32 roundtrip mismatch: ref={ref_loss}, got={loss_st_f32}"
+        );
+
+        fresh.import_safetensors(&st_f16, true, stream).unwrap();
+        let loss_st_f16 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_st_f16 - ref_loss).abs() < 5e-3,
+            "q4_embeddings g=128 Safetensors F16 roundtrip mismatch: ref={ref_loss}, got={loss_st_f16}"
+        );
+    }
+
+    // Case 2: Tied embeddings (tie_embeddings=true, q4_embeddings=true) with q4_group_size=128
+    {
+        let cfg = mha_cfg(TargetArch::Sm61, 128).with_tie_embeddings(true);
+        let mut engine = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        for step in 1..=3u32 {
+            let (tok, tgt) = make_batch(cfg.batch_size, cfg.seq_len, cfg.vocab_size, step);
+            engine.train_step(&ctx, &tok, &tgt, step_opt(step)).unwrap();
+        }
+        let (eval_tok, eval_tgt) = make_batch(cfg.batch_size, cfg.seq_len, cfg.vocab_size, 91);
+        let ref_loss = engine.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+
+        // hf_config_json MUST emit tie_word_embeddings: true
+        assert!(
+            engine.hf_config_json().contains("\"tie_word_embeddings\": true"),
+            "hf_config_json must set tie_word_embeddings=true when tie_embeddings=true"
+        );
+
+        // GGUF F32 & Q4_0: must emit single token_embd.weight and omit output.weight
+        let gguf_f32 = dir.file("tied_g128_f32.gguf");
+        let gguf_q4 = dir.file("tied_g128_q4_0.gguf");
+        engine
+            .export_gguf(&gguf_f32, &GgufExportOptions::new(GgufExportDType::F32), stream)
+            .unwrap();
+        engine
+            .export_gguf(&gguf_q4, &GgufExportOptions::new(GgufExportDType::Q4_0), stream)
+            .unwrap();
+
+        let info_tied = read_gguf_info(&gguf_f32).unwrap();
+        assert_eq!(info_tied.tensors.len(), 2 + 9 * cfg.n_layers);
+        assert!(info_tied.get_tensor("token_embd.weight").is_some());
+        assert!(
+            info_tied.get_tensor("output.weight").is_none(),
+            "tied GGUF export must omit duplicate output.weight"
+        );
+
+        let mut fresh = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        fresh.import_gguf(&gguf_f32, stream).unwrap();
+        let loss_gguf_f32 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_gguf_f32 - ref_loss).abs() < 5e-6,
+            "tied g=128 GGUF F32 roundtrip mismatch: ref={ref_loss}, got={loss_gguf_f32}"
+        );
+
+        fresh.import_gguf(&gguf_q4, stream).unwrap();
+        let loss_gguf_q4 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_gguf_q4 - ref_loss).abs() < 0.25,
+            "tied g=128 GGUF Q4_0 roundtrip drift too large: ref={ref_loss}, got={loss_gguf_q4}"
+        );
+
+        // Importing an untied GGUF (having BOTH token_embd.weight and output.weight) into a
+        // tied engine must also succeed cleanly.
+        let untied_gguf = dir.file("q4emb_g128_f32.gguf");
+        fresh.import_gguf(&untied_gguf, stream).unwrap();
+
+        // Safetensors F32 & F16: must emit model.embed_tokens.weight and omit lm_head.weight
+        let st_f32 = dir.file("tied_g128_f32.safetensors");
+        let st_f16 = dir.file("tied_g128_f16.safetensors");
+        engine
+            .export_safetensors(&st_f32, &SafetensorsExportOptions::new(SafetensorsDType::F32), stream)
+            .unwrap();
+        engine
+            .export_safetensors(&st_f16, &SafetensorsExportOptions::new(SafetensorsDType::F16), stream)
+            .unwrap();
+
+        let st_hdr = read_safetensors_header(&st_f32).unwrap();
+        assert_eq!(st_hdr.tensors.len(), 2 + 9 * cfg.n_layers);
+        assert!(st_hdr.tensors.contains_key("model.embed_tokens.weight"));
+        assert!(
+            !st_hdr.tensors.contains_key("lm_head.weight"),
+            "tied Safetensors export must omit duplicate lm_head.weight"
+        );
+
+        fresh.import_safetensors(&st_f32, true, stream).unwrap();
+        let loss_st_f32 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_st_f32 - ref_loss).abs() < 5e-6,
+            "tied g=128 Safetensors F32 roundtrip mismatch: ref={ref_loss}, got={loss_st_f32}"
+        );
+
+        fresh.import_safetensors(&st_f16, true, stream).unwrap();
+        let loss_st_f16 = fresh.eval_loss(&ctx, &eval_tok, &eval_tgt).unwrap();
+        assert!(
+            (loss_st_f16 - ref_loss).abs() < 5e-3,
+            "tied g=128 Safetensors F16 roundtrip mismatch: ref={ref_loss}, got={loss_st_f16}"
+        );
+
+        // Importing an untied Safetensors file (with both model.embed_tokens.weight and
+        // lm_head.weight) into a tied engine must also succeed cleanly.
+        let untied_st = dir.file("q4emb_g128_f32.safetensors");
+        fresh.import_safetensors(&untied_st, true, stream).unwrap();
+    }
+}

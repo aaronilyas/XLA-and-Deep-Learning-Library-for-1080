@@ -829,6 +829,20 @@ impl CpuOffloadOptimizer {
         }
     }
 
+    /// Reads canonical full-tensor `(m, v)` planar bytes for `param_id` without requiring `&mut self`.
+    ///
+    /// Returns an error if asynchronous writebacks have not been flushed (all public
+    /// `Transformer4BitEngine::train_step*` entrypoints flush writebacks before returning).
+    pub fn read_canonical_state(&self, param_id: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.validate_param_id(param_id)?;
+        if self.slot_pending_writeback.iter().any(Option::is_some) {
+            return Err(CodegenError::InvalidLaunch(
+                "CpuOffloadOptimizer::read_canonical_state called with pending writebacks; call flush_writebacks() first".into(),
+            ));
+        }
+        Ok(self.params[param_id].to_canonical_bytes(self.kind))
+    }
+
     /// Flushes all pending writebacks and returns the canonical full-tensor `(m, v)` planar bytes
     /// for `param_id`.
     pub fn download_canonical_state(&mut self, param_id: usize) -> Result<(Vec<u8>, Vec<u8>)> {

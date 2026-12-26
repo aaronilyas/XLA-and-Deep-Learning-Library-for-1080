@@ -906,11 +906,13 @@ fn expected_hf_llama_tensors(cfg: &Transformer4BitConfig) -> Vec<ExpectedHfTenso
         shape: vec![d],
         is_norm: true,
     });
-    out.push(ExpectedHfTensor {
-        name: "lm_head.weight".into(),
-        shape: vec![v, d],
-        is_norm: false,
-    });
+    if !cfg.tie_embeddings {
+        out.push(ExpectedHfTensor {
+            name: "lm_head.weight".into(),
+            shape: vec![v, d],
+            is_norm: false,
+        });
+    }
     out
 }
 
@@ -1032,7 +1034,7 @@ impl Transformer4BitEngine {
                 "  \"num_key_value_heads\": {},\n",
                 "  \"rms_norm_eps\": {},\n",
                 "  \"rope_theta\": {},\n",
-                "  \"tie_word_embeddings\": false,\n",
+                "  \"tie_word_embeddings\": {},\n",
                 "  \"torch_dtype\": \"float32\",\n",
                 "  \"vocab_size\": {}\n",
                 "}}\n"
@@ -1046,6 +1048,7 @@ impl Transformer4BitEngine {
             cfg.n_kv_heads,
             rms_eps,
             rope_theta,
+            cfg.tie_embeddings,
             cfg.vocab_size,
         )
     }
@@ -1173,16 +1176,22 @@ impl Transformer4BitEngine {
             let v = cfg.vocab_size;
             let gs = cfg.q4_group_size;
 
-            // model.embed_tokens.weight ([V, D], stored as F32 on GPU)
+            // model.embed_tokens.weight ([V, D]: Q4Block when q4_embeddings/tie_embeddings, else F32)
             {
-                let desc = self.weight_descriptor("w_emb").unwrap();
+                let src_name = if cfg.tie_embeddings { "w_lm" } else { "w_emb" };
+                let desc = self.weight_descriptor(src_name).unwrap();
                 let raw = &mut gpu_buf[..desc.byte_size];
-                self.download_weight_into("w_emb", raw, stream)?;
-                let payload = match weight_dt {
-                    SafetensorsDType::F32 => raw.to_vec(),
-                    SafetensorsDType::F16 => {
-                        let vals = f32_slice_from_le_bytes(raw)?;
-                        f32_slice_to_f16_le_bytes(&vals)?
+                self.download_weight_into(src_name, raw, stream)?;
+                let payload = if cfg.q4_embeddings || cfg.tie_embeddings {
+                    let vals = dequantize_q4_host(raw, v * d, gs)?;
+                    encode_f32_for_safetensors(&vals, weight_dt)?
+                } else {
+                    match weight_dt {
+                        SafetensorsDType::F32 => raw.to_vec(),
+                        SafetensorsDType::F16 => {
+                            let vals = f32_slice_from_le_bytes(raw)?;
+                            f32_slice_to_f16_le_bytes(&vals)?
+                        }
                     }
                 };
                 write_tensor(&mut writer, "model.embed_tokens.weight", &payload)?;
@@ -1361,8 +1370,8 @@ impl Transformer4BitEngine {
                 write_tensor(&mut writer, "model.norm.weight", &payload)?;
             }
 
-            // lm_head.weight
-            {
+            // lm_head.weight (omitted when tie_embeddings == true per HF tie_word_embeddings convention)
+            if !cfg.tie_embeddings {
                 let desc = self.weight_descriptor("w_lm").unwrap();
                 let raw = &mut gpu_buf[..desc.byte_size];
                 self.download_weight_into("w_lm", raw, stream)?;
@@ -1450,10 +1459,18 @@ impl Transformer4BitEngine {
         let f = cfg.d_ffn;
         let gs = cfg.q4_group_size;
 
-        // model.embed_tokens.weight -> w_emb (F32)
+        // model.embed_tokens.weight -> w_lm (tied Q4Block), w_emb (Q4Block when q4_embeddings), or w_emb (F32)
         {
             let emb = read_safetensors_tensor_f32(&mut file, &header, "model.embed_tokens.weight")?;
-            self.upload_weight_bytes("w_emb", &f32_slice_to_le_bytes(&emb), stream)?;
+            if cfg.tie_embeddings {
+                let emb_q4 = quantize_q4_host(&emb, gs)?;
+                self.upload_weight_bytes("w_lm", &emb_q4, stream)?;
+            } else if cfg.q4_embeddings {
+                let emb_q4 = quantize_q4_host(&emb, gs)?;
+                self.upload_weight_bytes("w_emb", &emb_q4, stream)?;
+            } else {
+                self.upload_weight_bytes("w_emb", &f32_slice_to_le_bytes(&emb), stream)?;
+            }
         }
 
         // Per-layer weights
@@ -1566,8 +1583,8 @@ impl Transformer4BitEngine {
             self.upload_weight_bytes("gamma_final", &f32_slice_to_le_bytes(&gf), stream)?;
         }
 
-        // lm_head.weight -> w_lm (Q4Block)
-        {
+        // lm_head.weight -> w_lm (Q4Block; skipped when tie_embeddings == true)
+        if !cfg.tie_embeddings {
             let wlm = read_safetensors_tensor_f32(&mut file, &header, "lm_head.weight")?;
             let wlm_q4 = quantize_q4_host(&wlm, gs)?;
             self.upload_weight_bytes("w_lm", &wlm_q4, stream)?;

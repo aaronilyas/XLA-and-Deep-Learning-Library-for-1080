@@ -27,7 +27,9 @@ use xla_ir::{q4_layout, DType};
 use xla_runtime::{BufferSlice, GpuStream};
 
 use crate::error::{CodegenError, Result};
-use crate::optimizer::AdamWParams;
+use crate::optimizer::{AdamWParams, OptimizerKind};
+use crate::optimizer_adafactor::{adafactor_1d_state_bytes, adafactor_2d_layout};
+use crate::optimizer_quant::{quant4_layout, quant8_layout};
 use crate::transformer::{
     validate_q4_bytes, ParamBuffers, Transformer4BitConfig, Transformer4BitEngine,
 };
@@ -35,8 +37,11 @@ use crate::transformer::{
 /// 8-byte file magic identifying an XLA-for-1080 native binary Transformer checkpoint.
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"XLA1080C";
 
+/// Legacy binary checkpoint format version 1 (fully supported by all readers).
+pub const CHECKPOINT_VERSION_V1: u32 = 1;
+
 /// Current binary checkpoint format version.
-pub const CHECKPOINT_VERSION: u32 = 1;
+pub const CHECKPOINT_VERSION: u32 = 2;
 
 /// Byte alignment of tensor payloads within a checkpoint file (preserves 16-byte Q4 scale
 /// alignment and 64-byte cache-line alignment).
@@ -132,6 +137,20 @@ pub enum TransformerTensorRole {
     AdamM,
     /// Persistent FP32 AdamW second moment (`v`).
     AdamV,
+    /// Blockwise 8-bit quantized AdamW first moment (`m`, `I8` planar byte layout).
+    Quant8M,
+    /// Blockwise 8-bit quantized AdamW second moment (`v`, `I8` planar byte layout).
+    Quant8V,
+    /// Blockwise 4-bit quantized AdamW first moment (`m`, `I8` planar byte layout).
+    Quant4M,
+    /// Blockwise 4-bit quantized AdamW second moment (`v`, `I8` planar byte layout).
+    Quant4V,
+    /// Factored 2D Adafactor row second moment (`v_r`, `F32` `[rows]`).
+    AdafactorVr,
+    /// Factored 2D Adafactor column second moment (`v_c`, `F32` `[cols]`).
+    AdafactorVc,
+    /// Unfactored 1D Adafactor second moment (`v`, `F32` `[numel]`).
+    AdafactorV,
 }
 
 impl TransformerTensorRole {
@@ -142,6 +161,13 @@ impl TransformerTensorRole {
             TransformerTensorRole::Grad => 1,
             TransformerTensorRole::AdamM => 2,
             TransformerTensorRole::AdamV => 3,
+            TransformerTensorRole::Quant8M => 4,
+            TransformerTensorRole::Quant8V => 5,
+            TransformerTensorRole::Quant4M => 6,
+            TransformerTensorRole::Quant4V => 7,
+            TransformerTensorRole::AdafactorVr => 8,
+            TransformerTensorRole::AdafactorVc => 9,
+            TransformerTensorRole::AdafactorV => 10,
         }
     }
 
@@ -151,11 +177,43 @@ impl TransformerTensorRole {
             1 => Ok(TransformerTensorRole::Grad),
             2 => Ok(TransformerTensorRole::AdamM),
             3 => Ok(TransformerTensorRole::AdamV),
+            4 => Ok(TransformerTensorRole::Quant8M),
+            5 => Ok(TransformerTensorRole::Quant8V),
+            6 => Ok(TransformerTensorRole::Quant4M),
+            7 => Ok(TransformerTensorRole::Quant4V),
+            8 => Ok(TransformerTensorRole::AdafactorVr),
+            9 => Ok(TransformerTensorRole::AdafactorVc),
+            10 => Ok(TransformerTensorRole::AdafactorV),
             other => Err(CodegenError::Checkpoint(format!(
                 "unknown tensor role tag {other}"
             ))),
         }
     }
+}
+
+/// Returns `true` when optimizer state serialized under `ckpt_kind` can be loaded directly into
+/// an engine configured with `engine_kind`.
+///
+/// Supports seamless cross-placement resume between in-VRAM and CPU-offloaded 8-bit/4-bit AdamW
+/// (`AdamW8Bit <-> AdamW8BitCpuOffload` and `AdamW4Bit <-> AdamW4BitCpuOffload`).
+#[inline]
+pub const fn optimizer_state_compatible(
+    ckpt_kind: OptimizerKind,
+    engine_kind: OptimizerKind,
+) -> bool {
+    matches!(
+        (ckpt_kind, engine_kind),
+        (OptimizerKind::AdamWFp32, OptimizerKind::AdamWFp32)
+            | (OptimizerKind::Adafactor, OptimizerKind::Adafactor)
+            | (
+                OptimizerKind::AdamW8Bit | OptimizerKind::AdamW8BitCpuOffload,
+                OptimizerKind::AdamW8Bit | OptimizerKind::AdamW8BitCpuOffload,
+            )
+            | (
+                OptimizerKind::AdamW4Bit | OptimizerKind::AdamW4BitCpuOffload,
+                OptimizerKind::AdamW4Bit | OptimizerKind::AdamW4BitCpuOffload,
+            )
+    )
 }
 
 /// Canonical metadata descriptor for a logical tensor in [`Transformer4BitEngine`].
@@ -202,6 +260,9 @@ pub struct CheckpointArchConfig {
     pub q4_group_size: usize,
     pub rope_theta: f32,
     pub rms_eps: f32,
+    pub q4_embeddings: bool,
+    pub tie_embeddings: bool,
+    pub optimizer_kind: OptimizerKind,
 }
 
 impl CheckpointArchConfig {
@@ -219,10 +280,18 @@ impl CheckpointArchConfig {
             q4_group_size: cfg.q4_group_size,
             rope_theta: cfg.rope_theta,
             rms_eps: cfg.rms_eps,
+            q4_embeddings: cfg.q4_embeddings,
+            tie_embeddings: cfg.tie_embeddings,
+            optimizer_kind: cfg.optimizer_kind,
         }
     }
 
     /// Validates that `self` matches the architectural fields of `cfg`.
+    ///
+    /// Intentionally does not reject differing `optimizer_kind` so weights-only loads and
+    /// cross-placement optimizer resumes (`AdamW8Bit <-> AdamW8BitCpuOffload`,
+    /// `AdamW4Bit <-> AdamW4BitCpuOffload`) remain permitted; optimizer compatibility is enforced
+    /// separately when `load_optimizer_state == true`.
     pub fn validate_compatible(&self, cfg: &Transformer4BitConfig) -> Result<()> {
         let mut mismatches = Vec::new();
         if self.vocab_size != cfg.vocab_size {
@@ -283,6 +352,18 @@ impl CheckpointArchConfig {
             mismatches.push(format!(
                 "rms_eps (checkpoint={}, engine={})",
                 self.rms_eps, cfg.rms_eps
+            ));
+        }
+        if self.q4_embeddings != cfg.q4_embeddings {
+            mismatches.push(format!(
+                "q4_embeddings (checkpoint={}, engine={})",
+                self.q4_embeddings, cfg.q4_embeddings
+            ));
+        }
+        if self.tie_embeddings != cfg.tie_embeddings {
+            mismatches.push(format!(
+                "tie_embeddings (checkpoint={}, engine={})",
+                self.tie_embeddings, cfg.tie_embeddings
             ));
         }
         if !mismatches.is_empty() {
@@ -574,7 +655,7 @@ fn serialize_header(
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(256 + tensors.len() * 64);
 
-    // Architectural config
+    // Architectural config (v1 fields + 4-byte v2 extension)
     buf.extend_from_slice(&(arch.vocab_size as u64).to_le_bytes());
     buf.extend_from_slice(&(arch.n_layers as u64).to_le_bytes());
     buf.extend_from_slice(&(arch.d_model as u64).to_le_bytes());
@@ -585,6 +666,10 @@ fn serialize_header(
     buf.extend_from_slice(&(arch.q4_group_size as u64).to_le_bytes());
     buf.extend_from_slice(&arch.rope_theta.to_bits().to_le_bytes());
     buf.extend_from_slice(&arch.rms_eps.to_bits().to_le_bytes());
+    buf.push(u8::from(arch.q4_embeddings));
+    buf.push(u8::from(arch.tie_embeddings));
+    buf.push(arch.optimizer_kind.to_tag());
+    buf.push(0u8); // reserved
 
     // Training metadata
     buf.extend_from_slice(&meta.step.to_le_bytes());
@@ -663,9 +748,9 @@ fn read_and_verify_header_from_file(file: &mut File, file_len: u64) -> Result<Ch
     }
 
     let version = u32::from_le_bytes(preamble[8..12].try_into().unwrap());
-    if version != CHECKPOINT_VERSION {
+    if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION {
         return Err(CodegenError::Checkpoint(format!(
-            "unsupported checkpoint format version {version} (expected {CHECKPOINT_VERSION})"
+            "unsupported checkpoint format version {version} (expected {CHECKPOINT_VERSION_V1} or {CHECKPOINT_VERSION})"
         )));
     }
 
@@ -710,17 +795,65 @@ fn read_and_verify_header_from_file(file: &mut File, file_len: u64) -> Result<Ch
     }
 
     let mut r = WireReader::new(&header_bytes);
+    let vocab_size = r.read_usize()?;
+    let n_layers = r.read_usize()?;
+    let d_model = r.read_usize()?;
+    let n_heads = r.read_usize()?;
+    let n_kv_heads = r.read_usize()?;
+    let head_dim = r.read_usize()?;
+    let d_ffn = r.read_usize()?;
+    let q4_group_size = r.read_usize()?;
+    let rope_theta = r.read_f32()?;
+    let rms_eps = r.read_f32()?;
+
+    let (q4_embeddings, tie_embeddings, optimizer_kind) = if version == CHECKPOINT_VERSION_V1 {
+        (false, false, OptimizerKind::AdamWFp32)
+    } else {
+        let q4_emb_raw = r.read_u8()?;
+        let tie_emb_raw = r.read_u8()?;
+        let opt_tag = r.read_u8()?;
+        let reserved = r.read_u8()?;
+        let q4_embeddings = match q4_emb_raw {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(CodegenError::Checkpoint(format!(
+                    "invalid q4_embeddings bool byte {other} in checkpoint v2 header"
+                )));
+            }
+        };
+        let tie_embeddings = match tie_emb_raw {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(CodegenError::Checkpoint(format!(
+                    "invalid tie_embeddings bool byte {other} in checkpoint v2 header"
+                )));
+            }
+        };
+        let optimizer_kind = OptimizerKind::from_tag(opt_tag)?;
+        if reserved != 0 {
+            return Err(CodegenError::Checkpoint(format!(
+                "non-zero reserved byte 0x{reserved:02X} in checkpoint v2 header"
+            )));
+        }
+        (q4_embeddings, tie_embeddings, optimizer_kind)
+    };
+
     let arch = CheckpointArchConfig {
-        vocab_size: r.read_usize()?,
-        n_layers: r.read_usize()?,
-        d_model: r.read_usize()?,
-        n_heads: r.read_usize()?,
-        n_kv_heads: r.read_usize()?,
-        head_dim: r.read_usize()?,
-        d_ffn: r.read_usize()?,
-        q4_group_size: r.read_usize()?,
-        rope_theta: r.read_f32()?,
-        rms_eps: r.read_f32()?,
+        vocab_size,
+        n_layers,
+        d_model,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        d_ffn,
+        q4_group_size,
+        rope_theta,
+        rms_eps,
+        q4_embeddings,
+        tie_embeddings,
+        optimizer_kind,
     };
 
     let step = r.read_u32()?;
@@ -905,7 +1038,19 @@ impl Transformer4BitEngine {
         };
 
         match name {
-            "w_emb" => Ok((self.w_emb, make_desc(self.w_emb, vec![v, d], DType::F32))),
+            "w_emb" => {
+                let bufs = if cfg.tie_embeddings {
+                    self.w_lm
+                } else {
+                    self.w_emb
+                };
+                let emb_dtype = if cfg.q4_embeddings || cfg.tie_embeddings {
+                    q4
+                } else {
+                    DType::F32
+                };
+                Ok((bufs, make_desc(bufs, vec![v, d], emb_dtype)))
+            }
             "gamma_final" => Ok((
                 self.gamma_final,
                 make_desc(self.gamma_final, vec![d], DType::F32),
@@ -981,7 +1126,10 @@ impl Transformer4BitEngine {
             });
         };
 
-        push(&mut descs, "w_emb".into(), self.w_emb, vec![v, d], DType::F32);
+        if !cfg.tie_embeddings {
+            let emb_dtype = if cfg.q4_embeddings { q4 } else { DType::F32 };
+            push(&mut descs, "w_emb".into(), self.w_emb, vec![v, d], emb_dtype);
+        }
         for (i, lp) in self.layers.iter().enumerate() {
             push(
                 &mut descs,
@@ -1120,8 +1268,11 @@ impl Transformer4BitEngine {
         Ok(())
     }
 
-    /// Downloads FP32 AdamW first (`m`) and second (`v`) moment bytes for `name` into caller-owned
-    /// buffers, synchronizing `stream` before return.
+    /// Downloads optimizer state `(m, v)` (or Adafactor `(v_r, v_c)` / `(v, [])`) bytes for `name`
+    /// into caller-owned buffers, synchronizing `stream` before return.
+    ///
+    /// Supports all [`OptimizerKind`] variants, including 1D Adafactor (`v_dst` empty) and
+    /// CPU-offloaded 8-bit/4-bit AdamW (reads canonical full-tensor host state).
     pub fn download_optimizer_state_into(
         &self,
         name: &str,
@@ -1130,6 +1281,26 @@ impl Transformer4BitEngine {
         stream: &GpuStream,
     ) -> Result<()> {
         let (bufs, _) = self.resolve_param(name)?;
+        if self.cfg.optimizer_kind.is_cpu_offloaded() {
+            let offload = self.offload().ok_or_else(|| {
+                CodegenError::InvalidLaunch(format!(
+                    "download_optimizer_state_into('{name}'): CPU-offloaded optimizer unavailable"
+                ))
+            })?;
+            let (m_bytes, v_bytes) = offload.read_canonical_state(bufs.param_id)?;
+            if m_dst.len() != m_bytes.len() || v_dst.len() != v_bytes.len() {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "download_optimizer_state_into('{name}'): expected ({}, {}) bytes, got ({}, {})",
+                    m_bytes.len(),
+                    v_bytes.len(),
+                    m_dst.len(),
+                    v_dst.len()
+                )));
+            }
+            m_dst.copy_from_slice(&m_bytes);
+            v_dst.copy_from_slice(&v_bytes);
+            return Ok(());
+        }
         if m_dst.len() != bufs.m.len || v_dst.len() != bufs.v.len {
             return Err(CodegenError::InvalidLaunch(format!(
                 "download_optimizer_state_into('{name}'): expected ({}, {}) bytes, got ({}, {})",
@@ -1142,28 +1313,43 @@ impl Transformer4BitEngine {
         let a = self.arena.arena();
         // SAFETY: `stream.synchronize()` completes before returning.
         unsafe {
-            a.copy_dtoh_async(m_dst, bufs.m, stream)?;
-            a.copy_dtoh_async(v_dst, bufs.v, stream)?;
+            if bufs.m.len > 0 {
+                a.copy_dtoh_async(m_dst, bufs.m, stream)?;
+            }
+            if bufs.v.len > 0 {
+                a.copy_dtoh_async(v_dst, bufs.v, stream)?;
+            }
         }
-        stream.synchronize()?;
+        if bufs.m.len > 0 || bufs.v.len > 0 {
+            stream.synchronize()?;
+        }
         Ok(())
     }
 
-    /// Downloads FP32 AdamW `(m, v)` moment bytes for `name`.
+    /// Downloads optimizer state `(m, v)` (or Adafactor `(v_r, v_c)` / `(v, [])`) bytes for `name`.
     pub fn download_optimizer_state(
         &self,
         name: &str,
         stream: &GpuStream,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let (bufs, _) = self.resolve_param(name)?;
+        if self.cfg.optimizer_kind.is_cpu_offloaded() {
+            let offload = self.offload().ok_or_else(|| {
+                CodegenError::InvalidLaunch(format!(
+                    "download_optimizer_state('{name}'): CPU-offloaded optimizer unavailable"
+                ))
+            })?;
+            return offload.read_canonical_state(bufs.param_id);
+        }
         let mut m_bytes = vec![0u8; bufs.m.len];
         let mut v_bytes = vec![0u8; bufs.v.len];
         self.download_optimizer_state_into(name, &mut m_bytes, &mut v_bytes, stream)?;
         Ok((m_bytes, v_bytes))
     }
 
-    /// Validates byte sizes and uploads FP32 AdamW `(m, v)` moment bytes for `name` into Region 1,
-    /// synchronizing `stream` before return.
+    /// Validates byte sizes and uploads optimizer state `(m, v)` (or Adafactor `(v_r, v_c)` /
+    /// `(v, [])`) bytes for `name` into VRAM or CPU-offloaded host state, synchronizing `stream`
+    /// before return.
     pub fn upload_optimizer_state(
         &mut self,
         name: &str,
@@ -1172,6 +1358,14 @@ impl Transformer4BitEngine {
         stream: &GpuStream,
     ) -> Result<()> {
         let (bufs, _) = self.resolve_param(name)?;
+        if self.cfg.optimizer_kind.is_cpu_offloaded() {
+            let offload = self.offload_mut().ok_or_else(|| {
+                CodegenError::InvalidLaunch(format!(
+                    "upload_optimizer_state('{name}'): CPU-offloaded optimizer unavailable"
+                ))
+            })?;
+            return offload.upload_canonical_state(bufs.param_id, m_bytes, v_bytes);
+        }
         if m_bytes.len() != bufs.m.len || v_bytes.len() != bufs.v.len {
             return Err(CodegenError::InvalidLaunch(format!(
                 "upload_optimizer_state('{name}'): expected ({}, {}) bytes, got ({}, {})",
@@ -1184,16 +1378,25 @@ impl Transformer4BitEngine {
         let a = self.arena.arena();
         // SAFETY: `stream.synchronize()` completes before `m_bytes`/`v_bytes` borrows end.
         unsafe {
-            a.copy_htod_async(bufs.m, m_bytes, stream)?;
-            a.copy_htod_async(bufs.v, v_bytes, stream)?;
+            if bufs.m.len > 0 {
+                a.copy_htod_async(bufs.m, m_bytes, stream)?;
+            }
+            if bufs.v.len > 0 {
+                a.copy_htod_async(bufs.v, v_bytes, stream)?;
+            }
         }
-        stream.synchronize()?;
+        if bufs.m.len > 0 || bufs.v.len > 0 {
+            stream.synchronize()?;
+        }
         Ok(())
     }
 
-    /// Zeroes all AdamW `m` and `v` optimizer state buffers in Region 1 via a single GPU memset,
+    /// Zeroes all optimizer state buffers (in Region 1 VRAM and/or CPU-offloaded host RAM),
     /// synchronizing `stream` before return.
     pub fn zero_optimizer_states(&mut self, stream: &GpuStream) -> Result<()> {
+        if let Some(offload) = self.offload_mut() {
+            offload.zero_all_states();
+        }
         let opt_off = self.vram_stats.region1_weights_bytes + self.vram_stats.region1_grad_bytes;
         let opt_len = self.vram_stats.region1_opt_bytes;
         if opt_len > 0 {
@@ -1297,13 +1500,20 @@ impl Transformer4BitEngine {
         Ok(())
     }
 
-    /// Internal helper resolving a `(name, role)` pair to its GPU [`BufferSlice`].
+    /// Internal helper resolving an in-VRAM `(name, role)` pair to its GPU [`BufferSlice`].
     fn resolve_slice(&self, name: &str, role: TransformerTensorRole) -> Result<BufferSlice> {
         let (bufs, _) = self.resolve_param(name)?;
         match role {
             TransformerTensorRole::Weight => Ok(bufs.w),
-            TransformerTensorRole::AdamM => Ok(bufs.m),
-            TransformerTensorRole::AdamV => Ok(bufs.v),
+            TransformerTensorRole::AdamM
+            | TransformerTensorRole::Quant8M
+            | TransformerTensorRole::Quant4M
+            | TransformerTensorRole::AdafactorVr
+            | TransformerTensorRole::AdafactorV => Ok(bufs.m),
+            TransformerTensorRole::AdamV
+            | TransformerTensorRole::Quant8V
+            | TransformerTensorRole::Quant4V
+            | TransformerTensorRole::AdafactorVc => Ok(bufs.v),
             TransformerTensorRole::Grad => bufs.grad.ok_or_else(|| {
                 CodegenError::InvalidLaunch(format!(
                     "persistent gradient buffer for '{name}' is unavailable when streaming_optimizer=true"
@@ -1321,6 +1531,12 @@ impl Transformer4BitEngine {
         meta: &TrainingCheckpointMeta,
         stream: &GpuStream,
     ) -> Result<CheckpointHeader> {
+        enum SaveSource {
+            GpuSlice(BufferSlice),
+            CpuOffloadM { param_id: usize },
+            CpuOffloadV { param_id: usize },
+        }
+
         let target_path = path.as_ref();
         let include_opt = matches!(mode, CheckpointMode::FullTraining);
         let include_grads = matches!(mode, CheckpointMode::FullTraining) && meta.include_grads;
@@ -1358,9 +1574,9 @@ impl Transformer4BitEngine {
         let arch = CheckpointArchConfig::from_engine_config(&self.cfg);
         let weight_descs = self.weight_descriptors();
 
-        // Build deterministic tensor plan: all Weights, then (if FullTraining) all AdamM/AdamV,
-        // then (if include_grads) all Grads.
-        let mut planned: Vec<(CheckpointTensorEntry, BufferSlice)> = Vec::new();
+        // Build deterministic tensor plan: all Weights, then (if FullTraining) all active
+        // optimizer state tensors, then (if include_grads) all Grads.
+        let mut planned: Vec<(CheckpointTensorEntry, SaveSource)> = Vec::new();
         for wd in &weight_descs {
             let slice = self.resolve_slice(&wd.name, TransformerTensorRole::Weight)?;
             planned.push((
@@ -1373,37 +1589,180 @@ impl Transformer4BitEngine {
                     byte_len: wd.byte_size as u64,
                     crc32: 0,
                 },
-                slice,
+                SaveSource::GpuSlice(slice),
             ));
         }
         if include_opt {
             for wd in &weight_descs {
-                let m_slice = self.resolve_slice(&wd.name, TransformerTensorRole::AdamM)?;
-                let v_slice = self.resolve_slice(&wd.name, TransformerTensorRole::AdamV)?;
-                planned.push((
-                    CheckpointTensorEntry {
-                        name: wd.name.clone(),
-                        role: TransformerTensorRole::AdamM,
-                        dtype: DType::F32,
-                        shape: wd.shape.clone(),
-                        byte_offset: 0,
-                        byte_len: m_slice.len as u64,
-                        crc32: 0,
-                    },
-                    m_slice,
-                ));
-                planned.push((
-                    CheckpointTensorEntry {
-                        name: wd.name.clone(),
-                        role: TransformerTensorRole::AdamV,
-                        dtype: DType::F32,
-                        shape: wd.shape.clone(),
-                        byte_offset: 0,
-                        byte_len: v_slice.len as u64,
-                        crc32: 0,
-                    },
-                    v_slice,
-                ));
+                let (bufs, _) = self.resolve_param(&wd.name)?;
+                match self.cfg.optimizer_kind {
+                    OptimizerKind::AdamWFp32 => {
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: TransformerTensorRole::AdamM,
+                                dtype: DType::F32,
+                                shape: wd.shape.clone(),
+                                byte_offset: 0,
+                                byte_len: bufs.m.len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::GpuSlice(bufs.m),
+                        ));
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: TransformerTensorRole::AdamV,
+                                dtype: DType::F32,
+                                shape: wd.shape.clone(),
+                                byte_offset: 0,
+                                byte_len: bufs.v.len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::GpuSlice(bufs.v),
+                        ));
+                    }
+                    OptimizerKind::AdamW8Bit => {
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: TransformerTensorRole::Quant8M,
+                                dtype: DType::I8,
+                                shape: vec![bufs.m.len],
+                                byte_offset: 0,
+                                byte_len: bufs.m.len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::GpuSlice(bufs.m),
+                        ));
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: TransformerTensorRole::Quant8V,
+                                dtype: DType::I8,
+                                shape: vec![bufs.v.len],
+                                byte_offset: 0,
+                                byte_len: bufs.v.len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::GpuSlice(bufs.v),
+                        ));
+                    }
+                    OptimizerKind::AdamW4Bit => {
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: TransformerTensorRole::Quant4M,
+                                dtype: DType::I8,
+                                shape: vec![bufs.m.len],
+                                byte_offset: 0,
+                                byte_len: bufs.m.len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::GpuSlice(bufs.m),
+                        ));
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: TransformerTensorRole::Quant4V,
+                                dtype: DType::I8,
+                                shape: vec![bufs.v.len],
+                                byte_offset: 0,
+                                byte_len: bufs.v.len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::GpuSlice(bufs.v),
+                        ));
+                    }
+                    OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => {
+                        let offload = self.offload().ok_or_else(|| {
+                            CodegenError::Checkpoint(
+                                "CPU-offloaded optimizer unavailable during save".into(),
+                            )
+                        })?;
+                        let byte_len = offload.canonical_state_len(bufs.param_id)?;
+                        let (m_role, v_role) = if self.cfg.optimizer_kind.is_8bit() {
+                            (
+                                TransformerTensorRole::Quant8M,
+                                TransformerTensorRole::Quant8V,
+                            )
+                        } else {
+                            (
+                                TransformerTensorRole::Quant4M,
+                                TransformerTensorRole::Quant4V,
+                            )
+                        };
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: m_role,
+                                dtype: DType::I8,
+                                shape: vec![byte_len],
+                                byte_offset: 0,
+                                byte_len: byte_len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::CpuOffloadM {
+                                param_id: bufs.param_id,
+                            },
+                        ));
+                        planned.push((
+                            CheckpointTensorEntry {
+                                name: wd.name.clone(),
+                                role: v_role,
+                                dtype: DType::I8,
+                                shape: vec![byte_len],
+                                byte_offset: 0,
+                                byte_len: byte_len as u64,
+                                crc32: 0,
+                            },
+                            SaveSource::CpuOffloadV {
+                                param_id: bufs.param_id,
+                            },
+                        ));
+                    }
+                    OptimizerKind::Adafactor => {
+                        if bufs.v.len > 0 {
+                            planned.push((
+                                CheckpointTensorEntry {
+                                    name: wd.name.clone(),
+                                    role: TransformerTensorRole::AdafactorVr,
+                                    dtype: DType::F32,
+                                    shape: vec![bufs.rows],
+                                    byte_offset: 0,
+                                    byte_len: bufs.m.len as u64,
+                                    crc32: 0,
+                                },
+                                SaveSource::GpuSlice(bufs.m),
+                            ));
+                            planned.push((
+                                CheckpointTensorEntry {
+                                    name: wd.name.clone(),
+                                    role: TransformerTensorRole::AdafactorVc,
+                                    dtype: DType::F32,
+                                    shape: vec![bufs.cols],
+                                    byte_offset: 0,
+                                    byte_len: bufs.v.len as u64,
+                                    crc32: 0,
+                                },
+                                SaveSource::GpuSlice(bufs.v),
+                            ));
+                        } else {
+                            planned.push((
+                                CheckpointTensorEntry {
+                                    name: wd.name.clone(),
+                                    role: TransformerTensorRole::AdafactorV,
+                                    dtype: DType::F32,
+                                    shape: vec![bufs.numel],
+                                    byte_offset: 0,
+                                    byte_len: bufs.m.len as u64,
+                                    crc32: 0,
+                                },
+                                SaveSource::GpuSlice(bufs.m),
+                            ));
+                        }
+                    }
+                }
             }
         }
         if include_grads {
@@ -1419,7 +1778,7 @@ impl Transformer4BitEngine {
                         byte_len: g_slice.len as u64,
                         crc32: 0,
                     },
-                    g_slice,
+                    SaveSource::GpuSlice(g_slice),
                 ));
             }
         }
@@ -1464,8 +1823,9 @@ impl Transformer4BitEngine {
             // Single bounded host staging buffer reused across all tensors
             let mut staging = vec![0u8; max_tensor_bytes];
             let arena = self.arena.arena();
+            let mut offload_cache: Option<(usize, Vec<u8>, Vec<u8>)> = None;
 
-            for (entry, slice) in &mut planned {
+            for (entry, src) in &mut planned {
                 if entry.byte_offset > file_pos {
                     let pad_len = (entry.byte_offset - file_pos) as usize;
                     writer.write_all(&zero_pad[..pad_len])?;
@@ -1473,11 +1833,48 @@ impl Transformer4BitEngine {
                 }
                 let len = entry.byte_len as usize;
                 let buf = &mut staging[..len];
-                // SAFETY: `stream.synchronize()` completes before `buf` is read or reused.
-                unsafe {
-                    arena.copy_dtoh_async(buf, *slice, stream)?;
+                match *src {
+                    SaveSource::GpuSlice(slice) => {
+                        // SAFETY: `stream.synchronize()` completes before `buf` is read or reused.
+                        unsafe {
+                            arena.copy_dtoh_async(buf, slice, stream)?;
+                        }
+                        stream.synchronize()?;
+                    }
+                    SaveSource::CpuOffloadM { param_id } => {
+                        let offload = self.offload().ok_or_else(|| {
+                            CodegenError::Checkpoint(
+                                "CPU-offloaded optimizer unavailable during save".into(),
+                            )
+                        })?;
+                        let (m_bytes, v_bytes) = offload.read_canonical_state(param_id)?;
+                        buf.copy_from_slice(&m_bytes);
+                        offload_cache = Some((param_id, m_bytes, v_bytes));
+                    }
+                    SaveSource::CpuOffloadV { param_id } => {
+                        if let Some((cached_pid, _, v_bytes)) = offload_cache.take() {
+                            if cached_pid == param_id {
+                                buf.copy_from_slice(&v_bytes);
+                            } else {
+                                let offload = self.offload().ok_or_else(|| {
+                                    CodegenError::Checkpoint(
+                                        "CPU-offloaded optimizer unavailable during save".into(),
+                                    )
+                                })?;
+                                let (_, fresh_v) = offload.read_canonical_state(param_id)?;
+                                buf.copy_from_slice(&fresh_v);
+                            }
+                        } else {
+                            let offload = self.offload().ok_or_else(|| {
+                                CodegenError::Checkpoint(
+                                    "CPU-offloaded optimizer unavailable during save".into(),
+                                )
+                            })?;
+                            let (_, fresh_v) = offload.read_canonical_state(param_id)?;
+                            buf.copy_from_slice(&fresh_v);
+                        }
+                    }
                 }
-                stream.synchronize()?;
                 entry.crc32 = crc32(buf);
                 writer.write_all(buf)?;
                 file_pos += entry.byte_len;
@@ -1564,6 +1961,17 @@ impl Transformer4BitEngine {
         // 1. Validate architectural compatibility (execution settings are free to differ!)
         header.arch.validate_compatible(&self.cfg)?;
 
+        // 1b. Validate optimizer state compatibility only when loading optimizer state
+        let will_load_opt = options.load_optimizer_state && header.meta.include_optimizer_state;
+        if will_load_opt
+            && !optimizer_state_compatible(header.arch.optimizer_kind, self.cfg.optimizer_kind)
+        {
+            return Err(CodegenError::Checkpoint(format!(
+                "checkpoint optimizer_kind mismatch: checkpoint has {:?}, engine expects {:?} (use LoadCheckpointOptions::weights_only() to load weights only)",
+                header.arch.optimizer_kind, self.cfg.optimizer_kind
+            )));
+        }
+
         // 2. Validate tensor table completeness & exact dtype/shape/size matching
         let expected_weights = self.weight_descriptors();
         let mut seen: HashSet<(String, TransformerTensorRole)> =
@@ -1586,6 +1994,7 @@ impl Transformer4BitEngine {
                            role: TransformerTensorRole,
                            expected_dtype: DType,
                            expected_shape: &[usize],
+                           alt_shape: Option<&[usize]>,
                            expected_bytes: usize|
          -> Result<&CheckpointTensorEntry> {
             let idx = *index.get(&(name.to_string(), role)).ok_or_else(|| {
@@ -1600,7 +2009,9 @@ impl Transformer4BitEngine {
                     entry.dtype
                 )));
             }
-            if entry.shape != expected_shape {
+            let shape_ok = entry.shape == expected_shape
+                || alt_shape.is_some_and(|alt| entry.shape == alt);
+            if !shape_ok {
                 return Err(CodegenError::Checkpoint(format!(
                     "tensor '{name}' ({role:?}) shape mismatch: checkpoint has {:?}, engine expects {expected_shape:?}",
                     entry.shape
@@ -1621,24 +2032,107 @@ impl Transformer4BitEngine {
                 TransformerTensorRole::Weight,
                 wd.dtype,
                 &wd.shape,
+                None,
                 wd.byte_size,
             )?;
             if header.meta.include_optimizer_state {
-                let f32_bytes = wd.numel * 4;
-                check_entry(
-                    &wd.name,
-                    TransformerTensorRole::AdamM,
-                    DType::F32,
-                    &wd.shape,
-                    f32_bytes,
-                )?;
-                check_entry(
-                    &wd.name,
-                    TransformerTensorRole::AdamV,
-                    DType::F32,
-                    &wd.shape,
-                    f32_bytes,
-                )?;
+                let (bufs, _) = self.resolve_param(&wd.name)?;
+                match header.arch.optimizer_kind {
+                    OptimizerKind::AdamWFp32 => {
+                        let f32_bytes = wd.numel * 4;
+                        let flat_shape = [wd.numel];
+                        check_entry(
+                            &wd.name,
+                            TransformerTensorRole::AdamM,
+                            DType::F32,
+                            &wd.shape,
+                            Some(&flat_shape),
+                            f32_bytes,
+                        )?;
+                        check_entry(
+                            &wd.name,
+                            TransformerTensorRole::AdamV,
+                            DType::F32,
+                            &wd.shape,
+                            Some(&flat_shape),
+                            f32_bytes,
+                        )?;
+                    }
+                    OptimizerKind::AdamW8Bit | OptimizerKind::AdamW8BitCpuOffload => {
+                        let q8_bytes = quant8_layout(wd.numel).total_bytes;
+                        let q8_shape = [q8_bytes];
+                        check_entry(
+                            &wd.name,
+                            TransformerTensorRole::Quant8M,
+                            DType::I8,
+                            &q8_shape,
+                            None,
+                            q8_bytes,
+                        )?;
+                        check_entry(
+                            &wd.name,
+                            TransformerTensorRole::Quant8V,
+                            DType::I8,
+                            &q8_shape,
+                            None,
+                            q8_bytes,
+                        )?;
+                    }
+                    OptimizerKind::AdamW4Bit | OptimizerKind::AdamW4BitCpuOffload => {
+                        let q4_bytes = quant4_layout(wd.numel).total_bytes;
+                        let q4_shape = [q4_bytes];
+                        check_entry(
+                            &wd.name,
+                            TransformerTensorRole::Quant4M,
+                            DType::I8,
+                            &q4_shape,
+                            None,
+                            q4_bytes,
+                        )?;
+                        check_entry(
+                            &wd.name,
+                            TransformerTensorRole::Quant4V,
+                            DType::I8,
+                            &q4_shape,
+                            None,
+                            q4_bytes,
+                        )?;
+                    }
+                    OptimizerKind::Adafactor => {
+                        if wd.shape.len() == 2 {
+                            let lay = adafactor_2d_layout(bufs.rows, bufs.cols);
+                            let vr_shape = [bufs.rows];
+                            let vc_shape = [bufs.cols];
+                            check_entry(
+                                &wd.name,
+                                TransformerTensorRole::AdafactorVr,
+                                DType::F32,
+                                &vr_shape,
+                                None,
+                                lay.vr_bytes,
+                            )?;
+                            check_entry(
+                                &wd.name,
+                                TransformerTensorRole::AdafactorVc,
+                                DType::F32,
+                                &vc_shape,
+                                None,
+                                lay.vc_bytes,
+                            )?;
+                        } else {
+                            let v_bytes = adafactor_1d_state_bytes(wd.numel);
+                            let v_shape = [wd.numel];
+                            check_entry(
+                                &wd.name,
+                                TransformerTensorRole::AdafactorV,
+                                DType::F32,
+                                &v_shape,
+                                None,
+                                v_bytes,
+                            )?;
+                        }
+                    }
+                }
             }
             if header.meta.include_grads {
                 let f32_bytes = wd.numel * 4;
@@ -1647,6 +2141,7 @@ impl Transformer4BitEngine {
                     TransformerTensorRole::Grad,
                     DType::F32,
                     &wd.shape,
+                    None,
                     f32_bytes,
                 )?;
             }
@@ -1696,35 +2191,156 @@ impl Transformer4BitEngine {
         }
 
         // Upload or zero optimizer state
-        let loaded_optimizer_state =
-            if options.load_optimizer_state && header.meta.include_optimizer_state {
-                for wd in &expected_weights {
-                    let m_idx = index[&(wd.name.clone(), TransformerTensorRole::AdamM)];
-                    let v_idx = index[&(wd.name.clone(), TransformerTensorRole::AdamV)];
-                    let m_slice = self.resolve_slice(&wd.name, TransformerTensorRole::AdamM)?;
-                    let v_slice = self.resolve_slice(&wd.name, TransformerTensorRole::AdamV)?;
-                    upload_entry(
-                        self.arena.arena(),
-                        &mut file,
-                        &mut staging,
-                        &header.tensors[m_idx],
-                        m_slice,
-                    )?;
-                    upload_entry(
-                        self.arena.arena(),
-                        &mut file,
-                        &mut staging,
-                        &header.tensors[v_idx],
-                        v_slice,
-                    )?;
+        let loaded_optimizer_state = if will_load_opt {
+            match self.cfg.optimizer_kind {
+                OptimizerKind::AdamWFp32 => {
+                    for wd in &expected_weights {
+                        let m_idx = index[&(wd.name.clone(), TransformerTensorRole::AdamM)];
+                        let v_idx = index[&(wd.name.clone(), TransformerTensorRole::AdamV)];
+                        let m_slice = self.resolve_slice(&wd.name, TransformerTensorRole::AdamM)?;
+                        let v_slice = self.resolve_slice(&wd.name, TransformerTensorRole::AdamV)?;
+                        upload_entry(
+                            self.arena.arena(),
+                            &mut file,
+                            &mut staging,
+                            &header.tensors[m_idx],
+                            m_slice,
+                        )?;
+                        upload_entry(
+                            self.arena.arena(),
+                            &mut file,
+                            &mut staging,
+                            &header.tensors[v_idx],
+                            v_slice,
+                        )?;
+                    }
                 }
-                true
-            } else {
-                if options.zero_optimizer_if_missing {
-                    self.zero_optimizer_states(stream)?;
+                OptimizerKind::AdamW8Bit => {
+                    for wd in &expected_weights {
+                        let m_idx = index[&(wd.name.clone(), TransformerTensorRole::Quant8M)];
+                        let v_idx = index[&(wd.name.clone(), TransformerTensorRole::Quant8V)];
+                        let m_slice =
+                            self.resolve_slice(&wd.name, TransformerTensorRole::Quant8M)?;
+                        let v_slice =
+                            self.resolve_slice(&wd.name, TransformerTensorRole::Quant8V)?;
+                        upload_entry(
+                            self.arena.arena(),
+                            &mut file,
+                            &mut staging,
+                            &header.tensors[m_idx],
+                            m_slice,
+                        )?;
+                        upload_entry(
+                            self.arena.arena(),
+                            &mut file,
+                            &mut staging,
+                            &header.tensors[v_idx],
+                            v_slice,
+                        )?;
+                    }
                 }
-                false
-            };
+                OptimizerKind::AdamW4Bit => {
+                    for wd in &expected_weights {
+                        let m_idx = index[&(wd.name.clone(), TransformerTensorRole::Quant4M)];
+                        let v_idx = index[&(wd.name.clone(), TransformerTensorRole::Quant4V)];
+                        let m_slice =
+                            self.resolve_slice(&wd.name, TransformerTensorRole::Quant4M)?;
+                        let v_slice =
+                            self.resolve_slice(&wd.name, TransformerTensorRole::Quant4V)?;
+                        upload_entry(
+                            self.arena.arena(),
+                            &mut file,
+                            &mut staging,
+                            &header.tensors[m_idx],
+                            m_slice,
+                        )?;
+                        upload_entry(
+                            self.arena.arena(),
+                            &mut file,
+                            &mut staging,
+                            &header.tensors[v_idx],
+                            v_slice,
+                        )?;
+                    }
+                }
+                OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => {
+                    let (m_role, v_role) = if self.cfg.optimizer_kind.is_8bit() {
+                        (
+                            TransformerTensorRole::Quant8M,
+                            TransformerTensorRole::Quant8V,
+                        )
+                    } else {
+                        (
+                            TransformerTensorRole::Quant4M,
+                            TransformerTensorRole::Quant4V,
+                        )
+                    };
+                    let mut v_staging = vec![0u8; max_len];
+                    for wd in &expected_weights {
+                        let (bufs, _) = self.resolve_param(&wd.name)?;
+                        let m_entry = &header.tensors[index[&(wd.name.clone(), m_role)]];
+                        let v_entry = &header.tensors[index[&(wd.name.clone(), v_role)]];
+                        let m_len = m_entry.byte_len as usize;
+                        let v_len = v_entry.byte_len as usize;
+                        file.seek(SeekFrom::Start(m_entry.byte_offset))?;
+                        file.read_exact(&mut staging[..m_len])?;
+                        file.seek(SeekFrom::Start(v_entry.byte_offset))?;
+                        file.read_exact(&mut v_staging[..v_len])?;
+                        let offload = self.offload_mut().ok_or_else(|| {
+                            CodegenError::Checkpoint(
+                                "CPU-offloaded optimizer unavailable during load".into(),
+                            )
+                        })?;
+                        offload.upload_canonical_state(
+                            bufs.param_id,
+                            &staging[..m_len],
+                            &v_staging[..v_len],
+                        )?;
+                    }
+                }
+                OptimizerKind::Adafactor => {
+                    for wd in &expected_weights {
+                        let (bufs, _) = self.resolve_param(&wd.name)?;
+                        if bufs.v.len > 0 {
+                            let vr_idx =
+                                index[&(wd.name.clone(), TransformerTensorRole::AdafactorVr)];
+                            let vc_idx =
+                                index[&(wd.name.clone(), TransformerTensorRole::AdafactorVc)];
+                            upload_entry(
+                                self.arena.arena(),
+                                &mut file,
+                                &mut staging,
+                                &header.tensors[vr_idx],
+                                bufs.m,
+                            )?;
+                            upload_entry(
+                                self.arena.arena(),
+                                &mut file,
+                                &mut staging,
+                                &header.tensors[vc_idx],
+                                bufs.v,
+                            )?;
+                        } else {
+                            let v_idx =
+                                index[&(wd.name.clone(), TransformerTensorRole::AdafactorV)];
+                            upload_entry(
+                                self.arena.arena(),
+                                &mut file,
+                                &mut staging,
+                                &header.tensors[v_idx],
+                                bufs.m,
+                            )?;
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            if options.zero_optimizer_if_missing {
+                self.zero_optimizer_states(stream)?;
+            }
+            false
+        };
 
         // Upload or zero persistent grads (gracefully skipped when streaming_optimizer == true)
         let loaded_grads =

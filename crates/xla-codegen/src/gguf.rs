@@ -1864,10 +1864,12 @@ fn expected_llama_gguf_tensors(cfg: &Transformer4BitConfig) -> Vec<ExpectedGgufT
         name: "output_norm.weight".into(),
         ne: vec![d],
     });
-    out.push(ExpectedGgufTensor {
-        name: "output.weight".into(),
-        ne: vec![d, v],
-    });
+    if !cfg.tie_embeddings {
+        out.push(ExpectedGgufTensor {
+            name: "output.weight".into(),
+            ne: vec![d, v],
+        });
+    }
     out
 }
 
@@ -1953,7 +1955,7 @@ impl Transformer4BitEngine {
 
         let file_type = if embd_dt == GgufExportDType::F32
             && weight_dt == GgufExportDType::F32
-            && output_dt == GgufExportDType::F32
+            && (cfg.tie_embeddings || output_dt == GgufExportDType::F32)
         {
             0u32
         } else {
@@ -2153,12 +2155,17 @@ impl Transformer4BitEngine {
             let v = cfg.vocab_size;
             let gs = cfg.q4_group_size;
 
-            // token_embd.weight ([V, D], stored as F32 on GPU)
+            // token_embd.weight ([V, D]: Q4Block when q4_embeddings/tie_embeddings, else F32)
             {
-                let desc = self.weight_descriptor("w_emb").unwrap();
+                let src_name = if cfg.tie_embeddings { "w_lm" } else { "w_emb" };
+                let desc = self.weight_descriptor(src_name).unwrap();
                 let raw = &mut gpu_buf[..desc.byte_size];
-                self.download_weight_into("w_emb", raw, stream)?;
-                let payload = convert_f32_bytes_to_gguf(raw, embd_dt)?;
+                self.download_weight_into(src_name, raw, stream)?;
+                let payload = if cfg.q4_embeddings || cfg.tie_embeddings {
+                    convert_q4_bytes_to_gguf(raw, v * d, gs, embd_dt)?
+                } else {
+                    convert_f32_bytes_to_gguf(raw, embd_dt)?
+                };
                 write_next_tensor(&mut writer, &payload)?;
             }
 
@@ -2256,8 +2263,8 @@ impl Transformer4BitEngine {
                 write_next_tensor(&mut writer, raw)?;
             }
 
-            // output.weight ([V, D], stored as Q4Block on GPU)
-            {
+            // output.weight ([V, D], stored as Q4Block on GPU; omitted when tie_embeddings == true)
+            if !cfg.tie_embeddings {
                 let desc = self.weight_descriptor("w_lm").unwrap();
                 let raw = &mut gpu_buf[..desc.byte_size];
                 self.download_weight_into("w_lm", raw, stream)?;
@@ -2374,10 +2381,18 @@ impl Transformer4BitEngine {
             decode_gguf_tensor_to_q4(&raw, dt, numel, gs)
         };
 
-        // token_embd.weight -> w_emb (F32)
+        // token_embd.weight -> w_lm (tied Q4Block), w_emb (Q4Block when q4_embeddings), or w_emb (F32)
         {
-            let bytes = load_f32_bytes(&mut file, "token_embd.weight", v * d)?;
-            self.upload_weight_bytes("w_emb", &bytes, stream)?;
+            if cfg.tie_embeddings {
+                let bytes = load_q4_bytes(&mut file, "token_embd.weight", v * d)?;
+                self.upload_weight_bytes("w_lm", &bytes, stream)?;
+            } else if cfg.q4_embeddings {
+                let bytes = load_q4_bytes(&mut file, "token_embd.weight", v * d)?;
+                self.upload_weight_bytes("w_emb", &bytes, stream)?;
+            } else {
+                let bytes = load_f32_bytes(&mut file, "token_embd.weight", v * d)?;
+                self.upload_weight_bytes("w_emb", &bytes, stream)?;
+            }
         }
 
         // Per-layer tensors
@@ -2438,8 +2453,8 @@ impl Transformer4BitEngine {
             self.upload_weight_bytes("gamma_final", &gf, stream)?;
         }
 
-        // output -> w_lm (Q4Block)
-        {
+        // output -> w_lm (Q4Block; skipped when tie_embeddings == true since w_lm was loaded from token_embd.weight)
+        if !cfg.tie_embeddings {
             let wlm = load_q4_bytes(&mut file, "output.weight", v * d)?;
             self.upload_weight_bytes("w_lm", &wlm, stream)?;
         }

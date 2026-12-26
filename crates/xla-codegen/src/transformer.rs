@@ -6503,7 +6503,6 @@ impl Transformer4BitEngine {
         &self.arena
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn offload(&self) -> Option<&CpuOffloadOptimizer> {
         match &self.optimizer {
@@ -6512,7 +6511,6 @@ impl Transformer4BitEngine {
         }
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn offload_mut(&mut self) -> Option<&mut CpuOffloadOptimizer> {
         match &mut self.optimizer {

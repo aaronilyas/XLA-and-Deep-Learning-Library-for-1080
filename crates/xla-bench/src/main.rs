@@ -1,4 +1,4 @@
-//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, `phase4`, `phase5`, `phase6`, and `phase7`).
+//! GPU benchmark runner for XLA-for-1080 (`gemm_f32`, `gemm_q4_f32`, `phase4`, `phase5`, `phase6`, `phase7`, and `highcap`).
 //!
 //! Uses `xla-runtime::TimingEvent` on `StreamKind::Compute` with warmup iterations and
 //! zero host synchronization inside the timed measurement window, plus a single upfront
@@ -7,22 +7,31 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::process;
+use std::time::Instant;
 
 use xla_codegen::{
-    compute_occupancy, flash_attn_lse_bytes, flash_attn_workspace_bytes, AdamWF32Kernel,
-    AdamWF32LaunchArgs, AdamWParams, AdamWQ4Config, AdamWQ4LaunchArgs, AdamWQ4StochasticKernel,
-    CompiledGraph, EpilogueKind, FlashAttnBwdKernel, FlashAttnBwdLaunchArgs, FlashAttnConfig,
-    FlashAttnFwdKernel, FlashAttnFwdLaunchArgs, FlashAttnLayout, FusedStage, GemmF32Config,
-    GemmF32Kernel, GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs,
+    adafactor_2d_layout, adafactor_scratch_bytes, compute_occupancy, flash_attn_lse_bytes,
+    flash_attn_workspace_bytes, plan_transformer_memory, quant4_layout, quant8_layout,
+    Adafactor2DF32LaunchArgs, Adafactor2DQ4LaunchArgs, AdafactorF32MatrixKernel,
+    AdafactorFactors2DKernel, AdafactorFactors2DLaunchArgs, AdafactorQ4Kernel, AdamW4BitF32Kernel,
+    AdamW4BitQ4Kernel, AdamW8BitF32Kernel, AdamW8BitQ4Kernel, AdamWF32Kernel, AdamWF32LaunchArgs,
+    AdamWParams, AdamWQ4Config, AdamWQ4LaunchArgs, AdamWQ4StochasticKernel,
+    AdamWQuantF32LaunchArgs, AdamWQuantQ4LaunchArgs, CompiledGraph, EpilogueKind,
+    FlashAttnBwdKernel, FlashAttnBwdLaunchArgs, FlashAttnConfig, FlashAttnFwdKernel,
+    FlashAttnFwdLaunchArgs, FlashAttnLayout, FusedStage, GemmF32Config, GemmF32Kernel,
+    GemmF32LaunchArgs, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, OccupancyInfo, OptimizerKind,
     PlannedTrainingStep, RematPolicy, StepProfile, TargetArch, TrainingPlanConfig,
-    Transformer4BitConfig, Transformer4BitEngine, TransformerVramStats, FLASH_ATTN_THREADS,
-    OPTIMIZER_THREADS,
+    Transformer4BitConfig, Transformer4BitEngine, TransformerMemoryStats, TransformerVramStats,
+    FLASH_ATTN_THREADS, OPTIMIZER_THREADS,
 };
 use xla_ir::{
     differentiate, q4_layout, AutogradConfig, DType, DecoupleStrategy, GemmEpilogue, Graph,
     GraphBuilder, NodeId, Op,
 };
-use xla_runtime::{BufferSlice, DeviceContext, JitStats, StreamKind, TimingEvent, VramArena};
+use xla_runtime::{
+    host_mem_available_bytes, process_vm_hwm_bytes, BufferSlice, DeviceContext, JitStats,
+    StreamKind, TimingEvent, VramArena,
+};
 
 /// GTX 1080 base FP32 peak TFLOPS (2560 cores * 1.733 GHz * 2 FMA).
 const GTX1080_PEAK_TFLOPS: f64 = 8.87;
@@ -82,7 +91,7 @@ fn parse_args() -> CliArgs {
         match arg.as_str() {
             "--filter" => {
                 cfg.filter = args.next().unwrap_or_else(|| {
-                    eprintln!("--filter requires a value (f32, q4, phase4, phase5, phase6, phase7, all, or substring)");
+                    eprintln!("--filter requires a value (f32, q4, phase4, phase5, phase6, phase7, highcap, opt_roofline, opt_134m, capacity, all, or substring)");
                     process::exit(2);
                 });
             }
@@ -123,7 +132,7 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xla-bench [--filter f32|q4|phase4|phase5|phase6|phase7|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
+                    "Usage: xla-bench [--filter f32|q4|phase4|phase5|phase6|phase7|highcap|opt_roofline|opt_134m|capacity|all|<substr>] [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]"
                 );
                 process::exit(0);
             }
@@ -1184,6 +1193,18 @@ fn is_phase7_filter(filter: &str) -> bool {
         || f.contains("adamw")
         || f.contains("transformer")
         || f.contains("134m")
+}
+
+fn is_highcap_filter(filter: &str) -> bool {
+    let f = filter.to_ascii_lowercase();
+    f == "highcap"
+        || f == "opt_roofline"
+        || f == "opt_134m"
+        || f == "capacity"
+        || f.contains("highcap")
+        || f.contains("opt_roofline")
+        || f.contains("opt_134m")
+        || f.contains("capacity")
 }
 
 // ============================================================================
@@ -3617,6 +3638,1685 @@ fn print_phase7_table(ctx: &DeviceContext, arch: TargetArch, cli: &CliArgs, repo
     }
 }
 
+// ============================================================================
+// High-Capacity 4-Bit Training Benchmarks (`highcap`: opt_roofline / opt_134m / capacity)
+// ============================================================================
+
+/// Desktop safety headroom reserved on live GPU VRAM before allocating large capacity models.
+const HIGHCAP_VRAM_HEADROOM_BYTES: usize = 450 * 1024 * 1024;
+/// Desktop safety headroom reserved on live host physical RAM before allocating large capacity models.
+const HIGHCAP_RAM_HEADROOM_BYTES: usize = 1600 * 1024 * 1024;
+
+/// Analytical headless GTX 1080 CUDA-visible VRAM (7.57 GiB).
+const HEADLESS_VRAM_TOTAL_BYTES: usize = (757 * 1024 * 1024 * 1024) / 100;
+/// Analytical headless VRAM safety headroom (400 MiB).
+const HEADLESS_VRAM_HEADROOM_BYTES: usize = 400 * 1024 * 1024;
+/// Analytical headless physical DDR4 RAM (14.0 GiB).
+const HEADLESS_RAM_TOTAL_BYTES: usize = 14 * 1024 * 1024 * 1024;
+/// Analytical headless host RAM safety headroom (1.5 GiB).
+const HEADLESS_RAM_HEADROOM_BYTES: usize = 1536 * 1024 * 1024;
+/// Analytical PCIe Gen3 x16 effective unidirectional throughput (12 GB/s).
+const PCIE_GEN3_X16_BPS: f64 = 12.0e9;
+
+#[derive(Debug, Clone)]
+struct HighCapRooflineRow {
+    name: String,
+    numel: usize,
+    eff_bytes: usize,
+    gpu_med_ms: f64,
+    wall_ms: f64,
+    gbps: f64,
+    pct_p2_stream: f64,
+    pct_p0_stream: f64,
+    regs: u32,
+    occ_pct: f64,
+    spills: u32,
+    stack: u32,
+}
+
+#[derive(Debug, Clone)]
+struct HighCapOpt134MRow {
+    opt_label: &'static str,
+    tokens: usize,
+    gpu_med_ms: f64,
+    wall_med_ms: f64,
+    tok_per_sec: f64,
+    mem: TransformerMemoryStats,
+    live_vram_delta_bytes: usize,
+    vm_hwm_bytes: usize,
+    max_regs: u32,
+    min_occ_pct: f64,
+    total_spills: u32,
+    max_stack: u32,
+    loss_curve: Vec<(u32, f32)>,
+}
+
+#[derive(Debug, Clone)]
+struct HighCapPcieStats {
+    optimizer_ms: f64,
+    extra_flush_ms: f64,
+    unoverlapped_pcie_ms: f64,
+    opt_pct_of_step: f64,
+    hiding_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+struct HighCapCapacityRow {
+    label: String,
+    opt_label: &'static str,
+    target_max_layers: usize,
+    chosen_layers: usize,
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_ffn: usize,
+    total_params: usize,
+    free_vram_before_bytes: usize,
+    total_vram_bytes: usize,
+    avail_ram_before_bytes: usize,
+    mem: TransformerMemoryStats,
+    live_vram_delta_bytes: usize,
+    vm_hwm_bytes: usize,
+    last_loss: f32,
+    gpu_step_ms: f64,
+    wall_step_ms: f64,
+    tok_per_sec: f64,
+    achieved_tf: f64,
+    max_regs: u32,
+    min_occ_pct: f64,
+    total_spills: u32,
+    max_stack: u32,
+    pcie: Option<HighCapPcieStats>,
+    skip_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct HighCapProjectionRow {
+    opt_label: &'static str,
+    n_layers: usize,
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    d_ffn: usize,
+    total_params: usize,
+    mem: TransformerMemoryStats,
+    bottleneck: &'static str,
+}
+
+#[derive(Debug, Default)]
+struct HighCapReport {
+    roofline_rows: Vec<HighCapRooflineRow>,
+    opt_134m_rows: Vec<HighCapOpt134MRow>,
+    capacity_rows: Vec<HighCapCapacityRow>,
+    projection_rows: Vec<HighCapProjectionRow>,
+}
+
+fn kernel_jit_summary(
+    arch: TargetArch,
+    stats: &JitStats,
+    occ: Option<OccupancyInfo>,
+) -> (u32, u32, u32, f64) {
+    let regs = stats.registers.unwrap_or(0);
+    let spills = stats.spill_stores_bytes.unwrap_or(0) + stats.spill_loads_bytes.unwrap_or(0);
+    let stack = stats.stack_frame_bytes.unwrap_or(0);
+    let occ_pct = occ.map(|o| o.percent()).unwrap_or_else(|| {
+        compute_occupancy(
+            arch,
+            OPTIMIZER_THREADS,
+            regs,
+            stats.smem_bytes.unwrap_or(0),
+        )
+        .percent()
+    });
+    (regs, spills, stack, occ_pct)
+}
+
+fn time_opt_kernel_median<F>(
+    ctx: &DeviceContext,
+    warmup: u32,
+    iters: u32,
+    mut launch: F,
+) -> Result<(f64, f64), Box<dyn std::error::Error>>
+where
+    F: FnMut(u32) -> Result<(), Box<dyn std::error::Error>>,
+{
+    let stream = ctx.stream(StreamKind::Compute);
+    let warmup_n = warmup.max(1);
+    let iters_n = iters.max(1) as usize;
+    let mut events = Vec::with_capacity(iters_n + 1);
+    for _ in 0..=iters_n {
+        events.push(TimingEvent::new(ctx)?);
+    }
+
+    let mut step = 1u32;
+    for _ in 0..warmup_n {
+        launch(step)?;
+        step += 1;
+    }
+    stream.synchronize()?;
+
+    // Timed window: ZERO per-iteration host synchronization!
+    let wall_start = Instant::now();
+    events[0].record(stream)?;
+    for ev in &events[1..] {
+        launch(step)?;
+        ev.record(stream)?;
+        step += 1;
+    }
+    events[iters_n].synchronize()?;
+    let wall_ms = wall_start.elapsed().as_secs_f64() * 1e3 / (iters_n as f64);
+
+    let mut samples = Vec::with_capacity(iters_n);
+    for i in 0..iters_n {
+        samples.push(f64::from(TimingEvent::elapsed_ms(
+            &events[i],
+            &events[i + 1],
+        )?));
+    }
+    Ok((median_ms(&mut samples), wall_ms))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_highcap_cfg(
+    n_layers: usize,
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_ffn: usize,
+    kind: OptimizerKind,
+    arch: TargetArch,
+) -> Transformer4BitConfig {
+    Transformer4BitConfig {
+        vocab_size: 32_000,
+        n_layers,
+        d_model,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        d_ffn,
+        q4_group_size: 128,
+        batch_size: 1,
+        seq_len: 512,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-5,
+        checkpoint_layers: true,
+        remat_policy: Some(RematPolicy::Full),
+        streaming_optimizer: true,
+        f16_gate_up: true,
+        f16_residual: true,
+        optimizer_kind: kind,
+        q4_embeddings: true,
+        tie_embeddings: true,
+        max_host_ram_bytes: None,
+        lm_head_chunk_tokens: 512,
+        num_slots: 1,
+        arch,
+    }
+}
+
+/// Finds the largest `n_layers` in `1..=target_max_layers` whose pure-CPU
+/// [`plan_transformer_memory`] fits strictly within `vram_budget` and `ram_budget`.
+#[allow(clippy::too_many_arguments)]
+fn pick_max_layers(
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_ffn: usize,
+    kind: OptimizerKind,
+    target_max_layers: usize,
+    vram_budget: usize,
+    ram_budget: usize,
+    arch: TargetArch,
+) -> Result<Option<(Transformer4BitConfig, TransformerMemoryStats)>, Box<dyn std::error::Error>> {
+    for n_layers in (1..=target_max_layers).rev() {
+        let cfg = make_highcap_cfg(
+            n_layers, d_model, n_heads, n_kv_heads, head_dim, d_ffn, kind, arch,
+        );
+        let mem = plan_transformer_memory(&cfg)?;
+        let host_ok = mem.total_host_bytes == 0 || mem.total_host_bytes < ram_budget;
+        if mem.vram.total_vram_bytes < vram_budget && host_ok {
+            return Ok(Some((cfg, mem)));
+        }
+    }
+    Ok(None)
+}
+
+fn audit_engine_jit(
+    engine: &Transformer4BitEngine,
+    arch: TargetArch,
+    label: &str,
+) -> Result<(u32, f64, u32, u32), Box<dyn std::error::Error>> {
+    let mut max_regs = 0u32;
+    let mut min_occ_pct = 100.0f64;
+    let mut total_spills = 0u32;
+    let mut max_stack = 0u32;
+    for ks in engine.jit_kernel_stats() {
+        let (regs, spills, stack, _smem, occ) = summarize_jit_for_arch(
+            arch,
+            &ks.jit_stats,
+            ks.threads_per_block,
+            ks.smem_bytes,
+        );
+        max_regs = max_regs.max(regs);
+        min_occ_pct = min_occ_pct.min(occ);
+        total_spills += spills;
+        max_stack = max_stack.max(stack);
+    }
+    if total_spills != 0 || max_stack != 0 {
+        return Err(format!(
+            "{label}: non-zero spills={total_spills} or stack={max_stack}"
+        )
+        .into());
+    }
+    Ok((max_regs, min_occ_pct, total_spills, max_stack))
+}
+
+fn run_highcap_bench(
+    ctx: &DeviceContext,
+    arch: TargetArch,
+    cli: &CliArgs,
+    report: &mut HighCapReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stream = ctx.stream(StreamKind::Compute);
+    let start_ev = TimingEvent::new(ctx)?;
+    let end_ev = TimingEvent::new(ctx)?;
+    let mib = 1024.0 * 1024.0;
+
+    let f_lc = cli.filter.to_ascii_lowercase();
+    let run_all_hc = f_lc == "all" || f_lc == "highcap" || f_lc.contains("highcap");
+    let run_sec_a = run_all_hc || f_lc.contains("opt_roofline");
+    let run_sec_b = run_all_hc || f_lc.contains("opt_134m");
+    let run_sec_c = run_all_hc || f_lc.contains("capacity");
+
+    // ------------------------------------------------------------------------
+    // Sub-section A: Quantized & Adafactor Kernel Roofline (N = 16,777,216)
+    // ------------------------------------------------------------------------
+    if run_sec_a {
+        const OPT_NUMEL: usize = 16_777_216;
+        const ADA_ROWS: u32 = 4096;
+        const ADA_COLS: u32 = 4096;
+        let f32_bytes = OPT_NUMEL * 4;
+        let q8_layout = quant8_layout(OPT_NUMEL);
+        let q4_state_layout = quant4_layout(OPT_NUMEL);
+        let ada_2d = adafactor_2d_layout(ADA_ROWS as usize, ADA_COLS as usize);
+        let ada_scratch_bytes = adafactor_scratch_bytes(ADA_ROWS as usize, ADA_COLS as usize);
+
+        let host_w = fill_f32_ramp_bytes(OPT_NUMEL, 0.5, 0.0);
+        let host_g = fill_f32_ramp_bytes(OPT_NUMEL, 0.05, 0.0);
+        let host_m = fill_f32_ramp_bytes(OPT_NUMEL, 0.01, 0.0);
+        let host_v = fill_f32_bytes(OPT_NUMEL, 1e-4);
+        let host_q4_g32 = fill_q4_bytes(OPT_NUMEL, 32);
+        let host_q4_g128 = fill_q4_bytes(OPT_NUMEL, 128);
+
+        let make_opt = |step: u32| AdamWParams {
+            step,
+            rng_seed: step.wrapping_mul(0x9E37_79B9),
+            ..Default::default()
+        };
+
+        // Single upfront 288 MiB arena (max working set is 4 * 64 MiB = 256 MiB);
+        // dropped before Sub-section B allocates Transformer4BitEngine!
+        let mut arena = VramArena::new(ctx, 288 * 1024 * 1024)?;
+
+        let mut push_row = |name: String,
+                            eff_bytes: usize,
+                            gpu_med_ms: f64,
+                            wall_ms: f64,
+                            regs: u32,
+                            spills: u32,
+                            stack: u32,
+                            occ_pct: f64|
+         -> Result<(), Box<dyn std::error::Error>> {
+            if spills != 0 || stack != 0 {
+                return Err(
+                    format!("{name} has non-zero spills={spills} stack={stack}").into()
+                );
+            }
+            let gbps = (eff_bytes as f64) / (gpu_med_ms * 1e-3) / 1e9;
+            report.roofline_rows.push(HighCapRooflineRow {
+                name,
+                numel: OPT_NUMEL,
+                eff_bytes,
+                gpu_med_ms,
+                wall_ms,
+                gbps,
+                pct_p2_stream: (gbps / GTX1080_P2_STREAM_GBPS) * 100.0,
+                pct_p0_stream: (gbps / GTX1080_P0_STREAM_GBPS) * 100.0,
+                regs,
+                occ_pct,
+                spills,
+                stack,
+            });
+            Ok(())
+        };
+
+        // A1. AdamWF32: w(8B) + grad(4B) + m(8B) + v(8B) = 28 B/param
+        {
+            let k = AdamWF32Kernel::compile(ctx, arch)?;
+            let (regs, spills, stack, occ_pct) =
+                kernel_jit_summary(arch, k.jit_stats(), k.occupancy());
+            arena.reset();
+            let w_dev = arena.alloc_aligned(f32_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let m_dev = arena.alloc_aligned(f32_bytes)?;
+            let v_dev = arena.alloc_aligned(f32_bytes)?;
+            unsafe {
+                arena.copy_htod_async(w_dev, &host_w, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+                arena.copy_htod_async(m_dev, &host_m, stream)?;
+                arena.copy_htod_async(v_dev, &host_v, stream)?;
+            }
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let args = AdamWF32LaunchArgs {
+                    w: w_dev,
+                    grad: g_dev,
+                    m: m_dev,
+                    v: v_dev,
+                    numel: OPT_NUMEL as u32,
+                    params: make_opt(step),
+                };
+                k.launch(&arena, stream, &args)?;
+                Ok(())
+            })?;
+            push_row(
+                "AdamWF32".to_string(),
+                28 * OPT_NUMEL,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+
+        // A2. AdamWQ4_g32 & AdamWQ4_g128: w_q4 R+W + grad(4B) + m(8B) + v(8B)
+        for &(gs, host_q4) in &[(32usize, &host_q4_g32), (128usize, &host_q4_g128)] {
+            let k = AdamWQ4StochasticKernel::compile(
+                ctx,
+                AdamWQ4Config {
+                    group_size: gs,
+                    arch,
+                },
+            )?;
+            let (regs, spills, stack, occ_pct) =
+                kernel_jit_summary(arch, k.jit_stats(), k.occupancy());
+            let w_layout = q4_layout(OPT_NUMEL, gs)?;
+
+            arena.reset();
+            let wq4_dev = arena.alloc_aligned(w_layout.total_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let m_dev = arena.alloc_aligned(f32_bytes)?;
+            let v_dev = arena.alloc_aligned(f32_bytes)?;
+            unsafe {
+                arena.copy_htod_async(wq4_dev, host_q4, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+                arena.copy_htod_async(m_dev, &host_m, stream)?;
+                arena.copy_htod_async(v_dev, &host_v, stream)?;
+            }
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let args = AdamWQ4LaunchArgs {
+                    w_q4: wq4_dev,
+                    grad: g_dev,
+                    m: m_dev,
+                    v: v_dev,
+                    numel: OPT_NUMEL as u32,
+                    params: make_opt(step),
+                };
+                k.launch(&arena, stream, &args)?;
+                Ok(())
+            })?;
+            let eff_bytes = 2 * w_layout.total_bytes + 20 * OPT_NUMEL;
+            push_row(
+                format!("AdamWQ4_g{gs}"),
+                eff_bytes,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+
+        // A3. AdamW8BitF32: w(8B) + grad(4B) + m_q8 R+W + v_q8 R+W (~16.0625 B/param)
+        {
+            let k = AdamW8BitF32Kernel::compile(ctx, arch)?;
+            let (regs, spills, stack, occ_pct) =
+                kernel_jit_summary(arch, k.jit_stats(), k.occupancy());
+            arena.reset();
+            let w_dev = arena.alloc_aligned(f32_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let mq_dev = arena.alloc_aligned(q8_layout.total_bytes)?;
+            let vq_dev = arena.alloc_aligned(q8_layout.total_bytes)?;
+            unsafe {
+                arena.copy_htod_async(w_dev, &host_w, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+            }
+            arena.memset_zero_async(mq_dev, stream)?;
+            arena.memset_zero_async(vq_dev, stream)?;
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let args = AdamWQuantF32LaunchArgs::full(
+                    w_dev,
+                    g_dev,
+                    mq_dev,
+                    vq_dev,
+                    OPT_NUMEL as u32,
+                    make_opt(step),
+                );
+                k.launch(&arena, stream, &args)?;
+                Ok(())
+            })?;
+            let eff_bytes = 12 * OPT_NUMEL + 4 * q8_layout.total_bytes;
+            push_row(
+                "AdamW8BitF32".to_string(),
+                eff_bytes,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+
+        // A4. AdamW8BitQ4_g32 & AdamW8BitQ4_g128: w_q4 R+W + grad(4B) + m_q8 R+W + v_q8 R+W
+        for &(gs, host_q4) in &[(32usize, &host_q4_g32), (128usize, &host_q4_g128)] {
+            let k = AdamW8BitQ4Kernel::compile(
+                ctx,
+                AdamWQ4Config {
+                    group_size: gs,
+                    arch,
+                },
+            )?;
+            let (regs, spills, stack, occ_pct) =
+                kernel_jit_summary(arch, k.jit_stats(), k.occupancy());
+            let w_layout = q4_layout(OPT_NUMEL, gs)?;
+
+            arena.reset();
+            let wq4_dev = arena.alloc_aligned(w_layout.total_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let mq_dev = arena.alloc_aligned(q8_layout.total_bytes)?;
+            let vq_dev = arena.alloc_aligned(q8_layout.total_bytes)?;
+            unsafe {
+                arena.copy_htod_async(wq4_dev, host_q4, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+            }
+            arena.memset_zero_async(mq_dev, stream)?;
+            arena.memset_zero_async(vq_dev, stream)?;
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let args = AdamWQuantQ4LaunchArgs::full(
+                    wq4_dev,
+                    g_dev,
+                    mq_dev,
+                    vq_dev,
+                    OPT_NUMEL as u32,
+                    make_opt(step),
+                );
+                k.launch(&arena, stream, &args)?;
+                Ok(())
+            })?;
+            let eff_bytes = 2 * w_layout.total_bytes + 4 * OPT_NUMEL + 4 * q8_layout.total_bytes;
+            push_row(
+                format!("AdamW8BitQ4_g{gs}"),
+                eff_bytes,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+
+        // A5. AdamW4BitF32: w(8B) + grad(4B) + m_q4 R+W + v_q4 R+W
+        {
+            let k = AdamW4BitF32Kernel::compile(ctx, arch)?;
+            let (regs, spills, stack, occ_pct) =
+                kernel_jit_summary(arch, k.jit_stats(), k.occupancy());
+            arena.reset();
+            let w_dev = arena.alloc_aligned(f32_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let mq_dev = arena.alloc_aligned(q4_state_layout.total_bytes)?;
+            let vq_dev = arena.alloc_aligned(q4_state_layout.total_bytes)?;
+            unsafe {
+                arena.copy_htod_async(w_dev, &host_w, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+            }
+            arena.memset_zero_async(mq_dev, stream)?;
+            arena.memset_zero_async(vq_dev, stream)?;
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let args = AdamWQuantF32LaunchArgs::full(
+                    w_dev,
+                    g_dev,
+                    mq_dev,
+                    vq_dev,
+                    OPT_NUMEL as u32,
+                    make_opt(step),
+                );
+                k.launch(&arena, stream, &args)?;
+                Ok(())
+            })?;
+            let eff_bytes = 12 * OPT_NUMEL + 4 * q4_state_layout.total_bytes;
+            push_row(
+                "AdamW4BitF32".to_string(),
+                eff_bytes,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+
+        // A6. AdamW4BitQ4_g32 & AdamW4BitQ4_g128: w_q4 R+W + grad(4B) + m_q4 R+W + v_q4 R+W
+        for &(gs, host_q4) in &[(32usize, &host_q4_g32), (128usize, &host_q4_g128)] {
+            let k = AdamW4BitQ4Kernel::compile(
+                ctx,
+                AdamWQ4Config {
+                    group_size: gs,
+                    arch,
+                },
+            )?;
+            let (regs, spills, stack, occ_pct) =
+                kernel_jit_summary(arch, k.jit_stats(), k.occupancy());
+            let w_layout = q4_layout(OPT_NUMEL, gs)?;
+
+            arena.reset();
+            let wq4_dev = arena.alloc_aligned(w_layout.total_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let mq_dev = arena.alloc_aligned(q4_state_layout.total_bytes)?;
+            let vq_dev = arena.alloc_aligned(q4_state_layout.total_bytes)?;
+            unsafe {
+                arena.copy_htod_async(wq4_dev, host_q4, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+            }
+            arena.memset_zero_async(mq_dev, stream)?;
+            arena.memset_zero_async(vq_dev, stream)?;
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let args = AdamWQuantQ4LaunchArgs::full(
+                    wq4_dev,
+                    g_dev,
+                    mq_dev,
+                    vq_dev,
+                    OPT_NUMEL as u32,
+                    make_opt(step),
+                );
+                k.launch(&arena, stream, &args)?;
+                Ok(())
+            })?;
+            let eff_bytes =
+                2 * w_layout.total_bytes + 4 * OPT_NUMEL + 4 * q4_state_layout.total_bytes;
+            push_row(
+                format!("AdamW4BitQ4_g{gs}"),
+                eff_bytes,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+
+        // A7. Adafactor2DF32 (4096 x 4096): Factors2D + Update timed together
+        //     grad(8B: read in reduce + read in update) + w(8B R+W) = 16 B/param
+        let factors_k = AdafactorFactors2DKernel::compile(ctx, arch)?;
+        let (f_red_r, f_red_sp, f_red_stk, f_red_occ) = kernel_jit_summary(
+            arch,
+            factors_k.reduce_jit_stats(),
+            factors_k.reduce_occupancy(),
+        );
+        let (f_fin_r, f_fin_sp, f_fin_stk, f_fin_occ) = kernel_jit_summary(
+            arch,
+            factors_k.finalize_jit_stats(),
+            factors_k.finalize_occupancy(),
+        );
+
+        {
+            let upd_k = AdafactorF32MatrixKernel::compile(ctx, arch)?;
+            let (u_r, u_sp, u_stk, u_occ) =
+                kernel_jit_summary(arch, upd_k.jit_stats(), upd_k.occupancy());
+            let regs = f_red_r.max(f_fin_r).max(u_r);
+            let spills = f_red_sp + f_fin_sp + u_sp;
+            let stack = f_red_stk + f_fin_stk + u_stk;
+            let occ_pct = f_red_occ.min(f_fin_occ).min(u_occ);
+
+            arena.reset();
+            let w_dev = arena.alloc_aligned(f32_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let vr_dev = arena.alloc_aligned(ada_2d.vr_bytes)?;
+            let vc_dev = arena.alloc_aligned(ada_2d.vc_bytes)?;
+            let scratch_dev = arena.alloc_aligned(ada_scratch_bytes)?;
+            let mean_vr_dev = AdafactorFactors2DKernel::mean_vr_slice(
+                scratch_dev,
+                ADA_ROWS as usize,
+                ADA_COLS as usize,
+            )?;
+            unsafe {
+                arena.copy_htod_async(w_dev, &host_w, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+            }
+            arena.memset_zero_async(vr_dev, stream)?;
+            arena.memset_zero_async(vc_dev, stream)?;
+            arena.memset_zero_async(scratch_dev, stream)?;
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let params = make_opt(step);
+                factors_k.launch(
+                    &arena,
+                    stream,
+                    &AdafactorFactors2DLaunchArgs {
+                        grad: g_dev,
+                        v_r: vr_dev,
+                        v_c: vc_dev,
+                        scratch: scratch_dev,
+                        rows: ADA_ROWS,
+                        cols: ADA_COLS,
+                        params,
+                    },
+                )?;
+                upd_k.launch(
+                    &arena,
+                    stream,
+                    &Adafactor2DF32LaunchArgs {
+                        w: w_dev,
+                        grad: g_dev,
+                        v_r: vr_dev,
+                        v_c: vc_dev,
+                        mean_vr: mean_vr_dev,
+                        rows: ADA_ROWS,
+                        cols: ADA_COLS,
+                        params,
+                    },
+                )?;
+                Ok(())
+            })?;
+            let eff_bytes = 16 * OPT_NUMEL;
+            push_row(
+                "Adafactor2DF32".to_string(),
+                eff_bytes,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+
+        // A8. Adafactor2DQ4_g32 & Adafactor2DQ4_g128: Factors2D + Update timed together
+        //     grad(8B: read in reduce + read in update) + w_q4 R+W
+        for &(gs, host_q4) in &[(32usize, &host_q4_g32), (128usize, &host_q4_g128)] {
+            let upd_k = AdafactorQ4Kernel::compile(
+                ctx,
+                AdamWQ4Config {
+                    group_size: gs,
+                    arch,
+                },
+            )?;
+            let (u_r, u_sp, u_stk, u_occ) =
+                kernel_jit_summary(arch, upd_k.jit_stats(), upd_k.occupancy());
+            let regs = f_red_r.max(f_fin_r).max(u_r);
+            let spills = f_red_sp + f_fin_sp + u_sp;
+            let stack = f_red_stk + f_fin_stk + u_stk;
+            let occ_pct = f_red_occ.min(f_fin_occ).min(u_occ);
+            let w_layout = q4_layout(OPT_NUMEL, gs)?;
+
+            arena.reset();
+            let wq4_dev = arena.alloc_aligned(w_layout.total_bytes)?;
+            let g_dev = arena.alloc_aligned(f32_bytes)?;
+            let vr_dev = arena.alloc_aligned(ada_2d.vr_bytes)?;
+            let vc_dev = arena.alloc_aligned(ada_2d.vc_bytes)?;
+            let scratch_dev = arena.alloc_aligned(ada_scratch_bytes)?;
+            let mean_vr_dev = AdafactorFactors2DKernel::mean_vr_slice(
+                scratch_dev,
+                ADA_ROWS as usize,
+                ADA_COLS as usize,
+            )?;
+            unsafe {
+                arena.copy_htod_async(wq4_dev, host_q4, stream)?;
+                arena.copy_htod_async(g_dev, &host_g, stream)?;
+            }
+            arena.memset_zero_async(vr_dev, stream)?;
+            arena.memset_zero_async(vc_dev, stream)?;
+            arena.memset_zero_async(scratch_dev, stream)?;
+            stream.synchronize()?;
+
+            let (gpu_ms, wall_ms) = time_opt_kernel_median(ctx, cli.warmup, cli.iters, |step| {
+                let params = make_opt(step);
+                factors_k.launch(
+                    &arena,
+                    stream,
+                    &AdafactorFactors2DLaunchArgs {
+                        grad: g_dev,
+                        v_r: vr_dev,
+                        v_c: vc_dev,
+                        scratch: scratch_dev,
+                        rows: ADA_ROWS,
+                        cols: ADA_COLS,
+                        params,
+                    },
+                )?;
+                upd_k.launch(
+                    &arena,
+                    stream,
+                    &Adafactor2DQ4LaunchArgs {
+                        w_q4: wq4_dev,
+                        grad: g_dev,
+                        v_r: vr_dev,
+                        v_c: vc_dev,
+                        mean_vr: mean_vr_dev,
+                        rows: ADA_ROWS,
+                        cols: ADA_COLS,
+                        params,
+                    },
+                )?;
+                Ok(())
+            })?;
+            let eff_bytes = 8 * OPT_NUMEL + 2 * w_layout.total_bytes;
+            push_row(
+                format!("Adafactor2DQ4_g{gs}"),
+                eff_bytes,
+                gpu_ms,
+                wall_ms,
+                regs,
+                spills,
+                stack,
+                occ_pct,
+            )?;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Sub-section B: 134.1M Optimizer Comparison (all 6 OptimizerKinds)
+    // ------------------------------------------------------------------------
+    if run_sec_b {
+        const ALL_OPT_KINDS: [OptimizerKind; 6] = [
+            OptimizerKind::AdamWFp32,
+            OptimizerKind::AdamW8Bit,
+            OptimizerKind::AdamW4Bit,
+            OptimizerKind::Adafactor,
+            OptimizerKind::AdamW8BitCpuOffload,
+            OptimizerKind::AdamW4BitCpuOffload,
+        ];
+        const LOSS_STEPS: u32 = 20;
+        const WARMUP_STEPS: u32 = 2;
+        const TIMED_STEPS: usize = 5;
+
+        let base_cfg = Transformer4BitConfig::preset_100m_with_policy(4, 512, RematPolicy::Full, arch)
+            .with_streaming_optimizer(true);
+        let (tokens, targets) = make_synthetic_next_token_batch(
+            base_cfg.batch_size,
+            base_cfg.seq_len,
+            base_cfg.vocab_size,
+        );
+        let make_opt = |step: u32| AdamWParams {
+            lr: 1e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+            step,
+            grad_scale: 1.0,
+            rng_seed: step.wrapping_mul(0x9E37_79B9),
+        };
+
+        for opt_kind in ALL_OPT_KINDS {
+            let cfg = base_cfg.with_optimizer_kind(opt_kind);
+            let label = opt_kind.label();
+            let planned = plan_transformer_memory(&cfg)?;
+
+            ctx.sync_all()?;
+            let (free_before, _) = ctx.mem_info()?;
+            let mut engine = Transformer4BitEngine::new(ctx, cfg)?;
+            let (free_after, _) = ctx.mem_info()?;
+            let live_vram_delta_bytes = free_before.saturating_sub(free_after);
+            let mem = engine.memory_stats();
+            if mem != planned {
+                return Err(format!(
+                    "opt_134m/{label}: planned memory_stats ({planned:?}) != live ({mem:?})"
+                )
+                .into());
+            }
+
+            let (max_regs, min_occ_pct, total_spills, max_stack) =
+                audit_engine_jit(&engine, arch, label)?;
+
+            // 1. 20-step synthetic next-token loss curve from fresh initialization
+            let mut loss_curve = Vec::with_capacity(LOSS_STEPS as usize);
+            let mut step_num = 1u32;
+            for _ in 0..LOSS_STEPS {
+                let loss = engine.train_step(ctx, &tokens, &targets, make_opt(step_num))?;
+                if !loss.is_finite() {
+                    return Err(format!(
+                        "opt_134m/{label}: non-finite loss {loss} at step {step_num}"
+                    )
+                    .into());
+                }
+                loss_curve.push((step_num, loss));
+                step_num += 1;
+            }
+
+            // 2. Warmup 2 steps
+            for _ in 0..WARMUP_STEPS {
+                let loss = engine.train_step(ctx, &tokens, &targets, make_opt(step_num))?;
+                if !loss.is_finite() {
+                    return Err(format!(
+                        "opt_134m/{label}: non-finite warmup loss {loss} at step {step_num}"
+                    )
+                    .into());
+                }
+                step_num += 1;
+            }
+            ctx.sync_all()?;
+
+            // 3. Median of 5 timed steps (both GPU TimingEvent ms and wall-clock ms)
+            let mut gpu_samples = Vec::with_capacity(TIMED_STEPS);
+            let mut wall_samples = Vec::with_capacity(TIMED_STEPS);
+            for _ in 0..TIMED_STEPS {
+                let wall_start = Instant::now();
+                start_ev.record(stream)?;
+                let loss = engine.train_step(ctx, &tokens, &targets, make_opt(step_num))?;
+                end_ev.record(stream)?;
+                end_ev.synchronize()?;
+                let wall_ms = wall_start.elapsed().as_secs_f64() * 1e3;
+                let gpu_ms = f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?);
+                if !loss.is_finite() {
+                    return Err(format!(
+                        "opt_134m/{label}: non-finite timed loss {loss} at step {step_num}"
+                    )
+                    .into());
+                }
+                gpu_samples.push(gpu_ms);
+                wall_samples.push(wall_ms);
+                step_num += 1;
+            }
+
+            let gpu_med_ms = median_ms(&mut gpu_samples);
+            let wall_med_ms = median_ms(&mut wall_samples);
+            let tok_per_sec = (cfg.num_tokens() as f64) / (wall_med_ms * 1e-3);
+            let vm_hwm_bytes = process_vm_hwm_bytes().unwrap_or(0);
+
+            report.opt_134m_rows.push(HighCapOpt134MRow {
+                opt_label: label,
+                tokens: cfg.num_tokens(),
+                gpu_med_ms,
+                wall_med_ms,
+                tok_per_sec,
+                mem,
+                live_vram_delta_bytes,
+                vm_hwm_bytes,
+                max_regs,
+                min_occ_pct,
+                total_spills,
+                max_stack,
+                loss_curve,
+            });
+
+            ctx.sync_all()?;
+            drop(engine);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Sub-section C: Live Upper-Bound Capacity Proofs + Headless Projections
+    // ------------------------------------------------------------------------
+    if run_sec_c {
+        struct CapTarget {
+            label: &'static str,
+            kind: OptimizerKind,
+            d_model: usize,
+            n_heads: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            d_ffn: usize,
+            target_max_layers: usize,
+        }
+
+        const LIVE_TARGETS: [CapTarget; 5] = [
+            CapTarget {
+                label: "cap_2.5B_8bit_vram",
+                kind: OptimizerKind::AdamW8Bit,
+                d_model: 2560,
+                n_heads: 20,
+                n_kv_heads: 4,
+                head_dim: 128,
+                d_ffn: 6912,
+                target_max_layers: 36,
+            },
+            CapTarget {
+                label: "cap_4.0B_4bit_vram",
+                kind: OptimizerKind::AdamW4Bit,
+                d_model: 3072,
+                n_heads: 24,
+                n_kv_heads: 8,
+                head_dim: 128,
+                d_ffn: 8192,
+                target_max_layers: 40,
+            },
+            CapTarget {
+                label: "cap_5.0B_8bit_offload",
+                kind: OptimizerKind::AdamW8BitCpuOffload,
+                d_model: 4096,
+                n_heads: 32,
+                n_kv_heads: 8,
+                head_dim: 128,
+                d_ffn: 11008,
+                target_max_layers: 28,
+            },
+            CapTarget {
+                label: "cap_10B_adafactor",
+                kind: OptimizerKind::Adafactor,
+                d_model: 4096,
+                n_heads: 32,
+                n_kv_heads: 8,
+                head_dim: 128,
+                d_ffn: 11008,
+                target_max_layers: 56,
+            },
+            CapTarget {
+                label: "cap_10B_4bit_offload",
+                kind: OptimizerKind::AdamW4BitCpuOffload,
+                d_model: 4096,
+                n_heads: 32,
+                n_kv_heads: 8,
+                head_dim: 128,
+                d_ffn: 11008,
+                target_max_layers: 54,
+            },
+        ];
+
+        let (tokens, targets) = make_synthetic_next_token_batch(1, 512, 32_000);
+        let make_opt = |step: u32| AdamWParams {
+            lr: 1e-4,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+            step,
+            grad_scale: 1.0,
+            rng_seed: step.wrapping_mul(0x9E37_79B9),
+        };
+
+        for t in &LIVE_TARGETS {
+            // Mandatory Desktop Safety Guard before every large allocation
+            ctx.sync_all()?;
+            let (free_vram, total_vram) = ctx.mem_info()?;
+            let avail_ram = host_mem_available_bytes().unwrap_or(0);
+            let vram_budget = free_vram.saturating_sub(HIGHCAP_VRAM_HEADROOM_BYTES);
+            let ram_budget = avail_ram.saturating_sub(HIGHCAP_RAM_HEADROOM_BYTES);
+
+            let picked = pick_max_layers(
+                t.d_model,
+                t.n_heads,
+                t.n_kv_heads,
+                t.head_dim,
+                t.d_ffn,
+                t.kind,
+                t.target_max_layers,
+                vram_budget,
+                ram_budget,
+                arch,
+            )?;
+
+            let Some((mut cfg, planned_mem)) = picked else {
+                let min_cfg = make_highcap_cfg(
+                    1,
+                    t.d_model,
+                    t.n_heads,
+                    t.n_kv_heads,
+                    t.head_dim,
+                    t.d_ffn,
+                    t.kind,
+                    arch,
+                );
+                let min_mem = plan_transformer_memory(&min_cfg)?;
+                let reason = format!(
+                    "SKIPPED (1L needs {:.1} MiB VRAM / {:.1} MiB host vs safe budgets {:.1} MiB VRAM / {:.1} MiB host; live free={:.1} MiB VRAM, avail={:.1} MiB RAM)",
+                    min_mem.vram.total_vram_bytes as f64 / mib,
+                    min_mem.total_host_bytes as f64 / mib,
+                    vram_budget as f64 / mib,
+                    ram_budget as f64 / mib,
+                    free_vram as f64 / mib,
+                    avail_ram as f64 / mib,
+                );
+                eprintln!("[highcap/capacity] {}: {reason}", t.label);
+                report.capacity_rows.push(HighCapCapacityRow {
+                    label: t.label.to_string(),
+                    opt_label: t.kind.label(),
+                    target_max_layers: t.target_max_layers,
+                    chosen_layers: 0,
+                    d_model: t.d_model,
+                    n_heads: t.n_heads,
+                    n_kv_heads: t.n_kv_heads,
+                    head_dim: t.head_dim,
+                    d_ffn: t.d_ffn,
+                    total_params: 0,
+                    free_vram_before_bytes: free_vram,
+                    total_vram_bytes: total_vram,
+                    avail_ram_before_bytes: avail_ram,
+                    mem: min_mem,
+                    live_vram_delta_bytes: 0,
+                    vm_hwm_bytes: process_vm_hwm_bytes().unwrap_or(0),
+                    last_loss: f32::NAN,
+                    gpu_step_ms: 0.0,
+                    wall_step_ms: 0.0,
+                    tok_per_sec: 0.0,
+                    achieved_tf: 0.0,
+                    max_regs: 0,
+                    min_occ_pct: 0.0,
+                    total_spills: 0,
+                    max_stack: 0,
+                    pcie: None,
+                    skip_reason: Some(reason),
+                });
+                continue;
+            };
+
+            if cfg.optimizer_kind.is_cpu_offloaded() {
+                cfg = cfg.with_max_host_ram_bytes(Some(ram_budget));
+            }
+            let (total_params, _, _) = cfg.param_count();
+
+            let (free_before, _) = ctx.mem_info()?;
+            let mut engine = Transformer4BitEngine::new(ctx, cfg)?;
+            let (free_after, _) = ctx.mem_info()?;
+            let live_vram_delta_bytes = free_before.saturating_sub(free_after);
+            let mem = engine.memory_stats();
+            if mem != planned_mem {
+                return Err(format!(
+                    "capacity/{}: planned memory_stats ({planned_mem:?}) != live ({mem:?})",
+                    t.label
+                )
+                .into());
+            }
+
+            let (max_regs, min_occ_pct, total_spills, max_stack) =
+                audit_engine_jit(&engine, arch, t.label)?;
+
+            // 1 warmup step
+            let warmup_loss = engine.train_step(ctx, &tokens, &targets, make_opt(1))?;
+            if !warmup_loss.is_finite() {
+                return Err(
+                    format!("capacity/{}: non-finite warmup loss {warmup_loss}", t.label).into(),
+                );
+            }
+            ctx.sync_all()?;
+
+            // 2 timed train_step() iterations
+            let mut gpu_samples = Vec::with_capacity(2);
+            let mut wall_samples = Vec::with_capacity(2);
+            let mut last_loss = warmup_loss;
+            for step_num in 2..=3u32 {
+                let wall_start = Instant::now();
+                start_ev.record(stream)?;
+                let loss = engine.train_step(ctx, &tokens, &targets, make_opt(step_num))?;
+                end_ev.record(stream)?;
+                end_ev.synchronize()?;
+                let wall_ms = wall_start.elapsed().as_secs_f64() * 1e3;
+                let gpu_ms = f64::from(TimingEvent::elapsed_ms(&start_ev, &end_ev)?);
+                if !loss.is_finite() {
+                    return Err(format!(
+                        "capacity/{}: non-finite loss {loss} at step {step_num}",
+                        t.label
+                    )
+                    .into());
+                }
+                last_loss = loss;
+                gpu_samples.push(gpu_ms);
+                wall_samples.push(wall_ms);
+            }
+
+            let gpu_step_ms = median_ms(&mut gpu_samples);
+            let wall_step_ms = median_ms(&mut wall_samples);
+            let tok_per_sec = (cfg.num_tokens() as f64) / (wall_step_ms * 1e-3);
+            let achieved_tf = (cfg.estimated_flops_per_step() / 1e12) / (wall_step_ms * 1e-3);
+
+            // For CPU-offloaded configs, run 1 profiled step to measure exact optimizer_ms
+            // and compute PCIe hiding ratio vs analytical unoverlapped PCIe time (2*host_opt / 12 GB/s).
+            let pcie = if cfg.optimizer_kind.is_cpu_offloaded() && mem.host_opt_bytes > 0 {
+                let prof = engine.train_step_profiled(ctx, &tokens, &targets, make_opt(4))?;
+                if !prof.loss.is_finite() {
+                    return Err(format!(
+                        "capacity/{}: non-finite profiled loss {}",
+                        t.label, prof.loss
+                    )
+                    .into());
+                }
+                last_loss = prof.loss;
+                let optimizer_ms = f64::from(prof.optimizer_ms);
+                let extra_flush_ms = (wall_step_ms - gpu_step_ms).max(0.0);
+                let unoverlapped_pcie_ms =
+                    (2.0 * (mem.host_opt_bytes as f64) / PCIE_GEN3_X16_BPS) * 1e3;
+                let exposed_opt_ms = optimizer_ms + extra_flush_ms;
+                let opt_pct_of_step = if gpu_step_ms > 0.0 {
+                    (optimizer_ms / gpu_step_ms) * 100.0
+                } else {
+                    0.0
+                };
+                let hiding_pct = if unoverlapped_pcie_ms > 0.0 {
+                    ((1.0 - exposed_opt_ms / unoverlapped_pcie_ms).clamp(0.0, 1.0)) * 100.0
+                } else {
+                    0.0
+                };
+                Some(HighCapPcieStats {
+                    optimizer_ms,
+                    extra_flush_ms,
+                    unoverlapped_pcie_ms,
+                    opt_pct_of_step,
+                    hiding_pct,
+                })
+            } else {
+                None
+            };
+
+            let vm_hwm_bytes = process_vm_hwm_bytes().unwrap_or(0);
+
+            report.capacity_rows.push(HighCapCapacityRow {
+                label: t.label.to_string(),
+                opt_label: t.kind.label(),
+                target_max_layers: t.target_max_layers,
+                chosen_layers: cfg.n_layers,
+                d_model: cfg.d_model,
+                n_heads: cfg.n_heads,
+                n_kv_heads: cfg.n_kv_heads,
+                head_dim: cfg.head_dim,
+                d_ffn: cfg.d_ffn,
+                total_params,
+                free_vram_before_bytes: free_vram,
+                total_vram_bytes: total_vram,
+                avail_ram_before_bytes: avail_ram,
+                mem,
+                live_vram_delta_bytes,
+                vm_hwm_bytes,
+                last_loss,
+                gpu_step_ms,
+                wall_step_ms,
+                tok_per_sec,
+                achieved_tf,
+                max_regs,
+                min_occ_pct,
+                total_spills,
+                max_stack,
+                pcie,
+                skip_reason: None,
+            });
+
+            // Drop immediately so VRAM & host RAM are fully freed before the next capacity proof!
+            ctx.sync_all()?;
+            drop(engine);
+        }
+
+        // Pure-CPU Headless Projected Maximum Capacity Table (7.57 GiB VRAM - 400 MiB, 14.0 GiB RAM - 1.5 GiB)
+        let headless_vram_budget =
+            HEADLESS_VRAM_TOTAL_BYTES.saturating_sub(HEADLESS_VRAM_HEADROOM_BYTES);
+        let headless_ram_budget =
+            HEADLESS_RAM_TOTAL_BYTES.saturating_sub(HEADLESS_RAM_HEADROOM_BYTES);
+
+        const PROJECTION_SPECS: [(OptimizerKind, usize, usize, usize, usize, usize, usize); 6] = [
+            // (kind, d_model, n_heads, n_kv_heads, head_dim, d_ffn, max_layers_search)
+            (OptimizerKind::AdamWFp32, 2048, 16, 4, 128, 5504, 64),
+            (OptimizerKind::AdamW8Bit, 2560, 20, 4, 128, 6912, 80),
+            (OptimizerKind::AdamW4Bit, 3072, 24, 8, 128, 8192, 80),
+            (OptimizerKind::AdamW8BitCpuOffload, 4096, 32, 8, 128, 11008, 80),
+            (OptimizerKind::Adafactor, 4096, 32, 8, 128, 11008, 120),
+            (OptimizerKind::AdamW4BitCpuOffload, 4096, 32, 8, 128, 11008, 120),
+        ];
+
+        for &(kind, d, h, h_kv, hd, f, max_l) in &PROJECTION_SPECS {
+            if let Some((cfg, mem)) = pick_max_layers(
+                d,
+                h,
+                h_kv,
+                hd,
+                f,
+                kind,
+                max_l,
+                headless_vram_budget,
+                headless_ram_budget,
+                arch,
+            )? {
+                let (total_params, _, _) = cfg.param_count();
+                let next_cfg = make_highcap_cfg(cfg.n_layers + 1, d, h, h_kv, hd, f, kind, arch);
+                let next_mem = plan_transformer_memory(&next_cfg)?;
+                let bottleneck = match (
+                    next_mem.vram.total_vram_bytes >= headless_vram_budget,
+                    next_mem.total_host_bytes >= headless_ram_budget,
+                ) {
+                    (true, true) => "VRAM+RAM",
+                    (true, false) => "VRAM",
+                    (false, true) => "Host RAM",
+                    (false, false) => "MaxL",
+                };
+                report.projection_rows.push(HighCapProjectionRow {
+                    opt_label: kind.label(),
+                    n_layers: cfg.n_layers,
+                    d_model: d,
+                    n_heads: h,
+                    n_kv_heads: h_kv,
+                    d_ffn: f,
+                    total_params,
+                    mem,
+                    bottleneck,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn print_highcap_csv(report: &HighCapReport) {
+    let mib = 1024.0 * 1024.0;
+
+    if !report.roofline_rows.is_empty() {
+        println!(
+            "section,kernel,numel,eff_mb,gpu_med_ms,wall_ms,gbps,pct_p2_stream,pct_p0_stream,regs,occ_pct,spills_bytes,stack_bytes"
+        );
+        for r in &report.roofline_rows {
+            println!(
+                "opt_roofline,{},{},{:.2},{:.4},{:.4},{:.2},{:.1},{:.1},{},{:.1},{},{}",
+                r.name,
+                r.numel,
+                r.eff_bytes as f64 / mib,
+                r.gpu_med_ms,
+                r.wall_ms,
+                r.gbps,
+                r.pct_p2_stream,
+                r.pct_p0_stream,
+                r.regs,
+                r.occ_pct,
+                r.spills,
+                r.stack
+            );
+        }
+    }
+
+    if !report.opt_134m_rows.is_empty() {
+        println!(
+            "section,optimizer,tokens,gpu_med_ms,wall_med_ms,tok_per_sec,r1_w_mib,r1_opt_mib,r2_mib,r3_mib,total_vram_mib,host_opt_mib,host_stage_mib,live_vram_delta_mib,vm_hwm_mib,max_regs,min_occ_pct,spills_bytes,max_stack_bytes,loss_s1,loss_s20,loss_delta"
+        );
+        for r in &report.opt_134m_rows {
+            let s1 = r.loss_curve.first().map(|x| x.1).unwrap_or(f32::NAN);
+            let s20 = r.loss_curve.last().map(|x| x.1).unwrap_or(f32::NAN);
+            println!(
+                "opt_134m,{},{},{:.3},{:.3},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{:.1},{},{},{:.4},{:.4},{:+.4}",
+                r.opt_label,
+                r.tokens,
+                r.gpu_med_ms,
+                r.wall_med_ms,
+                r.tok_per_sec,
+                r.mem.vram.region1_weights_bytes as f64 / mib,
+                r.mem.vram.region1_opt_bytes as f64 / mib,
+                r.mem.vram.region2_saved_bytes as f64 / mib,
+                r.mem.vram.region3_transient_bytes as f64 / mib,
+                r.mem.vram.total_vram_bytes as f64 / mib,
+                r.mem.host_opt_bytes as f64 / mib,
+                r.mem.host_staging_bytes as f64 / mib,
+                r.live_vram_delta_bytes as f64 / mib,
+                r.vm_hwm_bytes as f64 / mib,
+                r.max_regs,
+                r.min_occ_pct,
+                r.total_spills,
+                r.max_stack,
+                s1,
+                s20,
+                s20 - s1
+            );
+        }
+    }
+
+    if !report.capacity_rows.is_empty() {
+        println!(
+            "section,label,optimizer,layers,target_layers,d_model,n_heads,n_kv_heads,d_ffn,params,loss,gpu_step_ms,wall_step_ms,tok_per_sec,tflops,vram_mib,live_vram_delta_mib,host_opt_mib,host_stage_mib,vm_hwm_mib,max_regs,min_occ_pct,spills_bytes,max_stack_bytes,opt_ms,pcie_unoverlapped_ms,pcie_hiding_pct,status"
+        );
+        for r in &report.capacity_rows {
+            let (opt_ms, pcie_ms, hide_pct) = match &r.pcie {
+                Some(p) => (
+                    format!("{:.2}", p.optimizer_ms),
+                    format!("{:.2}", p.unoverlapped_pcie_ms),
+                    format!("{:.1}", p.hiding_pct),
+                ),
+                None => ("-".to_string(), "-".to_string(), "-".to_string()),
+            };
+            let status = r.skip_reason.as_deref().unwrap_or("OK");
+            println!(
+                "capacity,{},{},{},{},{},{},{},{},{},{:.4},{:.2},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.2},{:.2},{},{:.1},{},{},{},{},{},\"{}\"",
+                r.label,
+                r.opt_label,
+                r.chosen_layers,
+                r.target_max_layers,
+                r.d_model,
+                r.n_heads,
+                r.n_kv_heads,
+                r.d_ffn,
+                r.total_params,
+                r.last_loss,
+                r.gpu_step_ms,
+                r.wall_step_ms,
+                r.tok_per_sec,
+                r.achieved_tf,
+                r.mem.vram.total_vram_bytes as f64 / mib,
+                r.live_vram_delta_bytes as f64 / mib,
+                r.mem.host_opt_bytes as f64 / mib,
+                r.mem.host_staging_bytes as f64 / mib,
+                r.vm_hwm_bytes as f64 / mib,
+                r.max_regs,
+                r.min_occ_pct,
+                r.total_spills,
+                r.max_stack,
+                opt_ms,
+                pcie_ms,
+                hide_pct,
+                status
+            );
+        }
+    }
+
+    if !report.projection_rows.is_empty() {
+        println!(
+            "section,optimizer,layers,d_model,n_heads,n_kv_heads,d_ffn,params,r1_w_mib,r1_opt_mib,r2_mib,r3_mib,total_vram_mib,host_opt_mib,host_stage_mib,total_host_mib,bottleneck"
+        );
+        for r in &report.projection_rows {
+            println!(
+                "headless_proj,{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{}",
+                r.opt_label,
+                r.n_layers,
+                r.d_model,
+                r.n_heads,
+                r.n_kv_heads,
+                r.d_ffn,
+                r.total_params,
+                r.mem.vram.region1_weights_bytes as f64 / mib,
+                r.mem.vram.region1_opt_bytes as f64 / mib,
+                r.mem.vram.region2_saved_bytes as f64 / mib,
+                r.mem.vram.region3_transient_bytes as f64 / mib,
+                r.mem.vram.total_vram_bytes as f64 / mib,
+                r.mem.host_opt_bytes as f64 / mib,
+                r.mem.host_staging_bytes as f64 / mib,
+                r.mem.total_host_bytes as f64 / mib,
+                r.bottleneck
+            );
+        }
+    }
+}
+
+fn print_highcap_table(
+    ctx: &DeviceContext,
+    arch: TargetArch,
+    cli: &CliArgs,
+    report: &HighCapReport,
+) {
+    let props = ctx.props();
+    let mib = 1024.0 * 1024.0;
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    println!(
+        "XLA-for-1080 High-Capacity 4-Bit Training Benchmark | GPU: {} ({}, {} SMs, {:.2} GiB VRAM) | target={} | warmup={} iters={}",
+        props.name,
+        props.target_arch(),
+        props.sm_count,
+        props.total_vram_bytes as f64 / gib,
+        arch,
+        cli.warmup,
+        cli.iters
+    );
+
+    // Sub-section A
+    if !report.roofline_rows.is_empty() {
+        println!(
+            "\n[Sub-section A] Quantized & Adafactor Optimizer Kernel Roofline (N = 16,777,216 = 4096x4096 | P2 STREAM = {:.0} GB/s, P0 STREAM = {:.0} GB/s)",
+            GTX1080_P2_STREAM_GBPS, GTX1080_P0_STREAM_GBPS
+        );
+        println!(
+            "{:<20} {:>10} {:>9} {:>9} {:>10} {:>10} {:>10} {:>6} {:>7} {:>6}",
+            "Optimizer",
+            "Bytes(MB)",
+            "Time(ms)",
+            "Wall(ms)",
+            "GB/s",
+            "%P2(238)",
+            "%P0(255)",
+            "Regs",
+            "Occ%",
+            "Spill"
+        );
+        println!("{}", "-".repeat(106));
+        for r in &report.roofline_rows {
+            println!(
+                "{:<20} {:>10.1} {:>9.3} {:>9.3} {:>10.1} {:>9.1}% {:>9.1}% {:>6} {:>6.1}% {:>6}",
+                r.name,
+                r.eff_bytes as f64 / mib,
+                r.gpu_med_ms,
+                r.wall_ms,
+                r.gbps,
+                r.pct_p2_stream,
+                r.pct_p0_stream,
+                r.regs,
+                r.occ_pct,
+                r.spills
+            );
+        }
+    }
+
+    // Sub-section B
+    if !report.opt_134m_rows.is_empty() {
+        println!(
+            "\n[Sub-section B] 134.1M 4-Bit Transformer Optimizer Comparison (B=4, N=512, RematPolicy::Full, streaming_optimizer=true | warmup=2, med of 5)"
+        );
+        println!(
+            "{:<18} {:>8} {:>8} {:>9} {:>7} {:>7} {:>6} {:>6} {:>9} {:>8} {:>7} {:>9} {:>8} {:>4} {:>6} {:>5}",
+            "Optimizer",
+            "GPU(ms)",
+            "Wall(ms)",
+            "Tok/s",
+            "R1_w",
+            "R1_opt",
+            "R2",
+            "R3",
+            "TotVRAM",
+            "HostOpt",
+            "HStage",
+            "LiveVRAM",
+            "VmHWM",
+            "MaxR",
+            "MinOcc",
+            "Spill"
+        );
+        println!("{}", "-".repeat(144));
+        for r in &report.opt_134m_rows {
+            println!(
+                "{:<18} {:>8.2} {:>8.2} {:>9.1} {:>7.1} {:>7.1} {:>6.1} {:>6.1} {:>9.1} {:>8.1} {:>7.1} {:>9.1} {:>8.1} {:>4} {:>5.1}% {:>5}",
+                r.opt_label,
+                r.gpu_med_ms,
+                r.wall_med_ms,
+                r.tok_per_sec,
+                r.mem.vram.region1_weights_bytes as f64 / mib,
+                r.mem.vram.region1_opt_bytes as f64 / mib,
+                r.mem.vram.region2_saved_bytes as f64 / mib,
+                r.mem.vram.region3_transient_bytes as f64 / mib,
+                r.mem.vram.total_vram_bytes as f64 / mib,
+                r.mem.host_opt_bytes as f64 / mib,
+                r.mem.host_staging_bytes as f64 / mib,
+                r.live_vram_delta_bytes as f64 / mib,
+                r.vm_hwm_bytes as f64 / mib,
+                r.max_regs,
+                r.min_occ_pct,
+                r.total_spills
+            );
+        }
+
+        println!("\n  20-Step Synthetic Next-Token Loss Curves (lr=1e-3, fresh init per optimizer):");
+        for r in &report.opt_134m_rows {
+            let s1 = r.loss_curve.first().map(|x| x.1).unwrap_or(f32::NAN);
+            let s5 = r.loss_curve.get(4).map(|x| x.1).unwrap_or(f32::NAN);
+            let s10 = r.loss_curve.get(9).map(|x| x.1).unwrap_or(f32::NAN);
+            let s20 = r.loss_curve.last().map(|x| x.1).unwrap_or(f32::NAN);
+            println!(
+                "    {:<18}: s1={:.4} -> s5={:.4} -> s10={:.4} -> s20={:.4} (delta={:+.4})",
+                r.opt_label,
+                s1,
+                s5,
+                s10,
+                s20,
+                s20 - s1
+            );
+        }
+    }
+
+    // Sub-section C (Live Proofs)
+    if !report.capacity_rows.is_empty() {
+        println!(
+            "\n[Sub-section C] Live Upper-Bound Capacity Proofs (V=32000, B=1, N=512, Full Remat, Q4 g128, tied emb, F16 resid+gate_up | Guard: VRAM -450 MiB, RAM -1600 MiB)"
+        );
+        println!(
+            "{:<21} {:<18} {:>7} {:>6} {:>7} {:>8} {:>8} {:>7} {:>5} {:>8} {:>8} {:>8} {:>8} {:>4} {:>5}",
+            "Proof",
+            "Optimizer",
+            "Layers",
+            "Params",
+            "Loss",
+            "GPU(ms)",
+            "Wall(ms)",
+            "Tok/s",
+            "TF",
+            "VRAM_MiB",
+            "LiveVRAM",
+            "Host_MiB",
+            "VmHWM",
+            "MaxR",
+            "Spill"
+        );
+        println!("{}", "-".repeat(142));
+        for r in &report.capacity_rows {
+            if let Some(reason) = &r.skip_reason {
+                println!("{:<21} {:<18} {}", r.label, r.opt_label, reason);
+                continue;
+            }
+            let layers_s = format!("{}/{}", r.chosen_layers, r.target_max_layers);
+            let params_s = format!("{:.2}B", r.total_params as f64 / 1e9);
+            println!(
+                "{:<21} {:<18} {:>7} {:>6} {:>7.4} {:>8.1} {:>8.1} {:>7.1} {:>5.2} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>4} {:>5}",
+                r.label,
+                r.opt_label,
+                layers_s,
+                params_s,
+                r.last_loss,
+                r.gpu_step_ms,
+                r.wall_step_ms,
+                r.tok_per_sec,
+                r.achieved_tf,
+                r.mem.vram.total_vram_bytes as f64 / mib,
+                r.live_vram_delta_bytes as f64 / mib,
+                r.mem.total_host_bytes as f64 / mib,
+                r.vm_hwm_bytes as f64 / mib,
+                r.max_regs,
+                r.total_spills
+            );
+            println!(
+                "    arch: D={} H={}/{} hd={} F={} | MinOcc={:.1}% Stack={}B | R1_w={:.1} R1_opt={:.1} R2={:.1} R3={:.1} MiB | HostOpt={:.1} HStage={:.1} MiB | PreFreeVRAM={:.1}/{:.1} MiB PreAvailRAM={:.1} MiB",
+                r.d_model,
+                r.n_heads,
+                r.n_kv_heads,
+                r.head_dim,
+                r.d_ffn,
+                r.min_occ_pct,
+                r.max_stack,
+                r.mem.vram.region1_weights_bytes as f64 / mib,
+                r.mem.vram.region1_opt_bytes as f64 / mib,
+                r.mem.vram.region2_saved_bytes as f64 / mib,
+                r.mem.vram.region3_transient_bytes as f64 / mib,
+                r.mem.host_opt_bytes as f64 / mib,
+                r.mem.host_staging_bytes as f64 / mib,
+                r.free_vram_before_bytes as f64 / mib,
+                r.total_vram_bytes as f64 / mib,
+                r.avail_ram_before_bytes as f64 / mib,
+            );
+            if let Some(p) = &r.pcie {
+                println!(
+                    "    PCIe offload overlap: optimizer_ms={:.1} ms ({:.1}% of GPU step) + flush={:.1} ms vs unoverlapped PCIe(2*HostOpt/12GB/s)={:.1} ms => est. PCIe hiding={:.1}%",
+                    p.optimizer_ms,
+                    p.opt_pct_of_step,
+                    p.extra_flush_ms,
+                    p.unoverlapped_pcie_ms,
+                    p.hiding_pct
+                );
+            }
+        }
+    }
+
+    // Sub-section C (Headless Projected Maximum Capacity Table)
+    if !report.projection_rows.is_empty() {
+        let vram_lim_gib =
+            (HEADLESS_VRAM_TOTAL_BYTES - HEADLESS_VRAM_HEADROOM_BYTES) as f64 / gib;
+        let ram_lim_gib = (HEADLESS_RAM_TOTAL_BYTES - HEADLESS_RAM_HEADROOM_BYTES) as f64 / gib;
+        println!(
+            "\n[Sub-section C.2] Headless Projected Maximum Capacity (pure-CPU plan_transformer_memory | Budget: 7.57 GiB - 400 MiB = {:.2} GiB VRAM, 14.0 GiB - 1.5 GiB = {:.2} GiB DDR4)",
+            vram_lim_gib, ram_lim_gib
+        );
+        println!(
+            "{:<18} {:<24} {:>7} {:>8} {:>8} {:>6} {:>6} {:>14} {:>9} {:>7} {:>9} {:<9}",
+            "Optimizer",
+            "Arch (LxD H/Kv F)",
+            "Params",
+            "R1_w",
+            "R1_opt",
+            "R2",
+            "R3",
+            "VRAM MiB(GiB)",
+            "HostOpt",
+            "HStage",
+            "Host GiB",
+            "Limit"
+        );
+        println!("{}", "-".repeat(134));
+        for r in &report.projection_rows {
+            let arch_s = format!(
+                "{}x{} ({}/{}, {})",
+                r.n_layers, r.d_model, r.n_heads, r.n_kv_heads, r.d_ffn
+            );
+            let params_s = format!("{:.2}B", r.total_params as f64 / 1e9);
+            let vram_s = format!(
+                "{:.0} ({:.2})",
+                r.mem.vram.total_vram_bytes as f64 / mib,
+                r.mem.vram.total_vram_bytes as f64 / gib
+            );
+            println!(
+                "{:<18} {:<24} {:>7} {:>8.1} {:>8.1} {:>6.1} {:>6.1} {:>14} {:>9.1} {:>7.1} {:>9.2} {:<9}",
+                r.opt_label,
+                arch_s,
+                params_s,
+                r.mem.vram.region1_weights_bytes as f64 / mib,
+                r.mem.vram.region1_opt_bytes as f64 / mib,
+                r.mem.vram.region2_saved_bytes as f64 / mib,
+                r.mem.vram.region3_transient_bytes as f64 / mib,
+                vram_s,
+                r.mem.host_opt_bytes as f64 / mib,
+                r.mem.host_staging_bytes as f64 / mib,
+                r.mem.total_host_bytes as f64 / gib,
+                r.bottleneck
+            );
+        }
+    }
+}
+
 fn main() {
     let cli = parse_args();
     let ctx = DeviceContext::new(0).unwrap_or_else(|e| {
@@ -3626,6 +5326,20 @@ fn main() {
     let arch = cli
         .arch
         .unwrap_or_else(|| TargetArch::from_device_props(ctx.props()));
+
+    if is_highcap_filter(&cli.filter) {
+        let mut hc_report = HighCapReport::default();
+        if let Err(e) = run_highcap_bench(&ctx, arch, &cli, &mut hc_report) {
+            eprintln!("highcap benchmark failed: {e}");
+            process::exit(1);
+        }
+        if cli.csv {
+            print_highcap_csv(&hc_report);
+        } else {
+            print_highcap_table(&ctx, arch, &cli, &hc_report);
+        }
+        return;
+    }
 
     if is_phase7_filter(&cli.filter) {
         let mut p7_report = Phase7Report::default();
@@ -3753,6 +5467,18 @@ fn main() {
         } else {
             println!();
             print_phase7_table(&ctx, arch, &cli, &p7_report);
+        }
+
+        let mut hc_report = HighCapReport::default();
+        if let Err(e) = run_highcap_bench(&ctx, arch, &cli, &mut hc_report) {
+            eprintln!("highcap benchmark failed: {e}");
+            process::exit(1);
+        }
+        if cli.csv {
+            print_highcap_csv(&hc_report);
+        } else {
+            println!();
+            print_highcap_table(&ctx, arch, &cli, &hc_report);
         }
     }
 }
