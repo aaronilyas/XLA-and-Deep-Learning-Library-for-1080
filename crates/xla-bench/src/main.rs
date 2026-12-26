@@ -3644,8 +3644,9 @@ fn print_phase7_table(ctx: &DeviceContext, arch: TargetArch, cli: &CliArgs, repo
 
 /// Desktop safety headroom reserved on live GPU VRAM before allocating large capacity models.
 const HIGHCAP_VRAM_HEADROOM_BYTES: usize = 450 * 1024 * 1024;
-/// Desktop safety headroom reserved on live host physical RAM before allocating large capacity models.
-const HIGHCAP_RAM_HEADROOM_BYTES: usize = 1600 * 1024 * 1024;
+/// Desktop safety headroom reserved on live host physical RAM before allocating large capacity models
+/// (1800 MiB ensures >= 1.5 GiB physical DDR4 headroom even after PinnedBufferPool power-of-two rounding).
+const HIGHCAP_RAM_HEADROOM_BYTES: usize = 1800 * 1024 * 1024;
 
 /// Analytical headless GTX 1080 CUDA-visible VRAM (7.57 GiB).
 const HEADLESS_VRAM_TOTAL_BYTES: usize = (757 * 1024 * 1024 * 1024) / 100;
@@ -4486,6 +4487,16 @@ fn run_highcap_bench(
 
             ctx.sync_all()?;
             let (free_before, _) = ctx.mem_info()?;
+            let vram_budget = free_before.saturating_sub(400 * 1024 * 1024);
+            if planned.vram.total_vram_bytes > vram_budget {
+                eprintln!(
+                    "[SKIP opt_134m/{label}] requires {:.1} MiB VRAM, live free={:.1} MiB (budget w/ 400 MiB headroom={:.1} MiB)",
+                    planned.vram.total_vram_bytes as f64 / (1024.0 * 1024.0),
+                    free_before as f64 / (1024.0 * 1024.0),
+                    vram_budget as f64 / (1024.0 * 1024.0),
+                );
+                continue;
+            }
             let mut engine = Transformer4BitEngine::new(ctx, cfg)?;
             let (free_after, _) = ctx.mem_info()?;
             let live_vram_delta_bytes = free_before.saturating_sub(free_after);
