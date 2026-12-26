@@ -27,12 +27,68 @@ For Ollama (GGUF) and HuggingFace (Safetensors) export/import, see [**Formats & 
 | `RematPolicy::AutoBudget { budget_bytes }` | Automatically picks the fastest policy + Stream-K-optimal `lm_head_chunk_tokens` fitting under `budget_bytes` | **Default choice** (e.g., `6.5 GiB` unlocks `B=16, N=512` at `~9.1k tok/s` in `5.51 GiB`) |
 | `.with_streaming_optimizer(true)` | Consumes `dW` inline post-`dX` (`R1_grad = 0 MiB`, saves `512 MiB` on 134M with bit-exact PRNG parity) | **Enable unless you need `forward_backward()` gradient accumulation across microbatches** |
 | `.with_f16_gate_up(true)` & `.with_f16_residual(true)` | Compresses saved `gate_up` and residual stream to packed `F16` inside existing kernels (enabled by default in `preset_100m`) | **Keep enabled** — reduces VRAM and improves throughput simultaneously |
+| `.with_optimizer_kind(...)` | Picks optimizer state compression & placement (`AdamWFp32`, `AdamW8Bit`, `AdamW4Bit`, `Adafactor`, `AdamW8BitCpuOffload`, `AdamW4BitCpuOffload`) | Use `AdamW8Bit` (`<=2.5B`), `AdamW4Bit` (`<=4B`), `AdamW8BitCpuOffload` (`<=6.5B`), `AdamW4BitCpuOffload` (`<=12.5B`), or `Adafactor` (`<=12.7B` all-VRAM) |
+| `.with_q4_embeddings(true)` & `.with_tie_embeddings(true)` | Quantizes `w_emb` to `Q4Block` and shares a single `[V, D]` parameter with `w_lm` (`q4_embeddings` required for `tie_embeddings`) | **Enable for `>= 1B` models** — reclaims `>1.25 GiB` VRAM at `D=4096, V=32k` |
+| `q4_group_size: 128` | Reduces per-group scale overhead from `0.625 B/param` (`g=32`) to `0.531 B/param` (`g=128`) | **Recommended for `>= 2B` models** (use `32` for direct zero-requant GGUF `Q4_0` repacking) |
+| `.with_max_host_ram_bytes(Some(cap))` | Fails fast before allocating CPU-offloaded optimizer states if `total_host_bytes > cap` | Set to `host_mem_available_bytes() - 1.5 GiB` to prevent desktop host OOM |
+
+### Dry-Run Memory Planning & High-Capacity Setup
+
+Before allocating multi-gigabyte models, call `plan_transformer_memory(&cfg)` (pure CPU, zero GPU allocation) alongside `DeviceContext::mem_info()` and `host_mem_available_bytes()`:
+
+```rust
+use xla_codegen::{
+    plan_transformer_memory, OptimizerKind, RematPolicy, TargetArch, Transformer4BitConfig,
+    Transformer4BitEngine,
+};
+use xla_runtime::{host_mem_available_bytes, DeviceContext};
+
+let cfg = Transformer4BitConfig {
+    vocab_size: 32_000,
+    n_layers: 35,
+    d_model: 2560,
+    n_heads: 20,
+    n_kv_heads: 4,
+    head_dim: 128,
+    d_ffn: 6912,
+    q4_group_size: 128,
+    batch_size: 1,
+    seq_len: 512,
+    rope_theta: 10_000.0,
+    rms_eps: 1e-5,
+    checkpoint_layers: true,
+    remat_policy: Some(RematPolicy::Full),
+    streaming_optimizer: true,
+    f16_gate_up: true,
+    f16_residual: true,
+    optimizer_kind: OptimizerKind::AdamW8Bit, // or AdamW4Bit / Adafactor / AdamW*CpuOffload
+    q4_embeddings: true,
+    tie_embeddings: true,
+    max_host_ram_bytes: host_mem_available_bytes().map(|b| b.saturating_sub(1536 * 1024 * 1024)),
+    lm_head_chunk_tokens: 512,
+    num_slots: 1,
+    arch: TargetArch::Sm61,
+};
+
+let est = plan_transformer_memory(&cfg)?;
+println!(
+    "Planned VRAM={:.1} MiB, HostOpt={:.1} MiB, HostStage={:.1} MiB",
+    est.vram.total_vram_bytes as f64 / 1048576.0,
+    est.host_opt_bytes as f64 / 1048576.0,
+    est.host_staging_bytes as f64 / 1048576.0,
+);
+let ctx = DeviceContext::new(0)?;
+let (free_vram, _total_vram) = ctx.mem_info()?;
+assert!(est.vram.total_vram_bytes + 400 * 1024 * 1024 <= free_vram);
+let _engine = Transformer4BitEngine::new(&ctx, cfg)?;
+```
 
 ### Complete Training & Profiling Example
 
 ```rust
 use xla_codegen::{
-    AdamWParams, RematPolicy, TargetArch, Transformer4BitConfig, Transformer4BitEngine,
+    AdamWParams, OptimizerKind, RematPolicy, TargetArch, Transformer4BitConfig,
+    Transformer4BitEngine,
 };
 use xla_runtime::DeviceContext;
 
@@ -60,21 +116,27 @@ fn train_transformer() -> Result<(), Box<dyn std::error::Error>> {
         streaming_optimizer: true,
         f16_gate_up: true,
         f16_residual: true,
+        optimizer_kind: OptimizerKind::AdamWFp32,
+        q4_embeddings: false,
+        tie_embeddings: false,
+        max_host_ram_bytes: None,
         lm_head_chunk_tokens: 2048,
         num_slots: 1,
         arch: TargetArch::Sm61, // Use TargetArch::Sm52 on Maxwell GPUs
     };
 
     let mut engine = Transformer4BitEngine::new(&ctx, cfg)?;
-    let vram = engine.vram_stats();
+    let mem = engine.memory_stats();
+    let vram = mem.vram;
     println!(
-        "Allocated {:.1} MiB total (weights={:.1}, grad={:.1}, opt={:.1}, saved={:.1}, tmp={:.1}) | policy={}",
+        "Allocated {:.1} MiB VRAM (weights={:.1}, grad={:.1}, opt={:.1}, saved={:.1}, tmp={:.1}) + {:.1} MiB host | policy={}",
         vram.total_vram_bytes as f64 / 1048576.0,
         vram.region1_weights_bytes as f64 / 1048576.0,
         vram.region1_grad_bytes as f64 / 1048576.0,
         vram.region1_opt_bytes as f64 / 1048576.0,
         vram.region2_saved_bytes as f64 / 1048576.0,
         vram.region3_transient_bytes as f64 / 1048576.0,
+        mem.total_host_bytes as f64 / 1048576.0,
         engine.effective_remat_policy().label(),
     );
 
@@ -120,7 +182,7 @@ fn train_transformer() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 2. Checkpointing, Resuming & Weight Inspection
 
-All checkpoint and tensor I/O operations run strictly through ephemeral host RAM with zero added VRAM during training.
+All checkpoint and tensor I/O operations run strictly through ephemeral host RAM with zero added VRAM during training. Native checkpoints use **format v2** (strictly backward-compatible with reading **v1** checkpoints) and support all `OptimizerKind` variants—including seamless cross-placement resume between `AdamW8Bit <-> AdamW8BitCpuOffload` and `AdamW4Bit <-> AdamW4BitCpuOffload`.
 
 ### Full Training Save & Cross-Config Resume
 
@@ -391,8 +453,16 @@ fn run_flash_attn() -> Result<(), Box<dyn std::error::Error>> {
 
 ```bash
 # Usage:
-# xla-bench [--filter f32|q4|phase4|phase5|phase6|phase7|all|<substr>]
+# xla-bench [--filter f32|q4|phase4|phase5|phase6|phase7|highcap|opt_roofline|opt_134m|capacity|all|<substr>]
 #           [--csv] [--warmup N] [--iters N] [--arch sm_61|sm_52]
+
+# High-capacity suite: optimizer roofline, 134M optimizer comparison, and live 2.5B-10B capacity proofs
+cargo run --release -p xla-bench -- --filter highcap
+
+# Individual high-capacity sub-benchmarks
+cargo run --release -p xla-bench -- --filter opt_roofline
+cargo run --release -p xla-bench -- --filter opt_134m
+cargo run --release -p xla-bench -- --filter capacity
 
 # End-to-end 134.1M 4-bit Transformer (all 7 RematPolicy/batch/seq configs + 10-step loss curve)
 cargo run --release -p xla-bench -- --filter 134m --warmup 1 --iters 3
@@ -417,5 +487,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --release --workspace -- --test-threads=1
 
 # Targeted cold-JIT verification (disables NVIDIA PTX cache to verify every JIT compile)
-CUDA_CACHE_DISABLE=1 cargo test --release -p xla-codegen --test checkpoint_verify --test export_verify -- --test-threads=1
+CUDA_CACHE_DISABLE=1 cargo test --release -p xla-codegen --test optimizer_high_cap_verify --test checkpoint_verify --test export_verify -- --test-threads=1
 ```

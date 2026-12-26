@@ -22,9 +22,10 @@ Only two third-party runtime dependencies exist across the entire workspace: `cu
 
 Located in [`crates/xla-runtime/src/`](../crates/xla-runtime/src/).
 
-### `DeviceContext`, Streams, and GPU Events ([`context.rs`](../crates/xla-runtime/src/context.rs))
+### `DeviceContext`, Streams, Events & Memory Probes ([`context.rs`](../crates/xla-runtime/src/context.rs))
 * Initializes a CUDA Driver context on a chosen GPU ordinal and queries device properties (`DeviceProps`: SM version, SM count, VRAM size, warp size).
-* Creates **three dedicated non-blocking streams** (`StreamKind::Compute`, `StreamKind::Tx`, `StreamKind::Rx`) to enable pipeline-parallelism compute/transfer overlap.
+* Provides live resource telemetry: `DeviceContext::mem_info()` (`cuMemGetInfo_v2` free/total VRAM), `host_mem_available_bytes()` (`/proc/meminfo` `MemAvailable` physical DDR4), and `process_vm_hwm_bytes()` (`/proc/self/status` peak RSS).
+* Creates **three dedicated non-blocking streams** (`StreamKind::Compute`, `StreamKind::Rx` for H2D prefetch, `StreamKind::Tx` for D2H writeback) to enable compute/transfer overlap for pipeline parallelism and CPU-offloaded optimizers.
 * Provides lightweight `GpuEvent` (for GPU-side stream dependencies via `stream.wait_event(&ev)` without host stalls) and `TimingEvent` (for microsecond-accurate GPU kernel timing via `TimingEvent::elapsed_ms`).
 
 ### `VramArena` & `ThreeRegionArena` ([`arena.rs`](../crates/xla-runtime/src/arena.rs), [`layout.rs`](../crates/xla-runtime/src/layout.rs))
@@ -102,7 +103,7 @@ Located in [`crates/xla-codegen/src/`](../crates/xla-codegen/src/).
   * **Skinny (`M = 9..=64`):** 4-warp / 8-warp Split-K-in-CTA + full-CTA reduce-scatter epilogues (`<= 125` regs, L1-bypass `.cs.v4.u32` weight fetch).
   * **Batched Decode (`M = 2..=8`):** Register-double-buffered `BN=32` NT and pre-scaled SMEM `BN=256` NN kernels.
   * **Single-Token Decode (`M = 1`):** 3-stage async ring-buffer GEMV reaching 95–99% of GTX 1080 sustained GDDR5X STREAM bandwidth on both NN and NT.
-* **8 Fused Epilogues (`EpilogueKind`):** `None`, `Bias`, `SiLU`, `BiasSiLU`, `CastF16`, `CastI8`, `BiasCastF16`, `BiasCastI8` — all staying within `<= 118` registers (25% occupancy, 0 spills).
+* **9 Fused Epilogues (`EpilogueKind`):** `None`, `Bias`, `SiLU`, `BiasSiLU`, `CastF16`, `CastI8`, `BiasCastF16`, `BiasCastI8`, and `Accumulate` (`C += A @ B`, `beta = 1.0`, `<= 127` regs, 0 spills — used to accumulate chunked `dW_lm` in-place without a duplicate `[V, D]` Region 3 scratch buffer).
 
 ### Graph Fusion, Reductions & Planned Execution ([`fusion.rs`](../crates/xla-codegen/src/fusion.rs), [`elementwise.rs`](../crates/xla-codegen/src/elementwise.rs), [`reduction.rs`](../crates/xla-codegen/src/reduction.rs), [`executor.rs`](../crates/xla-codegen/src/executor.rs), [`planner.rs`](../crates/xla-codegen/src/planner.rs))
 * **`fuse_graph`:** Collapses zero-copy view chains, matches high-level patterns largest-first (`CrossEntropy`, `LogSoftmax`, `Softmax`, `RMSNorm`), folds GEMM & `BoundaryExport` epilogues, fuses reduction prologues/epilogues, clusters elementwise DAGs into multi-output `v4` grid-stride PTX kernels, and applies consumer-first LIFO stage scheduling to collapse transient scratchpad to $O(1)$.
@@ -113,20 +114,28 @@ Located in [`crates/xla-codegen/src/`](../crates/xla-codegen/src/).
 * Supports `head_dim` `64` and `128`, `Bhnd` and zero-transpose `Bnhd` layouts (plus arbitrary strided packed QKV views via `FlashAttnQkvStrides`), MHA and GQA (`num_q_heads % num_kv_heads == 0`), exact causal future-block skipping, and fused in-register interleaved RoPE (with 2-term Cody-Waite range reduction) + exact inverse RoPE in backward.
 * Uses exact `48 KB` (`49,152 B`) bank-conflict-free XOR-swizzled shared memory (`2 CTAs/SM = 25%` occ, `<= 127` regs, 0 spills on `sm_61` and `sm_52`) and strictly $O(B \cdot H_q \cdot N)$ workspace (`L` + `D_vec`).
 
-### Fused FP32 & 4-Bit Stochastic AdamW ([`optimizer.rs`](../crates/xla-codegen/src/optimizer.rs))
-* **`AdamWF32Kernel`:** Single-pass `v4` grid-stride decoupled AdamW (`<= 32` regs, 100% occ, 0 spills).
-* **`AdamWQ4StochasticKernel`:** Single-pass warp-cooperative decoupled AdamW directly updating canonical planar `Q4Block` nibbles and scales in-place (specialized warp-shuffle paths for `g = 32, 64, 128` + general even `g >= 2`) using Murmur3/xorshift32 unbiased stochastic rounding (`0` SMEM, `<= 32` regs, 100% occ, zero FP32 weight materialization).
+### Fused FP32, Quantized 8/4-Bit & Adafactor Optimizers ([`optimizer.rs`](../crates/xla-codegen/src/optimizer.rs), [`optimizer_quant.rs`](../crates/xla-codegen/src/optimizer_quant.rs), [`optimizer_adafactor.rs`](../crates/xla-codegen/src/optimizer_adafactor.rs))
+All optimizer kernels compile at `<= 32` registers (`100%` occupancy, `0` spills, `0 B` stack) on both `sm_61` and `sm_52`, ship with exact CPU reference implementations, and update `Q4Block` weights in-place via Murmur3/xorshift32 unbiased stochastic rounding (zero FP32 weight materialization):
+* **`OptimizerKind::AdamWFp32` (`8.0 B/param`):** `AdamWF32Kernel` (`v4` grid-stride) and `AdamWQ4StochasticKernel` (warp-cooperative for `g = 32, 64, 128` + general even `g >= 2`).
+* **`OptimizerKind::AdamW8Bit` (`~2.03 B/param`, `block_size = 256`):** `AdamW8BitF32Kernel` & `AdamW8BitQ4Kernel` — signed linear 8-bit `m` and unsigned sqrt-space 8-bit `v` with per-block `f32` scales (`quant8_layout`), plus chunked `elem_offset` support for streaming CPU offload.
+* **`OptimizerKind::AdamW4Bit` (`~1.06 B/param`, `block_size = 128`):** `AdamW4BitF32Kernel` & `AdamW4BitQ4Kernel` — packed 4-bit signed `m` and unsigned sqrt-space `v` with per-block `f32` scales (`quant4_layout`) and a non-zero `q_v >= 1` stability floor preventing tiny-variance blowup.
+* **`OptimizerKind::Adafactor` (`~0.02 B/param`):** `AdafactorFactors2DKernel` (row/column reduction + bias-corrected `v_r [M]` / `v_c [N]` update), `AdafactorF32MatrixKernel`, `AdafactorQ4Kernel` (single-pass factored Q4 stochastic update, zero `m` buffer), and `AdafactorF32VectorKernel` (1D unfactored `v` for RMSNorm gammas).
 
-### End-to-End 4-Bit Transformer Engine ([`transformer.rs`](../crates/xla-codegen/src/transformer.rs))
-* `Transformer4BitEngine` implements a Pre-RMSNorm + RoPE + SwiGLU + MHA/GQA Llama-style Transformer backed by a single upfront `ThreeRegionArena`:
+### Async Double-Buffered CPU Offload ([`offload.rs`](../crates/xla-codegen/src/offload.rs))
+* **`CpuOffloadOptimizer`** backs `OptimizerKind::AdamW8BitCpuOffload` (`~2.03 B/param` host DDR4) and `OptimizerKind::AdamW4BitCpuOffload` (`~1.06 B/param` host DDR4).
+* Stores quantized `(m, v)` states in host RAM partitioned into fixed `OFFLOAD_CHUNK_ELEMS = 16M` chunks (with canonical full-tensor stitch/split for checkpoint interoperability) and streams them through double-buffered `PinnedBufferPool` host slices and bounded Region 3 VRAM staging slots using `StreamKind::Rx` (H2D prefetch), `StreamKind::Compute` (fused quantized AdamW), and `StreamKind::Tx` (D2H writeback) synchronized solely via `GpuEvent`s.
+
+### Q4 Embeddings & End-to-End 4-Bit Transformer Engine ([`embedding_q4.rs`](../crates/xla-codegen/src/embedding_q4.rs), [`transformer.rs`](../crates/xla-codegen/src/transformer.rs))
+* **`EmbeddingFwdQ4Kernel` & `EmbeddingFwdQ4F16Kernel`:** Directly gather and dequantize `Q4Block` embedding rows (`16` regs, `0 B` SMEM, `100%` occ, `0` spills) without ever materializing FP32 `W_emb`.
+* **`Transformer4BitEngine`** implements a Pre-RMSNorm + RoPE + SwiGLU + MHA/GQA Llama-style Transformer backed by a single upfront `ThreeRegionArena` (with pre-allocation memory estimation via `plan_transformer_memory` returning `TransformerMemoryStats`, streaming block-by-block Q4 initialization, and optional `max_host_ram_bytes` fail-fast guard):
   * **Fused linear projections:** `w_qkv [D_q + 2*D_kv, D]` and `w_gate_up [2*F, D]` collapse 7 GEMMs/layer into 4 wide GEMMs.
-  * **Memory optimizations:** `RematPolicy::{None, CheapRemat, EveryK(k), Full, AutoBudget { budget_bytes }}`, `streaming_optimizer` (`R1_grad = 0 MiB` via inline post-`dX` AdamW + phase-disjoint R3 scratchpad overlay), `f16_gate_up` (fused `CastF16` epilogue + packed F16 SwiGLU), and `f16_residual` (packed F16 residual stream with FP32 math/gradients).
-  * **Chunked sparse cross-entropy:** Computes LM head + loss + `d_logits` in token chunks (`lm_head_chunk_tokens`), avoiding a full `[T, V]` logits buffer.
+  * **Memory optimizations:** `RematPolicy::{None, CheapRemat, EveryK(k), Full, AutoBudget { budget_bytes }}`, `streaming_optimizer` (`R1_grad = 0 MiB` via inline post-`dX` optimizer updates + phase-disjoint R3 scratchpad overlay), `f16_gate_up`, `f16_residual`, `q4_embeddings`, `tie_embeddings` (single shared `Q4Block [V, D]` parameter between `w_emb` and `w_lm`, deferring `dW_lm` accumulation into `Phase_Emb` when streaming), and first-class `q4_group_size = 128`.
+  * **Chunked sparse cross-entropy with in-place `dW_lm`:** Computes LM head + loss + `d_logits` in token chunks (`lm_head_chunk_tokens`) and accumulates `dW_lm` directly in-place via `EpilogueKind::Accumulate`, completely eliminating the duplicate Region 3 `dw_lm_chunk` allocation (`-500 MiB` at `D=4096, V=32k`).
 
 ### Persistence & Interoperability ([`checkpoint.rs`](../crates/xla-codegen/src/checkpoint.rs), [`gguf.rs`](../crates/xla-codegen/src/gguf.rs), [`safetensors.rs`](../crates/xla-codegen/src/safetensors.rs))
-* **Native checkpoints (`checkpoint.rs`):** Atomic CRC32-verified binary format (`XLA1080C`) with full training-state resume, weights-only mode, cross-execution-config compatibility, and zero-overhead tensor I/O accessors.
-* **GGUF v3 (`gguf.rs`):** Spec-compliant `llama` GGUF v3 writer/reader (`Q4_0`, `F16`, `F32`) with direct `Q4Block(g=32)` ↔ `Q4_0` repacking and tokenizer transplant from existing GGUF files.
-* **Safetensors (`safetensors.rs`):** Spec-compliant HuggingFace `LlamaForCausalLM` (`F32`/`F16`) writer/reader + `config.json` generator with automatic `interleaved <-> half-split` RoPE row permutation.
+* **Native checkpoints v2 (`checkpoint.rs`):** Atomic CRC32-verified binary format (`XLA1080C`, v2 with full v1 read compatibility) persisting FP32, 8-bit, 4-bit, Adafactor, and CPU-offloaded optimizer states, `q4_embeddings`/`tie_embeddings`, and supporting seamless VRAM ↔ CPU-offload cross-placement resume.
+* **GGUF v3 (`gguf.rs`):** Spec-compliant `llama` GGUF v3 writer/reader (`Q4_0`, `F16`, `F32`) supporting `q4_embeddings`, `tie_embeddings`, `q4_group_size = 32/64/128`, direct `Q4Block(g=32)` ↔ `Q4_0` repacking, and tokenizer transplant.
+* **Safetensors (`safetensors.rs`):** Spec-compliant HuggingFace `LlamaForCausalLM` (`F32`/`F16`) writer/reader + `config.json` generator (`tie_word_embeddings` support) with automatic `interleaved <-> half-split` RoPE row permutation.
 
 ---
 

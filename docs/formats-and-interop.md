@@ -4,28 +4,29 @@
 
 | Format | Module | Primary Use Case | Includes Optimizer State? |
 | --- | --- | --- | --- |
-| **Native Binary (`XLA1080C`)** | [`checkpoint.rs`](../crates/xla-codegen/src/checkpoint.rs) | Bit-exact training resume, cross-config resume, fast weight snapshots | Yes (FP32 AdamW `m`/`v` + optional grads + step/RNG) |
-| **GGUF v3 (`Q4_0`, `F16`, `F32`)** | [`gguf.rs`](../crates/xla-codegen/src/gguf.rs) | Deploying trained models to **Ollama** & **`llama.cpp`**, or importing GGUF weights | No (weights + architecture + tokenizer metadata) |
-| **Safetensors (`F32`, `F16`)** | [`safetensors.rs`](../crates/xla-codegen/src/safetensors.rs) | Exporting/importing **HuggingFace `LlamaForCausalLM`** checkpoints & `config.json` | No (weights + metadata) |
+| **Native Binary v2 (`XLA1080C`)** | [`checkpoint.rs`](../crates/xla-codegen/src/checkpoint.rs) | Bit-exact training resume, cross-config & VRAM ↔ CPU-offload resume, fast weight snapshots | Yes (`AdamWFp32`, `AdamW8Bit`, `AdamW4Bit`, `Adafactor`, CPU-offload + optional grads + step/RNG) |
+| **GGUF v3 (`Q4_0`, `F16`, `F32`)** | [`gguf.rs`](../crates/xla-codegen/src/gguf.rs) | Deploying trained models to **Ollama** & **`llama.cpp`**, or importing GGUF weights | No (weights + architecture + tokenizer metadata; supports `q4_embeddings`, `tie_embeddings`, `g=32/64/128`) |
+| **Safetensors (`F32`, `F16`)** | [`safetensors.rs`](../crates/xla-codegen/src/safetensors.rs) | Exporting/importing **HuggingFace `LlamaForCausalLM`** checkpoints & `config.json` | No (weights + metadata; sets `"tie_word_embeddings"` automatically) |
 
 All three loaders enforce an **atomicity guarantee**: headers, architectural compatibility, shapes, dtypes, checksums/finiteness, and file bounds are verified **before** mutating any live GPU VRAM.
 
 ---
 
-## 1. Native Binary Checkpoints (`XLA1080C`)
+## 1. Native Binary Checkpoints v2 (`XLA1080C`)
 
 ### File Layout (Little-Endian)
-1. **Preamble:** 8-byte magic `b"XLA1080C"`, `version: u32 = 1`, `flags: u32`, `header_len: u32`, `header_crc32: u32`.
+1. **Preamble:** 8-byte magic `b"XLA1080C"`, `version: u32 = 2` (v1 files with `version = 1` are still read transparently, defaulting `q4_embeddings = false`, `tie_embeddings = false`, `optimizer_kind = AdamWFp32`), `flags: u32`, `header_len: u32`, `header_crc32: u32`.
 2. **Header:**
-   * `CheckpointArchConfig` (`vocab_size`, `n_layers`, `d_model`, `n_heads`, `n_kv_heads`, `head_dim`, `d_ffn`, `q4_group_size`, `rope_theta`, `rms_eps`).
+   * `CheckpointArchConfig`: v1 fields (`vocab_size`, `n_layers`, `d_model`, `n_heads`, `n_kv_heads`, `head_dim`, `d_ffn`, `q4_group_size`, `rope_theta`, `rms_eps`) plus the 4-byte v2 extension (`q4_embeddings: u8`, `tie_embeddings: u8`, `optimizer_kind: u8`, `reserved: u8 = 0`).
    * `TrainingCheckpointMeta` (`step`, `rng_seed`, optional `last_loss`, optional `AdamWParams`, `include_optimizer_state`, `include_grads`).
    * Tensor table: `(name, role, dtype, shape, byte_offset, byte_len, payload_crc32)` with 64-byte payload alignment (`CHECKPOINT_DATA_ALIGN`).
+   * `TransformerTensorRole` tags: `Weight (0)`, `Grad (1)`, `AdamM (2)`, `AdamV (3)`, `Quant8M (4)`, `Quant8V (5)`, `Quant4M (6)`, `Quant4V (7)`, `AdafactorVr (8)`, `AdafactorVc (9)`, `AdafactorV (10)`. CPU-offloaded multi-chunk states are stitched into canonical full-tensor planar layouts on save and re-split on load.
 3. **Payloads:** Streamed tensor-by-tensor through a single bounded host staging buffer (`O(max_single_tensor_bytes)`) and written atomically via temp file + `sync_all` + `rename`.
 
-### Cross-Execution-Config Resume Rules
-Because tensors are addressed logically by canonical name rather than raw `Region 1` byte offsets:
-* **Free to change on resume:** `batch_size`, `seq_len`, `num_slots`, `lm_head_chunk_tokens`, `RematPolicy`, `streaming_optimizer` (`false` ↔ `true`), `f16_gate_up`, `f16_residual`, and `TargetArch` (`Sm61` ↔ `Sm52`).
-* **Must match exactly:** `vocab_size`, `n_layers`, `d_model`, `n_heads`, `n_kv_heads`, `head_dim`, `d_ffn`, `q4_group_size`, `rope_theta`, `rms_eps`.
+### Cross-Execution-Config & Cross-Placement Resume Rules
+Because tensors are addressed logically by canonical name and canonical planar layout rather than raw `Region 1` byte offsets:
+* **Free to change on resume:** `batch_size`, `seq_len`, `num_slots`, `lm_head_chunk_tokens`, `RematPolicy`, `streaming_optimizer` (`false` ↔ `true`), `f16_gate_up`, `f16_residual`, `TargetArch` (`Sm61` ↔ `Sm52`), and **optimizer placement within the same quantization family** (`AdamW8Bit` ↔ `AdamW8BitCpuOffload` and `AdamW4Bit` ↔ `AdamW4BitCpuOffload` preserve full optimizer state seamlessly).
+* **Must match exactly:** `vocab_size`, `n_layers`, `d_model`, `n_heads`, `n_kv_heads`, `head_dim`, `d_ffn`, `q4_group_size`, `rope_theta`, `rms_eps`, `q4_embeddings`, `tie_embeddings`, and (when loading optimizer state) the optimizer state family (`AdamWFp32` vs `8-bit` vs `4-bit` vs `Adafactor`; weights-only `load_weights` works across optimizer families).
 
 ---
 
@@ -146,7 +147,7 @@ Let `V = vocab_size`, `D = d_model`, `D_q = n_heads * head_dim (= D)`, `D_kv = n
 
 | `Transformer4BitEngine` (Internal / Native Checkpoint) | GGUF v3 (`llama`) Name & `ne` (reversed dims) | HuggingFace Safetensors Name & Shape |
 | --- | --- | --- |
-| `w_emb` `[V, D]` (`F32`) | `token_embd.weight` `ne=[D, V]` | `model.embed_tokens.weight` `[V, D]` |
+| `w_emb` `[V, D]` (`F32` or `Q4` when `q4_embeddings = true`) | `token_embd.weight` `ne=[D, V]` | `model.embed_tokens.weight` `[V, D]` |
 | `layers.{i}.gamma1` `[D]` (`F32`) | `blk.{i}.attn_norm.weight` `ne=[D]` (`F32`) | `model.layers.{i}.input_layernorm.weight` `[D]` |
 | `layers.{i}.w_qkv` `[D_q + 2*D_kv, D]` (`Q4`) | Split into:<br>`blk.{i}.attn_q.weight` `ne=[D, D_q]`<br>`blk.{i}.attn_k.weight` `ne=[D, D_kv]`<br>`blk.{i}.attn_v.weight` `ne=[D, D_kv]` | Split (+ RoPE permute Q/K):<br>`model.layers.{i}.self_attn.q_proj.weight` `[D_q, D]`<br>`model.layers.{i}.self_attn.k_proj.weight` `[D_kv, D]`<br>`model.layers.{i}.self_attn.v_proj.weight` `[D_kv, D]` |
 | `layers.{i}.w_o` `[D, D]` (`Q4`) | `blk.{i}.attn_output.weight` `ne=[D, D]` | `model.layers.{i}.self_attn.o_proj.weight` `[D, D]` |
@@ -154,4 +155,4 @@ Let `V = vocab_size`, `D = d_model`, `D_q = n_heads * head_dim (= D)`, `D_kv = n
 | `layers.{i}.w_gate_up` `[2*F, D]` (`Q4`) | Split into:<br>`blk.{i}.ffn_gate.weight` `ne=[D, F]`<br>`blk.{i}.ffn_up.weight` `ne=[D, F]` | Split into:<br>`model.layers.{i}.mlp.gate_proj.weight` `[F, D]`<br>`model.layers.{i}.mlp.up_proj.weight` `[F, D]` |
 | `layers.{i}.w_down` `[D, F]` (`Q4`) | `blk.{i}.ffn_down.weight` `ne=[F, D]` | `model.layers.{i}.mlp.down_proj.weight` `[D, F]` |
 | `gamma_final` `[D]` (`F32`) | `output_norm.weight` `ne=[D]` (`F32`) | `model.norm.weight` `[D]` |
-| `w_lm` `[V, D]` (`Q4`) | `output.weight` `ne=[D, V]` | `lm_head.weight` `[V, D]` |
+| `w_lm` `[V, D]` (`Q4`; omitted & aliased to `w_emb` when `tie_embeddings = true`) | `output.weight` `ne=[D, V]` (omitted when `tie_embeddings = true`) | `lm_head.weight` `[V, D]` (omitted when `tie_embeddings = true`, with `"tie_word_embeddings": true` in `config.json`) |
