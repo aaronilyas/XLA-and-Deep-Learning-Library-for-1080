@@ -20,6 +20,7 @@ pub mod fusion;
 pub mod gemm_f32;
 pub mod gemm_q4_f32;
 pub mod gguf;
+pub mod offload;
 pub mod optimizer;
 pub mod optimizer_adafactor;
 pub mod optimizer_quant;
@@ -73,6 +74,10 @@ pub use gguf::{
     GgufFileInfo, GgufMetadataValue, GgufTensorInfo, GgufTokenizerMeta, GGML_TYPE_F16,
     GGML_TYPE_F32, GGML_TYPE_Q4_0, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_Q4_0_BLOCK_BYTES,
     GGUF_Q4_0_BLOCK_SIZE, GGUF_QUANTIZATION_VERSION, GGUF_VERSION,
+};
+pub use offload::{
+    offload_host_staging_bytes, offload_param_host_bytes, offload_state_layout,
+    offload_vram_staging_bytes, CpuOffloadOptimizer, OFFLOAD_CHUNK_ELEMS,
 };
 pub use optimizer::{
     adamw_f32_cpu_ref, adamw_q4_expected_fp32_cpu_ref, emit_adamw_f32_ptx,

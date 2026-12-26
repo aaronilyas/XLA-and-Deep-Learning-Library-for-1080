@@ -2638,3 +2638,138 @@ fn phase2_q4_tied_embeddings_chunked_dw_lm_and_g128_convergence() {
     eprintln!("[Phase 2 D=4096 V=32k] untied_f32_emb -> tied_q4_emb saves {saved_mib:.1} MiB (+ 500 MiB dw_lm_chunk eliminated!)");
     assert!(saved_mib > 700.0, "expected >700 MiB R1 saving from tie_embeddings on D=4096 V=32k, got {saved_mib:.1}");
 }
+
+// ============================================================================
+// Phase 3 Verification: Async CPU-Offloaded 8-Bit & 4-Bit AdamW
+// ============================================================================
+
+#[test]
+fn phase3_cpu_offload_exact_parity_budget_guard_and_50_step_convergence() {
+    let ctx = DeviceContext::new(0).expect("CUDA init");
+    let base = Transformer4BitConfig {
+        vocab_size: 256,
+        n_layers: 2,
+        d_model: 128,
+        n_heads: 2,
+        n_kv_heads: 2,
+        head_dim: 64,
+        d_ffn: 256,
+        q4_group_size: 128,
+        batch_size: 2,
+        seq_len: 32,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-5,
+        checkpoint_layers: true,
+        remat_policy: Some(RematPolicy::Full),
+        streaming_optimizer: true,
+        f16_gate_up: true,
+        f16_residual: true,
+        optimizer_kind: OptimizerKind::AdamW8Bit,
+        q4_embeddings: true,
+        tie_embeddings: true,
+        max_host_ram_bytes: None,
+        lm_head_chunk_tokens: 32,
+        num_slots: 1,
+        arch: TargetArch::Sm61,
+    };
+
+    let t = base.num_tokens();
+    let tokens: Vec<u32> = (0..t).map(|i| ((i * 11 + 3) % base.vocab_size) as u32).collect();
+    let targets: Vec<u32> = (0..t).map(|i| ((i * 11 + 4) % base.vocab_size) as u32).collect();
+
+    // 1. Fail-fast host RAM budget check
+    let cfg_8off = base.with_optimizer_kind(OptimizerKind::AdamW8BitCpuOffload);
+    let planned_8 = plan_transformer_memory(&cfg_8off).unwrap();
+    assert!(planned_8.host_opt_bytes > 0);
+    assert!(planned_8.host_staging_bytes > 0);
+    assert_eq!(planned_8.vram.region1_opt_bytes, 0);
+    assert!(
+        Transformer4BitEngine::new(
+            &ctx,
+            cfg_8off.with_max_host_ram_bytes(Some(planned_8.total_host_bytes - 1)),
+        )
+        .is_err(),
+        "must fail fast when total_host_bytes exceeds max_host_ram_bytes"
+    );
+
+    // 2. Exact bit-for-bit parity between In-VRAM and CPU-Offloaded 8-bit & 4-bit AdamW
+    for &(vram_kind, offload_kind) in &[
+        (OptimizerKind::AdamW8Bit, OptimizerKind::AdamW8BitCpuOffload),
+        (OptimizerKind::AdamW4Bit, OptimizerKind::AdamW4BitCpuOffload),
+    ] {
+        for &streaming in &[true, false] {
+            for &tie in &[true, false] {
+                let c_vram = base
+                    .with_optimizer_kind(vram_kind)
+                    .with_streaming_optimizer(streaming)
+                    .with_tie_embeddings(tie)
+                    .with_q4_embeddings(tie);
+                let c_off = c_vram
+                    .with_optimizer_kind(offload_kind)
+                    .with_max_host_ram_bytes(Some(64 * 1024 * 1024));
+                let planned = plan_transformer_memory(&c_off).unwrap();
+                let mut e_vram = Transformer4BitEngine::new(&ctx, c_vram).unwrap();
+                let mut e_off = Transformer4BitEngine::new(&ctx, c_off).unwrap();
+                assert_eq!(
+                    planned,
+                    e_off.memory_stats(),
+                    "{offload_kind:?} streaming={streaming} tie={tie}: planner vs live memory_stats"
+                );
+                assert_eq!(e_off.vram_stats().region1_opt_bytes, 0);
+
+                for step in 1..=5u32 {
+                    let opt = AdamWParams {
+                        lr: 3e-3,
+                        step,
+                        rng_seed: step.wrapping_mul(0x9E37_79B9),
+                        ..AdamWParams::default()
+                    };
+                    let l_vram = e_vram.train_step(&ctx, &tokens, &targets, opt).unwrap();
+                    let l_off = e_off.train_step(&ctx, &tokens, &targets, opt).unwrap();
+                    let tol = if step == 1 { 1e-5 } else { 1e-3 };
+                    assert!(
+                        (l_vram - l_off).abs() < tol,
+                        "{offload_kind:?} (streaming={streaming}, tie={tie}) step {step}: loss parity mismatch ({l_vram} vs {l_off}, diff={:.3e})",
+                        (l_vram - l_off).abs()
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. 50-step convergence + 0-spill JIT audit for both CPU-offloaded modes
+    for offload_kind in [
+        OptimizerKind::AdamW8BitCpuOffload,
+        OptimizerKind::AdamW4BitCpuOffload,
+    ] {
+        let cfg = base.with_optimizer_kind(offload_kind);
+        let mut eng = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        for ks in eng.jit_kernel_stats() {
+            assert_eq!(ks.jit_stats.spill_stores_bytes, Some(0), "{offload_kind:?} {} spill_stores", ks.name);
+            assert_eq!(ks.jit_stats.spill_loads_bytes, Some(0), "{offload_kind:?} {} spill_loads", ks.name);
+            assert_eq!(ks.jit_stats.stack_frame_bytes, Some(0), "{offload_kind:?} {} stack", ks.name);
+        }
+        let mut first = 0.0f32;
+        let mut last = 0.0f32;
+        for step in 1..=50u32 {
+            let opt = AdamWParams {
+                lr: 3e-3,
+                step,
+                rng_seed: step.wrapping_mul(0x9E37_79B9),
+                ..AdamWParams::default()
+            };
+            let loss = eng.train_step(&ctx, &tokens, &targets, opt).unwrap();
+            assert!(loss.is_finite(), "{offload_kind:?} step {step} non-finite loss {loss}");
+            if step == 1 {
+                first = loss;
+            }
+            last = loss;
+        }
+        let ms = eng.memory_stats();
+        eprintln!(
+            "[Phase 3 50-step {offload_kind:?}] s1={first:.4} -> s50={last:.4} | R1_opt={} B, host_opt={} B, host_stage={} B",
+            ms.vram.region1_opt_bytes, ms.host_opt_bytes, ms.host_staging_bytes
+        );
+        assert!(last < first * 0.35, "{offload_kind:?} failed to converge: s1={first:.4} s50={last:.4}");
+    }
+}

@@ -43,6 +43,10 @@ use crate::flash_attention::{
 };
 use crate::gemm_f32::{GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs};
 use crate::gemm_q4_f32::{GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs};
+use crate::offload::{
+    offload_host_staging_bytes, offload_param_host_bytes, offload_vram_staging_bytes,
+    CpuOffloadOptimizer, OFFLOAD_CHUNK_ELEMS,
+};
 use crate::optimizer::{
     AdamWF32Kernel, AdamWF32LaunchArgs, AdamWParams, AdamWQ4Config, AdamWQ4LaunchArgs,
     AdamWQ4StochasticKernel, OptimizerKind, OPTIMIZER_THREADS,
@@ -5117,6 +5121,7 @@ pub(crate) struct ParamBuffers {
     pub(crate) numel: usize,
     pub(crate) rows: usize,
     pub(crate) cols: usize,
+    pub(crate) param_id: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5282,6 +5287,7 @@ struct ActivationPlan {
     d_x_r: (usize, usize),
     d_branch_r: (usize, usize),
     adafactor_scratch_r: Option<(usize, usize)>,
+    offload_staging_r: Option<(usize, usize)>,
     // Phase_LM (disjoint from Phase_Layer & Phase_Emb)
     logits_r: (usize, usize),
     dw_lm_r: Option<(usize, usize)>,
@@ -5367,6 +5373,19 @@ impl ActivationPlan {
         } else {
             None
         };
+        let offload_staging_r = if cfg.optimizer_kind.is_cpu_offloaded() {
+            let max_param_numel = (v * d)
+                .max(two_f * d)
+                .max(d_qkv * d)
+                .max(d * d)
+                .max(d * f)
+                .max(d);
+            let bytes = offload_vram_staging_bytes(cfg.optimizer_kind, max_param_numel)
+                .expect("validated offloaded optimizer kind");
+            Some(r3_base.alloc(bytes))
+        } else {
+            None
+        };
         let phase_base = r3_base.total_aligned();
 
         // Phase_LM: active ONLY during chunked LM head Fwd/CE/dX/dW + inline optimizer(w_lm).
@@ -5434,6 +5453,7 @@ impl ActivationPlan {
             d_x_r,
             d_branch_r,
             adafactor_scratch_r,
+            offload_staging_r,
             logits_r,
             dw_lm_r,
             dqkv_r,
@@ -5535,6 +5555,7 @@ struct TransientBuffers {
     d_x: BufferSlice,
     d_branch: BufferSlice,
     adafactor_scratch: Option<BufferSlice>,
+    offload_staging: Option<BufferSlice>,
     // Phase_LM overlay
     logits: BufferSlice,
     dw_lm: Option<BufferSlice>,
@@ -5669,7 +5690,7 @@ fn u32_as_bytes(s: &[u32]) -> &[u8] {
 
 /// Default element chunk size for CPU-offloaded 8-bit/4-bit AdamW staging (16M params:
 /// ~32.5 MiB/slot for 8-bit, ~17.0 MiB/slot for 4-bit; multiple of 256).
-pub const DEFAULT_OFFLOAD_CHUNK_ELEMS: usize = 16 * 1024 * 1024;
+pub const DEFAULT_OFFLOAD_CHUNK_ELEMS: usize = OFFLOAD_CHUNK_ELEMS;
 
 #[inline]
 fn opt_vram_state_sizes(
@@ -5703,10 +5724,10 @@ fn opt_vram_state_sizes(
 
 #[inline]
 fn opt_host_state_bytes(kind: OptimizerKind, numel: usize) -> usize {
-    match kind {
-        OptimizerKind::AdamW8BitCpuOffload => 2 * quant8_layout(numel).total_bytes,
-        OptimizerKind::AdamW4BitCpuOffload => 2 * quant4_layout(numel).total_bytes,
-        _ => 0,
+    if kind.is_cpu_offloaded() {
+        offload_param_host_bytes(kind, numel).expect("validated cpu-offloaded kind")
+    } else {
+        0
     }
 }
 
@@ -5815,9 +5836,7 @@ pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<Transforme
 
     // Pinned host staging for offload: 4 chunks (2 H2D + 2 D2H) of min(max_param_numel, chunk)
     let host_staging_bytes = if cfg.optimizer_kind.is_cpu_offloaded() {
-        let chunk_elems = max_param_numel.min(DEFAULT_OFFLOAD_CHUNK_ELEMS);
-        let one_chunk_mv = opt_host_state_bytes(cfg.optimizer_kind, chunk_elems);
-        4 * one_chunk_mv
+        offload_host_staging_bytes(cfg.optimizer_kind, max_param_numel)?
     } else {
         0
     };
@@ -5856,6 +5875,7 @@ enum EngineOptimizer {
         f32_mat_k: AdafactorF32MatrixKernel,
         q4_mat_k: AdafactorQ4Kernel,
     },
+    CpuOffload(Box<CpuOffloadOptimizer>),
 }
 
 // ============================================================================
@@ -5868,6 +5888,9 @@ pub struct Transformer4BitEngine {
     pub(crate) cfg: Transformer4BitConfig,
     effective_remat_policy: RematPolicy,
     effective_lm_head_chunk_tokens: usize,
+    // Declared BEFORE `arena` so `CpuOffloadOptimizer` (GpuEvents + PinnedBuffers) always
+    // synchronizes and drops cleanly before VRAM is freed.
+    optimizer: EngineOptimizer,
     pub(crate) arena: ThreeRegionArena,
     pub(crate) vram_stats: TransformerVramStats,
     pub(crate) memory_stats: TransformerMemoryStats,
@@ -5890,7 +5913,6 @@ pub struct Transformer4BitEngine {
     gemm_f32_tn_accum: Option<GemmF32Kernel>,
     flash_fwd: FlashAttnFwdKernel,
     flash_bwd: FlashAttnBwdKernel,
-    optimizer: EngineOptimizer,
     emb_fwd: EmbeddingFwdKernel,
     emb_fwd_f16: Option<EmbeddingFwdF16Kernel>,
     emb_fwd_q4: Option<EmbeddingFwdQ4Kernel>,
@@ -5915,6 +5937,20 @@ impl Transformer4BitEngine {
     /// deterministic Q4 & FP32 weights, and zeroes all gradient accumulators and optimizer states.
     pub fn new(ctx: &DeviceContext, cfg: Transformer4BitConfig) -> Result<Self> {
         cfg.validate()?;
+
+        // Fail fast on host DDR4 RAM budget BEFORE allocating GPU VRAM or host buffers!
+        let planned_mem = plan_transformer_memory(&cfg)?;
+        if let Some(max_host) = cfg.max_host_ram_bytes {
+            if planned_mem.total_host_bytes > max_host {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "planned host memory ({} B = opt {} B + staging {} B) exceeds max_host_ram_bytes ({} B)",
+                    planned_mem.total_host_bytes,
+                    planned_mem.host_opt_bytes,
+                    planned_mem.host_staging_bytes,
+                    max_host
+                )));
+            }
+        }
 
         // 1. Compile all kernels upfront
         let gemm_q4_nt = GemmQ4Kernel::compile(
@@ -5960,30 +5996,27 @@ impl Transformer4BitEngine {
             group_size: cfg.q4_group_size,
             arch: cfg.arch,
         };
-        let optimizer = match cfg.optimizer_kind {
-            OptimizerKind::AdamWFp32 => EngineOptimizer::Fp32 {
+        let mut optimizer = match cfg.optimizer_kind {
+            OptimizerKind::AdamWFp32 => Some(EngineOptimizer::Fp32 {
                 f32_k: AdamWF32Kernel::compile(ctx, cfg.arch)?,
                 q4_k: AdamWQ4StochasticKernel::compile(ctx, q4_opt_cfg)?,
-            },
-            OptimizerKind::AdamW8Bit => EngineOptimizer::Quant8 {
+            }),
+            OptimizerKind::AdamW8Bit => Some(EngineOptimizer::Quant8 {
                 f32_k: AdamW8BitF32Kernel::compile(ctx, cfg.arch)?,
                 q4_k: AdamW8BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
-            },
-            OptimizerKind::AdamW4Bit => EngineOptimizer::Quant4 {
+            }),
+            OptimizerKind::AdamW4Bit => Some(EngineOptimizer::Quant4 {
                 f32_k: AdamW4BitF32Kernel::compile(ctx, cfg.arch)?,
                 q4_k: AdamW4BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
-            },
-            OptimizerKind::Adafactor => EngineOptimizer::Adafactor {
+            }),
+            OptimizerKind::Adafactor => Some(EngineOptimizer::Adafactor {
                 vec_k: AdafactorF32VectorKernel::compile(ctx, cfg.arch)?,
                 factors_k: AdafactorFactors2DKernel::compile(ctx, cfg.arch)?,
                 f32_mat_k: AdafactorF32MatrixKernel::compile(ctx, cfg.arch)?,
                 q4_mat_k: AdafactorQ4Kernel::compile(ctx, q4_opt_cfg)?,
-            },
-            OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => {
-                return Err(CodegenError::InvalidConfig(
-                    "CPU-offloaded optimizer not yet enabled in Phase 2 (lands in Phase 3)".into(),
-                ));
-            }
+            }),
+            // Constructed after ThreeRegionArena provides Region 3 staging slice.
+            OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => None,
         };
         let emb_fwd = EmbeddingFwdKernel::compile(ctx, cfg.arch)?;
         let (emb_fwd_q4, emb_fwd_q4_f16) = if cfg.q4_embeddings {
@@ -6185,21 +6218,17 @@ impl Transformer4BitEngine {
             region3_transient_bytes: arena.transient_region().len,
             total_vram_bytes: arena.total_bytes(),
         };
-        let memory_stats = TransformerMemoryStats {
-            vram: vram_stats,
-            host_opt_bytes: 0,
-            host_staging_bytes: 0,
-            total_host_bytes: 0,
-        };
-
-        // 6. Resolve Region 1 slices
-        let mk_param = |w: (usize, usize),
-                        g: Option<(usize, usize)>,
-                        mv: ((usize, usize), (usize, usize)),
-                        numel: usize,
-                        rows: usize,
-                        cols: usize|
+        // 6. Resolve Region 1 slices & assign canonical param_ids
+        let mut param_numels: Vec<usize> = Vec::with_capacity(6 * cfg.n_layers + 3);
+        let mut mk_param = |w: (usize, usize),
+                            g: Option<(usize, usize)>,
+                            mv: ((usize, usize), (usize, usize)),
+                            numel: usize,
+                            rows: usize,
+                            cols: usize|
          -> Result<ParamBuffers> {
+            let param_id = param_numels.len();
+            param_numels.push(numel);
             Ok(ParamBuffers {
                 w: arena.layout().weight_subslice(w.0, w.1)?,
                 grad: match g {
@@ -6211,9 +6240,22 @@ impl Transformer4BitEngine {
                 numel,
                 rows,
                 cols,
+                param_id,
             })
         };
 
+        let untied_w_emb = if cfg.tie_embeddings {
+            None
+        } else {
+            Some(mk_param(
+                w_emb_r.expect("untied w_emb weight"),
+                g_emb_r,
+                mv_emb_r.expect("untied w_emb opt"),
+                v * d,
+                v,
+                d,
+            )?)
+        };
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
             let lw = layer_w_r[l];
@@ -6230,18 +6272,7 @@ impl Transformer4BitEngine {
         }
         let gamma_final = mk_param(gamma_final_w_r, gamma_final_g_r, mv_gamma_final_r, d, 1, d)?;
         let w_lm = mk_param(w_lm_w_r, w_lm_g_r, mv_w_lm_r, v * d, v, d)?;
-        let w_emb = if cfg.tie_embeddings {
-            w_lm
-        } else {
-            mk_param(
-                w_emb_r.expect("untied w_emb weight"),
-                g_emb_r,
-                mv_emb_r.expect("untied w_emb opt"),
-                v * d,
-                v,
-                d,
-            )?
-        };
+        let w_emb = untied_w_emb.unwrap_or(w_lm);
 
         // 7. Resolve Region 3 transient slices (base + 3 phase-disjoint overlays)
         let tsub = |r: (usize, usize)| -> Result<BufferSlice> {
@@ -6261,6 +6292,7 @@ impl Transformer4BitEngine {
             d_x: tsub(act_plan.d_x_r)?,
             d_branch: tsub(act_plan.d_branch_r)?,
             adafactor_scratch: tsub_opt(act_plan.adafactor_scratch_r)?,
+            offload_staging: tsub_opt(act_plan.offload_staging_r)?,
             logits: tsub(act_plan.logits_r)?,
             dw_lm: tsub_opt(act_plan.dw_lm_r)?,
             dqkv: tsub(act_plan.dqkv_r)?,
@@ -6276,10 +6308,38 @@ impl Transformer4BitEngine {
             g_emb: tsub_opt(act_plan.g_emb_r)?,
         };
 
+        let (optimizer, host_opt_bytes, host_staging_bytes) = match optimizer.take() {
+            Some(opt_eng) => (opt_eng, 0usize, 0usize),
+            None => {
+                let staging_vram = tmp
+                    .offload_staging
+                    .expect("offload_staging allocated for CPU-offloaded optimizer");
+                let offload = CpuOffloadOptimizer::new(
+                    ctx,
+                    cfg.optimizer_kind,
+                    cfg.q4_group_size,
+                    cfg.arch,
+                    &param_numels,
+                    staging_vram,
+                    cfg.max_host_ram_bytes,
+                )?;
+                let ho = offload.host_opt_bytes();
+                let hs = offload.host_staging_bytes();
+                (EngineOptimizer::CpuOffload(Box::new(offload)), ho, hs)
+            }
+        };
+        let memory_stats = TransformerMemoryStats {
+            vram: vram_stats,
+            host_opt_bytes,
+            host_staging_bytes,
+            total_host_bytes: host_opt_bytes + host_staging_bytes,
+        };
+
         let engine = Self {
             cfg,
             effective_remat_policy,
             effective_lm_head_chunk_tokens,
+            optimizer,
             arena,
             vram_stats,
             memory_stats,
@@ -6296,7 +6356,6 @@ impl Transformer4BitEngine {
             gemm_f32_tn_accum,
             flash_fwd,
             flash_bwd,
-            optimizer,
             emb_fwd,
             emb_fwd_f16,
             emb_fwd_q4,
@@ -6442,6 +6501,40 @@ impl Transformer4BitEngine {
     #[inline]
     pub fn arena(&self) -> &ThreeRegionArena {
         &self.arena
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn offload(&self) -> Option<&CpuOffloadOptimizer> {
+        match &self.optimizer {
+            EngineOptimizer::CpuOffload(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn offload_mut(&mut self) -> Option<&mut CpuOffloadOptimizer> {
+        match &mut self.optimizer {
+            EngineOptimizer::CpuOffload(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn prefetch_param_if_offloaded(&mut self, ctx: &DeviceContext, param_id: usize) -> Result<()> {
+        if let EngineOptimizer::CpuOffload(ref mut offload) = self.optimizer {
+            offload.prefetch_param(ctx, self.arena.arena(), param_id)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn flush_offload_writebacks(&mut self) -> Result<()> {
+        if let EngineOptimizer::CpuOffload(ref mut offload) = self.optimizer {
+            offload.flush_writebacks()?;
+        }
+        Ok(())
     }
 
     /// Returns JIT & occupancy resource statistics for all compiled kernels in this engine.
@@ -6720,6 +6813,11 @@ impl Transformer4BitEngine {
                     OPTIMIZER_THREADS,
                     0,
                 );
+            }
+            EngineOptimizer::CpuOffload(offload) => {
+                for (name, st, occ, smem) in offload.kernel_jit_stats() {
+                    push(name, st, occ, OPTIMIZER_THREADS, smem);
+                }
             }
         }
         push(
@@ -7363,9 +7461,9 @@ impl Transformer4BitEngine {
             ));
         }
         self.validate_tokens(token_ids, target_ids)?;
+        self.forward_backward_async(ctx, token_ids, target_ids, None, None)?;
         let stream = ctx.compute_stream();
         let a = self.arena.arena();
-        self.forward_backward_async(stream, token_ids, target_ids, None, None)?;
         let mut loss_bytes = [0u8; 4];
         unsafe {
             a.copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
@@ -7376,14 +7474,16 @@ impl Transformer4BitEngine {
 
     #[inline]
     fn step_param_f32(
-        &self,
-        stream: &GpuStream,
+        &mut self,
+        ctx: &DeviceContext,
         p: ParamBuffers,
         grad: BufferSlice,
         opt: AdamWParams,
+        next_prefetch_param_id: Option<usize>,
     ) -> Result<()> {
+        let stream = ctx.compute_stream();
         let arena = self.arena.arena();
-        match &self.optimizer {
+        match &mut self.optimizer {
             EngineOptimizer::Fp32 { f32_k, .. } => f32_k.launch(
                 arena,
                 stream,
@@ -7459,24 +7559,36 @@ impl Transformer4BitEngine {
                     )
                 }
             }
+            EngineOptimizer::CpuOffload(offload) => offload.step_param(
+                ctx,
+                arena,
+                p.param_id,
+                p.w,
+                grad,
+                false,
+                opt,
+                next_prefetch_param_id,
+            ),
         }
     }
 
     #[inline]
     fn step_param_q4(
-        &self,
-        stream: &GpuStream,
+        &mut self,
+        ctx: &DeviceContext,
         p: ParamBuffers,
         grad: BufferSlice,
         opt: AdamWParams,
         tensor_idx: u32,
+        next_prefetch_param_id: Option<usize>,
     ) -> Result<()> {
         let mut p_opt = opt;
         p_opt.rng_seed = opt
             .rng_seed
             .wrapping_add(tensor_idx.wrapping_mul(SEED_STRIDE));
+        let stream = ctx.compute_stream();
         let arena = self.arena.arena();
-        match &self.optimizer {
+        match &mut self.optimizer {
             EngineOptimizer::Fp32 { q4_k, .. } => q4_k.launch(
                 arena,
                 stream,
@@ -7537,18 +7649,28 @@ impl Transformer4BitEngine {
                     },
                 )
             }
+            EngineOptimizer::CpuOffload(offload) => offload.step_param(
+                ctx,
+                arena,
+                p.param_id,
+                p.w,
+                grad,
+                true,
+                p_opt,
+                next_prefetch_param_id,
+            ),
         }
     }
 
     fn forward_backward_async(
-        &self,
-        stream: &GpuStream,
+        &mut self,
+        ctx: &DeviceContext,
         token_ids: &[u32],
         target_ids: &[u32],
         inline_opt: Option<AdamWParams>,
         mut prof: Option<&mut StepProfiler<'_>>,
     ) -> Result<()> {
-        let a = self.arena.arena();
+        let stream = ctx.compute_stream();
         let slot_idx = 0usize;
         let t = self.cfg.num_tokens();
         let d = self.cfg.d_model;
@@ -7578,10 +7700,11 @@ impl Transformer4BitEngine {
         )?;
 
         // Zero loss scalar; in non-streaming mode also zero Region 1 atomic-accumulated grads.
-        // In streaming mode, dgamma_scratch (3 KiB) and g_emb (Phase_Emb) are zeroed right before
-        // their respective atomic-add backward kernels so Phase_LM/Phase_Layer/Phase_Emb never alias.
-        a.memset_zero_async(self.tmp.loss_scalar, stream)?;
+        self.arena
+            .arena()
+            .memset_zero_async(self.tmp.loss_scalar, stream)?;
         if !self.cfg.streaming_optimizer {
+            let a = self.arena.arena();
             a.memset_zero_async(self.w_emb.grad.expect("R1 w_emb grad"), stream)?;
             a.memset_zero_async(self.gamma_final.grad.expect("R1 gamma_final grad"), stream)?;
             for lp in &self.layers {
@@ -7592,8 +7715,12 @@ impl Transformer4BitEngine {
 
         // H2D tokens & targets
         unsafe {
-            a.copy_htod_async(tok_slice, u32_as_bytes(token_ids), stream)?;
-            a.copy_htod_async(tgt_slice, u32_as_bytes(target_ids), stream)?;
+            self.arena
+                .arena()
+                .copy_htod_async(tok_slice, u32_as_bytes(token_ids), stream)?;
+            self.arena
+                .arena()
+                .copy_htod_async(tgt_slice, u32_as_bytes(target_ids), stream)?;
         }
 
         // Full fused forward pass: Embedding -> all layers (fused Residual+RMSNorm) -> Final RMSNorm
@@ -7607,9 +7734,16 @@ impl Transformer4BitEngine {
         )?;
 
         // ---- Phase_LM ----
-        // Chunked LM Head Fwd + In-Place Sparse CE Fwd/Bwd + LM Head dX + LM Head dW
-        // LM dX writes into tmp.d_branch so Final RMSNorm Bwd writes cleanly into tmp.d_x.
+        // Prefetch the first inline-updated parameter over PCIe (Rx) while Compute runs Phase_LM!
         let defer_tied_dw = self.cfg.tie_embeddings && self.cfg.streaming_optimizer;
+        if inline_opt.is_some() {
+            let first_pid = if defer_tied_dw {
+                self.layers[self.cfg.n_layers - 1].w_down.param_id
+            } else {
+                self.w_lm.param_id
+            };
+            self.prefetch_param_if_offloaded(ctx, first_pid)?;
+        }
         let dw_lm_buf = if self.cfg.streaming_optimizer {
             self.tmp.dw_lm.expect("Phase_LM dw_lm allocated in streaming mode")
         } else {
@@ -7627,6 +7761,7 @@ impl Transformer4BitEngine {
                 .subslice(chunk_start * d * 4, cur_t * d * 4)?;
             let tgt_chunk = tgt_slice.subslice(chunk_start * 4, cur_t * 4)?;
             let logits_chunk = self.tmp.logits.subslice(0, cur_t * v * 4)?;
+            let a = self.arena.arena();
 
             // LM Head Fwd (Q4 NT)
             self.gemm_q4_nt.launch(
@@ -7675,9 +7810,6 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDx)?;
             }
 
-            // LM Head Bwd dW (F32 TN): chunk 0 overwrites (beta=0), chunks >0 accumulate
-            // directly in-place via EpilogueKind::Accumulate (zero duplicate dw_lm_chunk!).
-            // Skipped here when defer_tied_dw=true (accumulated with dW_emb in Phase_Emb).
             if !defer_tied_dw {
                 if chunk_start == 0 {
                     self.gemm_f32_tn.launch(
@@ -7721,12 +7853,15 @@ impl Transformer4BitEngine {
         // Inline optimizer(w_lm) strictly AFTER all chunks finish using pre-update w_lm!
         if !defer_tied_dw {
             if let Some(opt) = inline_opt {
+                let w_lm = self.w_lm;
+                let next_pid = Some(self.gamma_final.param_id);
                 self.step_param_q4(
-                    stream,
-                    self.w_lm,
+                    ctx,
+                    w_lm,
                     dw_lm_buf,
                     opt,
                     (4 * self.cfg.n_layers + 1) as u32,
+                    next_pid,
                 )?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
@@ -7741,17 +7876,17 @@ impl Transformer4BitEngine {
                 .tmp
                 .dgamma_final_tied
                 .expect("dgamma_final_tied allocated for tied streaming");
-            a.memset_zero_async(dg, stream)?;
+            self.arena.arena().memset_zero_async(dg, stream)?;
             dg
         } else if let Some(dg) = self.tmp.dgamma_scratch {
-            a.memset_zero_async(dg, stream)?;
+            self.arena.arena().memset_zero_async(dg, stream)?;
             dg
         } else {
             self.gamma_final.grad.expect("R1 gamma_final grad")
         };
         if let Some(ref k) = self.rmsnorm_bwd_f16 {
             k.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 x_final_in,
                 self.gamma_final.w,
@@ -7765,7 +7900,7 @@ impl Transformer4BitEngine {
             )?;
         } else {
             self.rmsnorm_bwd.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 x_final_in,
                 self.gamma_final.w,
@@ -7781,11 +7916,11 @@ impl Transformer4BitEngine {
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
-        // In defer_tied_dw mode, delay stepping gamma_final until Phase_Emb recomputes x_norm
-        // using the exact pre-update gamma_final!
         if !defer_tied_dw {
             if let Some(opt) = inline_opt {
-                self.step_param_f32(stream, self.gamma_final, d_gamma_final_buf, opt)?;
+                let gf = self.gamma_final;
+                let next_pid = Some(self.layers[self.cfg.n_layers - 1].w_down.param_id);
+                self.step_param_f32(ctx, gf, d_gamma_final_buf, opt, next_pid)?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
@@ -7799,8 +7934,9 @@ impl Transformer4BitEngine {
         let f_u32 = f as u32;
         let two_f_u32 = 2 * f_u32;
 
+        let dw_scratch_opt = self.tmp.dw_scratch;
         let dw_buf = |p: ParamBuffers| -> Result<BufferSlice> {
-            if let Some(scratch) = self.tmp.dw_scratch {
+            if let Some(scratch) = dw_scratch_opt {
                 Ok(scratch.subslice(0, p.numel * 4)?)
             } else {
                 Ok(p.grad.expect("R1 param grad"))
@@ -7808,19 +7944,17 @@ impl Transformer4BitEngine {
         };
 
         for l in (0..self.cfg.n_layers).rev() {
-            let lp = &self.layers[l];
+            let lp = self.layers[l];
             let x_in = self.resolve_layer_x_in(slot_idx, l)?;
             let work = self.resolve_layer_work(slot_idx, l)?;
 
             let (swiglu_src, x_norm2_src) = if !self.layer_is_saved(l) {
-                // Recompute checkpointed layer into Region 3 (leaves x_norm2 in tmp.x_norm & swiglu in tmp.swiglu)
                 self.recompute_layer(stream, l, x_in, work, prof.as_deref_mut())?;
                 (self.tmp.swiglu, self.tmp.x_norm)
             } else if let (Some(sw), Some(xn2)) = (work.swiglu, work.x_norm2) {
-                // RematPolicy::None — zero recompute!
                 (sw, xn2)
             } else {
-                // RematPolicy::CheapRemat / saved layer in EveryK: recompute only cheap 1-pass ops
+                let a = self.arena.arena();
                 if let Some(ref swi_f16) = self.swiglu_fwd_f16 {
                     swi_f16.launch(a, stream, work.gate_up, self.tmp.swiglu, t_u32, f_u32)?;
                 } else {
@@ -7865,10 +7999,9 @@ impl Transformer4BitEngine {
             };
 
             // ---- FFN Backward ----
-            // dW_down [D, F] = d_x [T, D]^T @ swiglu [T, F] (must precede d_swiglu which overwrites tmp.swiglu)
             let dw_down_buf = dw_buf(lp.w_down)?;
             self.gemm_f32_tn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_x,
@@ -7884,9 +8017,8 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // d_swiglu [T, F] = d_x [T, D] @ w_down [D, F] (pre-update w_down! writes into tmp.swiglu)
             self.gemm_q4_nn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmQ4LaunchArgs::gemm_2d(
                     self.tmp.d_x,
@@ -7902,7 +8034,14 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDx)?;
             }
             if let Some(opt) = inline_opt {
-                self.step_param_q4(stream, lp.w_down, dw_down_buf, opt, (4 * l + 4) as u32)?;
+                self.step_param_q4(
+                    ctx,
+                    lp.w_down,
+                    dw_down_buf,
+                    opt,
+                    (4 * l + 4) as u32,
+                    Some(lp.w_gate_up.param_id),
+                )?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
@@ -7911,7 +8050,7 @@ impl Transformer4BitEngine {
             // Fused SwiGLU Backward -> tmp.d_gate_up [T, 2*F] (FP32)
             if let Some(ref swi_bwd_f16) = self.swiglu_bwd_f16 {
                 swi_bwd_f16.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     self.tmp.swiglu,
                     work.gate_up,
@@ -7921,7 +8060,7 @@ impl Transformer4BitEngine {
                 )?;
             } else {
                 self.swiglu_bwd.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     self.tmp.swiglu,
                     work.gate_up,
@@ -7934,10 +8073,10 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
 
-            // Fused dW_gate_up [2*F, D] = d_gate_up [T, 2*F]^T @ x_norm2 [T, D]
+            // Fused dW_gate_up [2*F, D]
             let dw_gate_up_buf = dw_buf(lp.w_gate_up)?;
             self.gemm_f32_tn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_gate_up,
@@ -7953,9 +8092,8 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // Fused d_x_norm2 [T, D] = d_gate_up [T, 2*F] @ w_gate_up [2*F, D] (pre-update w_gate_up!)
             self.gemm_q4_nn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmQ4LaunchArgs::gemm_2d(
                     self.tmp.d_gate_up,
@@ -7972,27 +8110,28 @@ impl Transformer4BitEngine {
             }
             if let Some(opt) = inline_opt {
                 self.step_param_q4(
-                    stream,
+                    ctx,
                     lp.w_gate_up,
                     dw_gate_up_buf,
                     opt,
                     (4 * l + 3) as u32,
+                    Some(lp.gamma2.param_id),
                 )?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
             }
 
-            // RMSNorm 2 Backward (accumulate onto residual tmp.d_x!)
+            // RMSNorm 2 Backward
             let dg2_buf = if let Some(dg) = self.tmp.dgamma_scratch {
-                a.memset_zero_async(dg, stream)?;
+                self.arena.arena().memset_zero_async(dg, stream)?;
                 dg
             } else {
                 lp.gamma2.grad.expect("R1 gamma2 grad")
             };
             if let Some(ref k) = self.rmsnorm_bwd_f16 {
                 k.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     work.x_mid,
                     lp.gamma2.w,
@@ -8006,7 +8145,7 @@ impl Transformer4BitEngine {
                 )?;
             } else {
                 self.rmsnorm_bwd.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     work.x_mid,
                     lp.gamma2.w,
@@ -8023,17 +8162,16 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
             if let Some(opt) = inline_opt {
-                self.step_param_f32(stream, lp.gamma2, dg2_buf, opt)?;
+                self.step_param_f32(ctx, lp.gamma2, dg2_buf, opt, Some(lp.w_o.param_id))?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
             }
 
             // ---- Attention Backward ----
-            // dW_o [D, D] = d_x [T, D]^T @ attn_o [T, D]
             let dw_o_buf = dw_buf(lp.w_o)?;
             self.gemm_f32_tn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.d_x,
@@ -8049,9 +8187,8 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // d_attn_o [T, D] = d_x [T, D] @ w_o [D, D] (pre-update w_o!)
             self.gemm_q4_nn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmQ4LaunchArgs::gemm_2d(
                     self.tmp.d_x,
@@ -8067,13 +8204,20 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDx)?;
             }
             if let Some(opt) = inline_opt {
-                self.step_param_q4(stream, lp.w_o, dw_o_buf, opt, (4 * l + 2) as u32)?;
+                self.step_param_q4(
+                    ctx,
+                    lp.w_o,
+                    dw_o_buf,
+                    opt,
+                    (4 * l + 2) as u32,
+                    Some(lp.w_qkv.param_id),
+                )?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
             }
 
-            // FlashAttention-2 Backward (fused inverse RoPE, causal, zero-copy strided packed QKV/dQKV)
+            // FlashAttention-2 Backward
             let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
                 work.qkv,
                 self.cfg.n_heads as u32,
@@ -8105,16 +8249,20 @@ impl Transformer4BitEngine {
                 rope_theta: self.cfg.rope_theta,
                 pos_offset: 0,
             };
-            self.flash_bwd
-                .launch_with_strides(a, stream, &bwd_args, Some(qkv_strides))?;
+            self.flash_bwd.launch_with_strides(
+                self.arena.arena(),
+                stream,
+                &bwd_args,
+                Some(qkv_strides),
+            )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdAttn)?;
             }
 
-            // Use saved x_norm1 (RematPolicy::None) or recompute into tmp.x_norm (pre-update gamma1!)
             let x_norm1_src = if let Some(xn1) = work.x_norm1 {
                 xn1
             } else {
+                let a = self.arena.arena();
                 if let Some(ref k) = self.rmsnorm_fwd_f16 {
                     k.launch(
                         a,
@@ -8146,10 +8294,9 @@ impl Transformer4BitEngine {
                 self.tmp.x_norm
             };
 
-            // Fused dW_qkv [D_qkv, D] = dqkv [T, D_qkv]^T @ x_norm1 [T, D] (F32 TN)
             let dw_qkv_buf = dw_buf(lp.w_qkv)?;
             self.gemm_f32_tn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmF32LaunchArgs::gemm_2d(
                     self.tmp.dqkv,
@@ -8165,9 +8312,8 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            // Fused d_x_norm1 [T, D] = dqkv [T, D_qkv] @ w_qkv [D_qkv, D] (pre-update w_qkv!)
             self.gemm_q4_nn.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 &GemmQ4LaunchArgs::gemm_2d(
                     self.tmp.dqkv,
@@ -8183,22 +8329,29 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::BwdDx)?;
             }
             if let Some(opt) = inline_opt {
-                self.step_param_q4(stream, lp.w_qkv, dw_qkv_buf, opt, (4 * l + 1) as u32)?;
+                self.step_param_q4(
+                    ctx,
+                    lp.w_qkv,
+                    dw_qkv_buf,
+                    opt,
+                    (4 * l + 1) as u32,
+                    Some(lp.gamma1.param_id),
+                )?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
             }
 
-            // RMSNorm 1 Backward (accumulate onto residual tmp.d_x!)
+            // RMSNorm 1 Backward
             let dg1_buf = if let Some(dg) = self.tmp.dgamma_scratch {
-                a.memset_zero_async(dg, stream)?;
+                self.arena.arena().memset_zero_async(dg, stream)?;
                 dg
             } else {
                 lp.gamma1.grad.expect("R1 gamma1 grad")
             };
             if let Some(ref k) = self.rmsnorm_bwd_f16 {
                 k.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     x_in,
                     lp.gamma1.w,
@@ -8212,7 +8365,7 @@ impl Transformer4BitEngine {
                 )?;
             } else {
                 self.rmsnorm_bwd.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     x_in,
                     lp.gamma1.w,
@@ -8229,7 +8382,14 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
             if let Some(opt) = inline_opt {
-                self.step_param_f32(stream, lp.gamma1, dg1_buf, opt)?;
+                let next_pid = if l > 0 {
+                    Some(self.layers[l - 1].w_down.param_id)
+                } else if defer_tied_dw {
+                    Some(self.gamma_final.param_id)
+                } else {
+                    Some(self.w_emb.param_id)
+                };
+                self.step_param_f32(ctx, lp.gamma1, dg1_buf, opt, next_pid)?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
@@ -8237,17 +8397,20 @@ impl Transformer4BitEngine {
         }
 
         // ---- Phase_Emb (Phase_Layer is now dead) ----
-        // Embedding Backward + optional inline optimizer(w_emb / tied w_lm)
         if defer_tied_dw {
-            // Tied streaming mode: accumulate dW_emb + dW_lm into Phase_LM's dw_lm_buf (reusing
-            // the Phase_LM overlay so zero extra [V, D] buffer is allocated!).
-            a.memset_zero_async(dw_lm_buf, stream)?;
-            self.emb_bwd
-                .launch(a, stream, self.tmp.d_x, tok_slice, dw_lm_buf, t_u32, d_u32)?;
-            // Recompute final x_norm from saved x_final_in + pre-update gamma_final
+            self.arena.arena().memset_zero_async(dw_lm_buf, stream)?;
+            self.emb_bwd.launch(
+                self.arena.arena(),
+                stream,
+                self.tmp.d_x,
+                tok_slice,
+                dw_lm_buf,
+                t_u32,
+                d_u32,
+            )?;
             if let Some(ref k) = self.rmsnorm_fwd_f16 {
                 k.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     x_final_in,
                     self.gamma_final.w,
@@ -8259,7 +8422,7 @@ impl Transformer4BitEngine {
                 )?;
             } else {
                 self.rmsnorm_fwd.launch(
-                    a,
+                    self.arena.arena(),
                     stream,
                     x_final_in,
                     self.gamma_final.w,
@@ -8273,28 +8436,25 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
-            // Now pre-update gamma_final is no longer needed; apply deferred gamma_final step!
             if let Some(opt) = inline_opt {
-                self.step_param_f32(stream, self.gamma_final, d_gamma_final_buf, opt)?;
+                let gf = self.gamma_final;
+                let next_pid = Some(self.w_lm.param_id);
+                self.step_param_f32(ctx, gf, d_gamma_final_buf, opt, next_pid)?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
                 }
             }
-            // Re-run chunked LM head Fwd + CE -> d_logits and accumulate dW_lm onto dW_emb!
             let loss_dummy = self
                 .tmp
                 .loss_dummy
                 .expect("loss_dummy allocated for tied streaming");
-            let gemm_accum = self
-                .gemm_f32_tn_accum
-                .as_ref()
-                .expect("gemm_f32_tn_accum compiled for tied streaming");
             let mut cs = 0usize;
             while cs < t {
                 let cur_t = (t - cs).min(chunk_t);
                 let x_chunk = self.tmp.x_norm.subslice(cs * d * 4, cur_t * d * 4)?;
                 let tgt_chunk = tgt_slice.subslice(cs * 4, cur_t * 4)?;
                 let logits_chunk = self.tmp.logits.subslice(0, cur_t * v * 4)?;
+                let a = self.arena.arena();
                 self.gemm_q4_nt.launch(
                     a,
                     stream,
@@ -8321,46 +8481,50 @@ impl Transformer4BitEngine {
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::LmHeadCe)?;
                 }
-                gemm_accum.launch(
-                    a,
-                    stream,
-                    &GemmF32LaunchArgs::gemm_2d(
-                        logits_chunk,
-                        x_chunk,
-                        dw_lm_buf,
-                        None,
-                        v as u32,
-                        d as u32,
-                        cur_t as u32,
-                    ),
-                )?;
+                self.gemm_f32_tn_accum
+                    .as_ref()
+                    .expect("gemm_f32_tn_accum compiled for tied streaming")
+                    .launch(
+                        a,
+                        stream,
+                        &GemmF32LaunchArgs::gemm_2d(
+                            logits_chunk,
+                            x_chunk,
+                            dw_lm_buf,
+                            None,
+                            v as u32,
+                            d as u32,
+                            cur_t as u32,
+                        ),
+                    )?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::BwdDw)?;
                 }
                 cs += cur_t;
             }
             if let Some(opt) = inline_opt {
+                let w_lm = self.w_lm;
                 self.step_param_q4(
-                    stream,
-                    self.w_lm,
+                    ctx,
+                    w_lm,
                     dw_lm_buf,
                     opt,
                     (4 * self.cfg.n_layers + 1) as u32,
+                    None,
                 )?;
                 if let Some(p) = prof {
                     p.mark(ProfBucket::Optimizer)?;
                 }
             }
         } else {
-            // Untied (streaming or non-streaming) OR tied non-streaming (accumulates onto w_lm.grad)
             let g_emb_buf = if let Some(ge) = self.tmp.g_emb {
-                a.memset_zero_async(ge, stream)?;
+                self.arena.arena().memset_zero_async(ge, stream)?;
                 ge
             } else {
                 self.w_emb.grad.expect("R1 w_emb grad")
             };
             self.emb_bwd.launch(
-                a,
+                self.arena.arena(),
                 stream,
                 self.tmp.d_x,
                 tok_slice,
@@ -8372,10 +8536,11 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
             if let Some(opt) = inline_opt {
+                let w_emb = self.w_emb;
                 if self.cfg.q4_embeddings {
-                    self.step_param_q4(stream, self.w_emb, g_emb_buf, opt, 0)?;
+                    self.step_param_q4(ctx, w_emb, g_emb_buf, opt, 0, None)?;
                 } else {
-                    self.step_param_f32(stream, self.w_emb, g_emb_buf, opt)?;
+                    self.step_param_f32(ctx, w_emb, g_emb_buf, opt, None)?;
                 }
                 if let Some(p) = prof {
                     p.mark(ProfBucket::Optimizer)?;
@@ -8386,60 +8551,89 @@ impl Transformer4BitEngine {
         Ok(())
     }
 
-    fn optimizer_step_async(&self, stream: &GpuStream, opt: AdamWParams) -> Result<()> {
+    fn optimizer_step_async(&mut self, ctx: &DeviceContext, opt: AdamWParams) -> Result<()> {
         opt.validate()?;
+        let n_layers = self.cfg.n_layers;
         if !self.cfg.tie_embeddings {
-            let g_emb = self.w_emb.grad.expect("R1 w_emb grad");
+            let w_emb = self.w_emb;
+            let g_emb = w_emb.grad.expect("R1 w_emb grad");
+            let next_pid = Some(self.layers[0].gamma1.param_id);
             if self.cfg.q4_embeddings {
-                self.step_param_q4(stream, self.w_emb, g_emb, opt, 0)?;
+                self.step_param_q4(ctx, w_emb, g_emb, opt, 0, next_pid)?;
             } else {
-                self.step_param_f32(stream, self.w_emb, g_emb, opt)?;
+                self.step_param_f32(ctx, w_emb, g_emb, opt, next_pid)?;
             }
         }
-        for (l, lp) in self.layers.iter().enumerate() {
-            self.step_param_f32(stream, lp.gamma1, lp.gamma1.grad.expect("R1 gamma1 grad"), opt)?;
+        for l in 0..n_layers {
+            let lp = self.layers[l];
+            let next_after_layer = if l + 1 < n_layers {
+                Some(self.layers[l + 1].gamma1.param_id)
+            } else {
+                Some(self.gamma_final.param_id)
+            };
+            self.step_param_f32(
+                ctx,
+                lp.gamma1,
+                lp.gamma1.grad.expect("R1 gamma1 grad"),
+                opt,
+                Some(lp.w_qkv.param_id),
+            )?;
             self.step_param_q4(
-                stream,
+                ctx,
                 lp.w_qkv,
                 lp.w_qkv.grad.expect("R1 w_qkv grad"),
                 opt,
                 (4 * l + 1) as u32,
+                Some(lp.w_o.param_id),
             )?;
             self.step_param_q4(
-                stream,
+                ctx,
                 lp.w_o,
                 lp.w_o.grad.expect("R1 w_o grad"),
                 opt,
                 (4 * l + 2) as u32,
+                Some(lp.gamma2.param_id),
             )?;
-            self.step_param_f32(stream, lp.gamma2, lp.gamma2.grad.expect("R1 gamma2 grad"), opt)?;
+            self.step_param_f32(
+                ctx,
+                lp.gamma2,
+                lp.gamma2.grad.expect("R1 gamma2 grad"),
+                opt,
+                Some(lp.w_gate_up.param_id),
+            )?;
             self.step_param_q4(
-                stream,
+                ctx,
                 lp.w_gate_up,
                 lp.w_gate_up.grad.expect("R1 w_gate_up grad"),
                 opt,
                 (4 * l + 3) as u32,
+                Some(lp.w_down.param_id),
             )?;
             self.step_param_q4(
-                stream,
+                ctx,
                 lp.w_down,
                 lp.w_down.grad.expect("R1 w_down grad"),
                 opt,
                 (4 * l + 4) as u32,
+                next_after_layer,
             )?;
         }
+        let gf = self.gamma_final;
+        let w_lm = self.w_lm;
         self.step_param_f32(
-            stream,
-            self.gamma_final,
-            self.gamma_final.grad.expect("R1 gamma_final grad"),
+            ctx,
+            gf,
+            gf.grad.expect("R1 gamma_final grad"),
             opt,
+            Some(w_lm.param_id),
         )?;
         self.step_param_q4(
-            stream,
-            self.w_lm,
-            self.w_lm.grad.expect("R1 w_lm grad"),
+            ctx,
+            w_lm,
+            w_lm.grad.expect("R1 w_lm grad"),
             opt,
-            (4 * self.cfg.n_layers + 1) as u32,
+            (4 * n_layers + 1) as u32,
+            None,
         )?;
         Ok(())
     }
@@ -8456,21 +8650,23 @@ impl Transformer4BitEngine {
     ) -> Result<f32> {
         self.validate_tokens(token_ids, target_ids)?;
         opt.validate()?;
-        let stream = ctx.compute_stream();
-        let a = self.arena.arena();
 
         if self.cfg.streaming_optimizer {
-            self.forward_backward_async(stream, token_ids, target_ids, Some(opt), None)?;
+            self.forward_backward_async(ctx, token_ids, target_ids, Some(opt), None)?;
         } else {
-            self.forward_backward_async(stream, token_ids, target_ids, None, None)?;
-            self.optimizer_step_async(stream, opt)?;
+            self.forward_backward_async(ctx, token_ids, target_ids, None, None)?;
+            self.optimizer_step_async(ctx, opt)?;
         }
 
+        let stream = ctx.compute_stream();
         let mut loss_bytes = [0u8; 4];
         unsafe {
-            a.copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
+            self.arena
+                .arena()
+                .copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
         }
         stream.synchronize()?;
+        self.flush_offload_writebacks()?;
         Ok(f32::from_le_bytes(loss_bytes))
     }
 
@@ -8485,22 +8681,24 @@ impl Transformer4BitEngine {
         self.validate_tokens(token_ids, target_ids)?;
         opt.validate()?;
         let stream = ctx.compute_stream();
-        let a = self.arena.arena();
 
         let mut prof = StepProfiler::new(ctx, stream)?;
         if self.cfg.streaming_optimizer {
-            self.forward_backward_async(stream, token_ids, target_ids, Some(opt), Some(&mut prof))?;
+            self.forward_backward_async(ctx, token_ids, target_ids, Some(opt), Some(&mut prof))?;
         } else {
-            self.forward_backward_async(stream, token_ids, target_ids, None, Some(&mut prof))?;
-            self.optimizer_step_async(stream, opt)?;
+            self.forward_backward_async(ctx, token_ids, target_ids, None, Some(&mut prof))?;
+            self.optimizer_step_async(ctx, opt)?;
             prof.mark(ProfBucket::Optimizer)?;
         }
 
         let mut loss_bytes = [0u8; 4];
         unsafe {
-            a.copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
+            self.arena
+                .arena()
+                .copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
         }
         stream.synchronize()?;
+        self.flush_offload_writebacks()?;
         let loss = f32::from_le_bytes(loss_bytes);
         prof.finish(loss)
     }
