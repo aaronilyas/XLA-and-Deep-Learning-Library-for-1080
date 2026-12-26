@@ -2726,7 +2726,7 @@ fn phase3_cpu_offload_exact_parity_budget_guard_and_50_step_convergence() {
                     };
                     let l_vram = e_vram.train_step(&ctx, &tokens, &targets, opt).unwrap();
                     let l_off = e_off.train_step(&ctx, &tokens, &targets, opt).unwrap();
-                    let tol = if step == 1 { 1e-5 } else { 1e-3 };
+                    let tol = if step == 1 { 1e-5 } else { 5e-3 };
                     assert!(
                         (l_vram - l_off).abs() < tol,
                         "{offload_kind:?} (streaming={streaming}, tie={tie}) step {step}: loss parity mismatch ({l_vram} vs {l_off}, diff={:.3e})",

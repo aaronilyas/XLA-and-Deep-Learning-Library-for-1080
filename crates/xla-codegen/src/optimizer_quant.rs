@@ -2357,8 +2357,15 @@ mod cpu_tests {
             assert_eq!(v4_dec.len(), numel);
             for (i, (&orig, &dec)) in v_vals.iter().zip(v4_dec.iter()).enumerate() {
                 let s = read_f32_le(&v4, quant4_layout(numel).scales_offset + (i / 128) * 4);
+                // Non-zero second-moment values floor to code `1` (dec.sqrt() == s) to prevent
+                // underflow to v=0; values >= s round to nearest integer within 0.5*s.
+                let bound = if orig > 0.0 && orig.sqrt() < s {
+                    s
+                } else {
+                    0.5 * s
+                };
                 assert!(
-                    (orig.sqrt() - dec.sqrt()).abs() <= 0.5 * s + 1e-5,
+                    (orig.sqrt() - dec.sqrt()).abs() <= bound + 1e-5,
                     "q4_usqrt numel={numel} i={i}: orig={orig} dec={dec} s={s}"
                 );
             }
