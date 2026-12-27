@@ -76,6 +76,8 @@ fn small_cfg(arch: TargetArch) -> Transformer4BitConfig {
         lm_head_chunk_tokens: 64,
         num_slots: 1,
         arch,
+        inference_only: false,
+        skip_weight_init: false,
     }
 }
 

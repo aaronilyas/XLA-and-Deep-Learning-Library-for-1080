@@ -34,8 +34,9 @@ use xla_runtime::{
 
 use crate::arch::{occupancy_from_jit_stats, OccupancyInfo, TargetArch};
 use crate::decode_kv::{
-    kv_cache_bytes, DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs,
-    RopeSplitKvAppendF16Kernel, RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS,
+    kv_cache_bytes, ChunkedCausalAttnGqaF16KvKernel, ChunkedCausalAttnGqaF16KvLaunchArgs,
+    DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs, RopeSplitKvAppendF16Kernel,
+    RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS,
 };
 use crate::embedding_q4::{EmbeddingFwdQ4F16Kernel, EmbeddingFwdQ4Kernel, EMBEDDING_Q4_THREADS};
 use crate::epilogue::EpilogueKind;
@@ -4979,6 +4980,14 @@ pub struct Transformer4BitConfig {
     pub lm_head_chunk_tokens: usize,
     pub num_slots: usize,
     pub arch: TargetArch,
+    /// When `true`, allocates a true zero-optimizer inference engine (`R1_grad = 0`, `R1_opt = 0`,
+    /// `host_opt = 0`, minimal ping-pong `R2`, compact forward/decode `R3`, and skips compiling
+    /// backward and optimizer PTX kernels). Training methods return an error in this mode.
+    pub inference_only: bool,
+    /// When `true`, skips CPU RNG + Q4 weight initialization in [`Transformer4BitEngine::new`]
+    /// (for fast engine reconstruction immediately followed by [`Transformer4BitEngine::import_raw_weights`]
+    /// or [`Transformer4BitEngine::load_weights`]).
+    pub skip_weight_init: bool,
 }
 
 impl Transformer4BitConfig {
@@ -5017,6 +5026,8 @@ impl Transformer4BitConfig {
             lm_head_chunk_tokens: 2048,
             num_slots: 1,
             arch,
+            inference_only: false,
+            skip_weight_init: false,
         }
     }
 
@@ -5053,6 +5064,8 @@ impl Transformer4BitConfig {
             lm_head_chunk_tokens: 256.min(batch_size * seq_len).max(1),
             num_slots: 1,
             arch,
+            inference_only: false,
+            skip_weight_init: false,
         }
     }
 
@@ -5141,6 +5154,20 @@ impl Transformer4BitConfig {
         self
     }
 
+    /// Enables or disables true zero-optimizer inference-only mode.
+    #[inline]
+    pub const fn with_inference_only(mut self, enabled: bool) -> Self {
+        self.inference_only = enabled;
+        self
+    }
+
+    /// Enables or disables skipping CPU RNG + Q4 weight initialization during engine construction.
+    #[inline]
+    pub const fn with_skip_weight_init(mut self, enabled: bool) -> Self {
+        self.skip_weight_init = enabled;
+        self
+    }
+
     /// Returns `true` if layer `layer_idx` skips RoPE (NoPE layer).
     #[inline]
     pub const fn is_nope_layer(&self, layer_idx: usize) -> bool {
@@ -5153,7 +5180,11 @@ impl Transformer4BitConfig {
     /// Effective vocab row-tile size (`Some(tile)` when tiling is active, `None` when untiled).
     #[inline]
     pub const fn effective_lm_head_vocab_tile(&self) -> Option<usize> {
-        if self.streaming_optimizer && self.lm_head_vocab_tile > 0 && self.lm_head_vocab_tile < self.vocab_size {
+        if !self.inference_only
+            && self.streaming_optimizer
+            && self.lm_head_vocab_tile > 0
+            && self.lm_head_vocab_tile < self.vocab_size
+        {
             Some(self.lm_head_vocab_tile)
         } else {
             None
@@ -5231,7 +5262,8 @@ impl Transformer4BitConfig {
                 self.q4_group_size
             )));
         }
-        if (self.optimizer_kind.is_8bit() || self.optimizer_kind.is_4bit())
+        if !self.inference_only
+            && (self.optimizer_kind.is_8bit() || self.optimizer_kind.is_4bit())
             && (!self.q4_group_size.is_power_of_two() || self.q4_group_size > 128)
         {
             return Err(CodegenError::InvalidConfig(format!(
@@ -5578,6 +5610,9 @@ struct SlotOffsets {
     token_ids: (usize, usize),
     target_ids: (usize, usize),
     layer_x_in: Vec<(usize, usize)>,
+    /// Optional second ping-pong residual buffer used in `inference_only` mode (replaces `L+1`
+    /// saved `layer_x_in` + `x_mid` allocations with 2 compact ping-pong residual buffers).
+    x_alt: Option<(usize, usize)>,
     /// Per-layer saved work offsets (`Some` if saved in Region 2, `None` if recomputed via `ckpt_work`).
     layer_work: Vec<Option<LayerWorkOffsets>>,
     x_final_in: (usize, usize),
@@ -5740,6 +5775,78 @@ impl ActivationPlan {
         let mut r2 = BumpPlanner::new();
         let token_ids_r = r2.alloc(t * 4);
         let target_ids_r = r2.alloc(t * 4);
+
+        if cfg.inference_only {
+            // Minimal Region 2 for true zero-optimizer inference:
+            // Only token_ids, target_ids, inv_rms_final, and 2 ping-pong residual buffers
+            // (x_cur / x_alt) — zero L+1 saved layer_x_in buffers and zero layer_work!
+            let x_cur_r = r2.alloc(t * d * resid_elem_bytes);
+            let x_alt_r = r2.alloc(t * d * resid_elem_bytes);
+            let inv_rms_final_r = r2.alloc(t * 4);
+            let slot_bytes = r2.total_aligned();
+            let slot_offsets = SlotOffsets {
+                token_ids: token_ids_r,
+                target_ids: target_ids_r,
+                layer_x_in: vec![x_cur_r; cfg.n_layers],
+                x_alt: Some(x_alt_r),
+                layer_work: vec![None; cfg.n_layers],
+                x_final_in: x_cur_r,
+                inv_rms_final: inv_rms_final_r,
+            };
+
+            // Compact Region 3: ONLY forward/eval/decode buffers (zero backward/optimizer scratch!)
+            let mut r3_base = BumpPlanner::new();
+            let loss_scalar_r = r3_base.alloc(4);
+            let x_norm_r = r3_base.alloc(t * d * 4);
+            let d_x_r = r3_base.alloc(t * d * 4);
+            let d_branch_r = r3_base.alloc(t * d * 4);
+            let phase_base = r3_base.total_aligned();
+
+            let mut p_lm = BumpPlanner { cursor: phase_base };
+            let chunk_t = lm_chunk_tokens.min(t).max(1);
+            let logits_r = p_lm.alloc(chunk_t * v * 4);
+            let phase_lm_end = p_lm.total_aligned();
+
+            let mut p_layer = BumpPlanner { cursor: phase_base };
+            let dqkv_r = p_layer.alloc(t * d_qkv * 4);
+            let d_vec_r = p_layer.alloc(flash_attn_workspace_bytes(
+                cfg.batch_size as u32,
+                cfg.n_heads as u32,
+                cfg.seq_len as u32,
+            ));
+            let swiglu_r = p_layer.alloc(t * f * 4);
+            let d_gate_up_r = p_layer.alloc(t * two_f * 4);
+            let phase_layer_end = p_layer.total_aligned();
+
+            let region3_transient_bytes = phase_lm_end.max(phase_layer_end);
+            return Self {
+                policy,
+                lm_chunk_tokens: chunk_t,
+                slot_offsets,
+                slot_bytes,
+                loss_scalar_r,
+                loss_dummy_r: None,
+                dgamma_final_tied_r: None,
+                x_norm_r,
+                d_x_r,
+                d_branch_r,
+                adafactor_scratch_r: None,
+                offload_staging_r: None,
+                logits_r,
+                dw_lm_r: None,
+                d_logits_tile_r: None,
+                dqkv_r,
+                d_vec_r,
+                swiglu_r,
+                d_gate_up_r,
+                ckpt_work_r: None,
+                dw_scratch_r: None,
+                dgamma_scratch_r: None,
+                g_emb_r: None,
+                region3_transient_bytes,
+            };
+        }
+
         let mut layer_x_in_r = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
             layer_x_in_r.push(r2.alloc(t * d * resid_elem_bytes));
@@ -5762,6 +5869,7 @@ impl ActivationPlan {
             token_ids: token_ids_r,
             target_ids: target_ids_r,
             layer_x_in: layer_x_in_r,
+            x_alt: None,
             layer_work: layer_work_r,
             x_final_in: x_final_in_r,
             inv_rms_final: inv_rms_final_r,
@@ -5910,6 +6018,29 @@ fn resolve_activation_plan(
 ) -> Result<ActivationPlan> {
     let t = cfg.num_tokens();
     let cfg_chunk = cfg.lm_head_chunk_tokens.min(t).max(1);
+    if cfg.inference_only {
+        if let RematPolicy::AutoBudget { budget_bytes } = cfg.requested_remat_policy() {
+            let mut candidates = vec![cfg_chunk];
+            for smaller in [1024usize, 512, 256, 128, 64, 32, 1] {
+                if smaller < cfg_chunk {
+                    candidates.push(smaller);
+                }
+            }
+            let mut min_seen = usize::MAX;
+            for chunk in candidates {
+                let plan = ActivationPlan::build(cfg, RematPolicy::Full, chunk);
+                let total = plan.total_arena_bytes(cfg, region1_total_bytes)?;
+                min_seen = min_seen.min(total);
+                if total <= budget_bytes {
+                    return Ok(plan);
+                }
+            }
+            return Err(CodegenError::InvalidConfig(format!(
+                "AutoBudget VRAM budget ({budget_bytes} B) too small for inference_only engine; minimum required is {min_seen} B"
+            )));
+        }
+        return Ok(ActivationPlan::build(cfg, RematPolicy::Full, cfg_chunk));
+    }
     match cfg.requested_remat_policy() {
         RematPolicy::AutoBudget { budget_bytes } => {
             // Keep AutoBudget LM-head chunks inside Q4 Stream-K (`m_tiles * n_tiles <= 256`) so
@@ -6191,6 +6322,32 @@ pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<Transforme
     let _ = r1_w.alloc(q4_bytes(v * d)?);
     let region1_weights_bytes = r1_w.total_aligned();
 
+    if cfg.inference_only {
+        let region1_total_bytes = region1_weights_bytes;
+        let act_plan = resolve_activation_plan(cfg, region1_total_bytes)?;
+        let spec = ThreeRegionSpec::new(
+            region1_total_bytes,
+            act_plan.slot_bytes,
+            cfg.num_slots,
+            act_plan.region3_transient_bytes,
+        );
+        let total_vram_bytes = spec.total_bytes()?;
+        let region2_saved_bytes = act_plan.slot_bytes * cfg.num_slots;
+        return Ok(TransformerMemoryStats {
+            vram: TransformerVramStats {
+                region1_weights_bytes,
+                region1_grad_bytes: 0,
+                region1_opt_bytes: 0,
+                region2_saved_bytes,
+                region3_transient_bytes: act_plan.region3_transient_bytes,
+                total_vram_bytes,
+            },
+            host_opt_bytes: 0,
+            host_staging_bytes: 0,
+            total_host_bytes: 0,
+        });
+    }
+
     // Region 1 grads
     let (region1_grad_end, region1_grad_bytes) = if cfg.streaming_optimizer {
         (region1_weights_bytes, 0usize)
@@ -6281,6 +6438,7 @@ pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<Transforme
 }
 
 enum EngineOptimizer {
+    None,
     Fp32 {
         f32_k: AdamWF32Kernel,
         q4_k: AdamWQ4StochasticKernel,
@@ -6331,38 +6489,39 @@ pub struct Transformer4BitEngine {
     slot_offsets: SlotOffsets,
     tmp: TransientBuffers,
 
-    // Compiled kernels
+    // Compiled kernels (backward & training-only kernels are `None` when `inference_only == true`)
     gemm_q4_nt: GemmQ4Kernel,
     gemm_q4_nt_f16: Option<GemmQ4Kernel>,
-    gemm_q4_nn: GemmQ4Kernel,
-    gemm_f32_tn: GemmF32Kernel,
+    gemm_q4_nn: Option<GemmQ4Kernel>,
+    gemm_f32_tn: Option<GemmF32Kernel>,
     gemm_f32_tn_accum: Option<GemmF32Kernel>,
     flash_fwd: FlashAttnFwdKernel,
-    flash_bwd: FlashAttnBwdKernel,
+    flash_bwd: Option<FlashAttnBwdKernel>,
     flash_fwd_nope: Option<FlashAttnFwdKernel>,
     flash_bwd_nope: Option<FlashAttnBwdKernel>,
     emb_fwd: EmbeddingFwdKernel,
     emb_fwd_f16: Option<EmbeddingFwdF16Kernel>,
     emb_fwd_q4: Option<EmbeddingFwdQ4Kernel>,
     emb_fwd_q4_f16: Option<EmbeddingFwdQ4F16Kernel>,
-    emb_bwd: EmbeddingBwdKernel,
+    emb_bwd: Option<EmbeddingBwdKernel>,
     strided_copy_2d: Option<StridedCopy2DKernel>,
     rmsnorm_fwd: RmsNormFwdInvKernel,
     rmsnorm_fwd_f16: Option<RmsNormFwdInvF16Kernel>,
     residual_rmsnorm_fwd: ResidualRmsNormFwdInvKernel,
     residual_rmsnorm_fwd_f16: Option<ResidualRmsNormFwdInvF16Kernel>,
-    rmsnorm_bwd: RmsNormBwdKernel,
+    rmsnorm_bwd: Option<RmsNormBwdKernel>,
     rmsnorm_bwd_f16: Option<RmsNormBwdF16Kernel>,
     swiglu_fwd: SwiGluFwdKernel,
-    swiglu_bwd: SwiGluBwdKernel,
+    swiglu_bwd: Option<SwiGluBwdKernel>,
     swiglu_fwd_f16: Option<SwiGluFwdF16Kernel>,
     swiglu_bwd_f16: Option<SwiGluBwdF16Kernel>,
-    add_inplace: AddInplaceKernel,
-    sparse_ce: SparseCrossEntropyFwdBwdKernel,
+    add_inplace: Option<AddInplaceKernel>,
+    sparse_ce: Option<SparseCrossEntropyFwdBwdKernel>,
     // Lazily compiled on first use so baseline engine creation pays zero extra JIT/VRAM cost.
     sparse_weighted_ce: Option<SparseWeightedCeFwdBwdKernel>,
     rope_kv_append: Option<RopeSplitKvAppendF16Kernel>,
     decode_attn: Option<DecodeAttnGqaF16KvKernel>,
+    chunked_attn: Option<ChunkedCausalAttnGqaF16KvKernel>,
 }
 
 impl Transformer4BitEngine {
@@ -6385,7 +6544,7 @@ impl Transformer4BitEngine {
             }
         }
 
-        // 1. Compile all kernels upfront
+        // 1. Compile required kernels upfront (skip backward & optimizer kernels in inference_only mode)
         let gemm_q4_nt = GemmQ4Kernel::compile(
             ctx,
             GemmQ4Config::baseline(cfg.q4_group_size as u32, true, EpilogueKind::None, cfg.arch),
@@ -6403,19 +6562,25 @@ impl Transformer4BitEngine {
         } else {
             None
         };
-        let gemm_q4_nn = GemmQ4Kernel::compile(
-            ctx,
-            GemmQ4Config::baseline(
-                cfg.q4_group_size as u32,
-                false,
-                EpilogueKind::None,
-                cfg.arch,
-            ),
-        )?;
-        let gemm_f32_tn = GemmF32Kernel::compile(
-            ctx,
-            GemmF32Config::baseline(true, false, EpilogueKind::None, cfg.arch),
-        )?;
+        let (gemm_q4_nn, gemm_f32_tn) = if cfg.inference_only {
+            (None, None)
+        } else {
+            (
+                Some(GemmQ4Kernel::compile(
+                    ctx,
+                    GemmQ4Config::baseline(
+                        cfg.q4_group_size as u32,
+                        false,
+                        EpilogueKind::None,
+                        cfg.arch,
+                    ),
+                )?),
+                Some(GemmF32Kernel::compile(
+                    ctx,
+                    GemmF32Config::baseline(true, false, EpilogueKind::None, cfg.arch),
+                )?),
+            )
+        };
         let flash_cfg = FlashAttnConfig {
             head_dim: cfg.head_dim as u32,
             causal: true,
@@ -6424,7 +6589,11 @@ impl Transformer4BitEngine {
             arch: cfg.arch,
         };
         let flash_fwd = FlashAttnFwdKernel::compile(ctx, flash_cfg)?;
-        let flash_bwd = FlashAttnBwdKernel::compile(ctx, flash_cfg)?;
+        let flash_bwd = if cfg.inference_only {
+            None
+        } else {
+            Some(FlashAttnBwdKernel::compile(ctx, flash_cfg)?)
+        };
         let (flash_fwd_nope, flash_bwd_nope) = if cfg.no_rope_layer_interval.is_some() {
             let nope_cfg = FlashAttnConfig {
                 apply_rope: false,
@@ -6432,7 +6601,11 @@ impl Transformer4BitEngine {
             };
             (
                 Some(FlashAttnFwdKernel::compile(ctx, nope_cfg)?),
-                Some(FlashAttnBwdKernel::compile(ctx, nope_cfg)?),
+                if cfg.inference_only {
+                    None
+                } else {
+                    Some(FlashAttnBwdKernel::compile(ctx, nope_cfg)?)
+                },
             )
         } else {
             (None, None)
@@ -6441,27 +6614,31 @@ impl Transformer4BitEngine {
             group_size: cfg.q4_group_size,
             arch: cfg.arch,
         };
-        let mut optimizer = match cfg.optimizer_kind {
-            OptimizerKind::AdamWFp32 => Some(EngineOptimizer::Fp32 {
-                f32_k: AdamWF32Kernel::compile(ctx, cfg.arch)?,
-                q4_k: AdamWQ4StochasticKernel::compile(ctx, q4_opt_cfg)?,
-            }),
-            OptimizerKind::AdamW8Bit => Some(EngineOptimizer::Quant8 {
-                f32_k: AdamW8BitF32Kernel::compile(ctx, cfg.arch)?,
-                q4_k: AdamW8BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
-            }),
-            OptimizerKind::AdamW4Bit => Some(EngineOptimizer::Quant4 {
-                f32_k: AdamW4BitF32Kernel::compile(ctx, cfg.arch)?,
-                q4_k: AdamW4BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
-            }),
-            OptimizerKind::Adafactor => Some(EngineOptimizer::Adafactor {
-                vec_k: AdafactorF32VectorKernel::compile(ctx, cfg.arch)?,
-                factors_k: AdafactorFactors2DKernel::compile(ctx, cfg.arch)?,
-                f32_mat_k: AdafactorF32MatrixKernel::compile(ctx, cfg.arch)?,
-                q4_mat_k: AdafactorQ4Kernel::compile(ctx, q4_opt_cfg)?,
-            }),
-            // Constructed after ThreeRegionArena provides Region 3 staging slice.
-            OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => None,
+        let mut optimizer = if cfg.inference_only {
+            Some(EngineOptimizer::None)
+        } else {
+            match cfg.optimizer_kind {
+                OptimizerKind::AdamWFp32 => Some(EngineOptimizer::Fp32 {
+                    f32_k: AdamWF32Kernel::compile(ctx, cfg.arch)?,
+                    q4_k: AdamWQ4StochasticKernel::compile(ctx, q4_opt_cfg)?,
+                }),
+                OptimizerKind::AdamW8Bit => Some(EngineOptimizer::Quant8 {
+                    f32_k: AdamW8BitF32Kernel::compile(ctx, cfg.arch)?,
+                    q4_k: AdamW8BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
+                }),
+                OptimizerKind::AdamW4Bit => Some(EngineOptimizer::Quant4 {
+                    f32_k: AdamW4BitF32Kernel::compile(ctx, cfg.arch)?,
+                    q4_k: AdamW4BitQ4Kernel::compile(ctx, q4_opt_cfg)?,
+                }),
+                OptimizerKind::Adafactor => Some(EngineOptimizer::Adafactor {
+                    vec_k: AdafactorF32VectorKernel::compile(ctx, cfg.arch)?,
+                    factors_k: AdafactorFactors2DKernel::compile(ctx, cfg.arch)?,
+                    f32_mat_k: AdafactorF32MatrixKernel::compile(ctx, cfg.arch)?,
+                    q4_mat_k: AdafactorQ4Kernel::compile(ctx, q4_opt_cfg)?,
+                }),
+                // Constructed after ThreeRegionArena provides Region 3 staging slice.
+                OptimizerKind::AdamW8BitCpuOffload | OptimizerKind::AdamW4BitCpuOffload => None,
+            }
         };
         let emb_fwd = EmbeddingFwdKernel::compile(ctx, cfg.arch)?;
         let (emb_fwd_q4, emb_fwd_q4_f16) = if cfg.q4_embeddings {
@@ -6484,38 +6661,67 @@ impl Transformer4BitEngine {
         } else {
             (None, None)
         };
-        let emb_bwd = EmbeddingBwdKernel::compile(ctx, cfg.arch)?;
-        let strided_copy_2d = if cfg.effective_lm_head_vocab_tile().is_some() {
+        let emb_bwd = if cfg.inference_only {
+            None
+        } else {
+            Some(EmbeddingBwdKernel::compile(ctx, cfg.arch)?)
+        };
+        let strided_copy_2d = if !cfg.inference_only && cfg.effective_lm_head_vocab_tile().is_some()
+        {
             Some(StridedCopy2DKernel::compile(ctx, cfg.arch)?)
         } else {
             None
         };
         let rmsnorm_fwd = RmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
         let residual_rmsnorm_fwd = ResidualRmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
-        let rmsnorm_bwd = RmsNormBwdKernel::compile(ctx, cfg.arch)?;
+        let rmsnorm_bwd = if cfg.inference_only {
+            None
+        } else {
+            Some(RmsNormBwdKernel::compile(ctx, cfg.arch)?)
+        };
         let (emb_fwd_f16, rmsnorm_fwd_f16, residual_rmsnorm_fwd_f16, rmsnorm_bwd_f16) =
             if cfg.f16_residual {
                 (
                     Some(EmbeddingFwdF16Kernel::compile(ctx, cfg.arch)?),
                     Some(RmsNormFwdInvF16Kernel::compile(ctx, cfg.arch)?),
                     Some(ResidualRmsNormFwdInvF16Kernel::compile(ctx, cfg.arch)?),
-                    Some(RmsNormBwdF16Kernel::compile(ctx, cfg.arch)?),
+                    if cfg.inference_only {
+                        None
+                    } else {
+                        Some(RmsNormBwdF16Kernel::compile(ctx, cfg.arch)?)
+                    },
                 )
             } else {
                 (None, None, None, None)
             };
         let swiglu_fwd = SwiGluFwdKernel::compile(ctx, cfg.arch)?;
-        let swiglu_bwd = SwiGluBwdKernel::compile(ctx, cfg.arch)?;
+        let swiglu_bwd = if cfg.inference_only {
+            None
+        } else {
+            Some(SwiGluBwdKernel::compile(ctx, cfg.arch)?)
+        };
         let (swiglu_fwd_f16, swiglu_bwd_f16) = if cfg.f16_gate_up {
             (
                 Some(SwiGluFwdF16Kernel::compile(ctx, cfg.arch)?),
-                Some(SwiGluBwdF16Kernel::compile(ctx, cfg.arch)?),
+                if cfg.inference_only {
+                    None
+                } else {
+                    Some(SwiGluBwdF16Kernel::compile(ctx, cfg.arch)?)
+                },
             )
         } else {
             (None, None)
         };
-        let add_inplace = AddInplaceKernel::compile(ctx, cfg.arch)?;
-        let sparse_ce = SparseCrossEntropyFwdBwdKernel::compile(ctx, cfg.arch)?;
+        let add_inplace = if cfg.inference_only {
+            None
+        } else {
+            Some(AddInplaceKernel::compile(ctx, cfg.arch)?)
+        };
+        let sparse_ce = if cfg.inference_only {
+            None
+        } else {
+            Some(SparseCrossEntropyFwdBwdKernel::compile(ctx, cfg.arch)?)
+        };
 
         // 2. Plan Region 1 (Weights -> Grads -> Optimizer m & v)
         let mut r1_weights = BumpPlanner::new();
@@ -6552,9 +6758,9 @@ impl Transformer4BitEngine {
         let w_lm_w_r = r1_weights.alloc(q4_bytes(v * d)?);
         let region1_weights_bytes = r1_weights.total_aligned();
 
-        // Grad ranges (skipped completely when streaming_optimizer == true -> R1_grad = 0!)
+        // Grad ranges (skipped completely when streaming_optimizer == true or inference_only == true -> R1_grad = 0!)
         let (g_emb_r, layer_g_r, gamma_final_g_r, w_lm_g_r, region1_grad_end, region1_grad_bytes) =
-            if cfg.streaming_optimizer {
+            if cfg.streaming_optimizer || cfg.inference_only {
                 (
                     None,
                     vec![(None, None, None, None, None, None); cfg.n_layers],
@@ -6597,7 +6803,7 @@ impl Transformer4BitEngine {
                 )
             };
 
-        // Optimizer m & v (or factored v_r & v_c) ranges
+        // Optimizer m & v (or factored v_r & v_c) ranges (skipped completely when inference_only == true)
         let mut r1_opt = BumpPlanner {
             cursor: region1_grad_end,
         };
@@ -6607,6 +6813,9 @@ impl Transformer4BitEngine {
                         cols: usize,
                         is_2d: bool|
          -> ((usize, usize), (usize, usize)) {
+            if cfg.inference_only {
+                return ((0, 0), (0, 0));
+            }
             let (mb, vb) = opt_vram_state_sizes(cfg.optimizer_kind, numel, rows, cols, is_2d);
             let m = if mb > 0 { p.alloc(mb) } else { (0, 0) };
             let vv = if vb > 0 { p.alloc(vb) } else { (0, 0) };
@@ -6640,9 +6849,10 @@ impl Transformer4BitEngine {
         let slot_offsets = act_plan.slot_offsets;
 
         // Compile in-place beta=1 accumulating GEMM when chunked LM head or tied streaming needs it
-        let needs_accum_gemm = cfg.num_tokens() > effective_lm_head_chunk_tokens
-            || (cfg.tie_embeddings && cfg.streaming_optimizer)
-            || cfg.effective_lm_head_vocab_tile().is_some();
+        let needs_accum_gemm = !cfg.inference_only
+            && (cfg.num_tokens() > effective_lm_head_chunk_tokens
+                || (cfg.tie_embeddings && cfg.streaming_optimizer)
+                || cfg.effective_lm_head_vocab_tile().is_some());
         let gemm_f32_tn_accum = if needs_accum_gemm {
             Some(GemmF32Kernel::compile(
                 ctx,
@@ -6832,10 +7042,31 @@ impl Transformer4BitEngine {
             sparse_weighted_ce: None,
             rope_kv_append: None,
             decode_attn: None,
+            chunked_attn: None,
         };
 
-        engine.init_weights_and_zero_state(ctx)?;
+        if cfg.skip_weight_init {
+            engine.zero_grad_and_opt_region(ctx)?;
+        } else {
+            engine.init_weights_and_zero_state(ctx)?;
+        }
         Ok(engine)
+    }
+
+    fn zero_grad_and_opt_region(&self, ctx: &DeviceContext) -> Result<()> {
+        let stream = ctx.compute_stream();
+        let a = self.arena.arena();
+        let grad_opt_off = self.vram_stats.region1_weights_bytes;
+        let grad_opt_len = self.arena.weights_region().len - grad_opt_off;
+        if grad_opt_len > 0 {
+            let slice = self
+                .arena
+                .layout()
+                .weight_subslice(grad_opt_off, grad_opt_len)?;
+            a.memset_zero_async(slice, stream)?;
+            stream.synchronize()?;
+        }
+        Ok(())
     }
 
     fn init_weights_and_zero_state(&self, ctx: &DeviceContext) -> Result<()> {
@@ -6962,6 +7193,56 @@ impl Transformer4BitEngine {
         &self.arena
     }
 
+    /// Exact byte size of the contiguous Region 1 model weights block (`[0..region1_weights_bytes)`).
+    ///
+    /// Identical between training and `inference_only` engines sharing the same architectural config,
+    /// enabling single-DMA bulk weight transfer via [`Self::export_raw_weights`] and
+    /// [`Self::import_raw_weights`].
+    #[inline]
+    pub fn region1_weights_bytes(&self) -> usize {
+        self.vram_stats.region1_weights_bytes
+    }
+
+    /// Downloads the entire contiguous Region 1 weights block (`[0..region1_weights_bytes)`) in
+    /// a single `copy_dtoh_async` + `stream.synchronize()` for zero-disk-thrashing freeze/unfreeze.
+    pub fn export_raw_weights(&self, stream: &GpuStream) -> Result<Vec<u8>> {
+        let len = self.vram_stats.region1_weights_bytes;
+        let slice = self.arena.layout().weight_subslice(0, len)?;
+        let mut buf = vec![0u8; len];
+        // SAFETY: `stream.synchronize()` completes before `buf` is returned.
+        unsafe {
+            self.arena
+                .arena()
+                .copy_dtoh_async(&mut buf, slice, stream)?;
+        }
+        stream.synchronize()?;
+        Ok(buf)
+    }
+
+    /// Uploads a contiguous Region 1 weights snapshot (produced by [`Self::export_raw_weights`])
+    /// in a single `copy_htod_async` + `stream.synchronize()`, validating exact byte length and
+    /// zeroing any optimizer states and persistent gradients on import.
+    pub fn import_raw_weights(&mut self, bytes: &[u8], stream: &GpuStream) -> Result<()> {
+        let expected = self.vram_stats.region1_weights_bytes;
+        if bytes.len() != expected {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "import_raw_weights byte length mismatch: expected {expected} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let slice = self.arena.layout().weight_subslice(0, expected)?;
+        // SAFETY: `stream.synchronize()` completes before `bytes` borrow ends.
+        unsafe {
+            self.arena.arena().copy_htod_async(slice, bytes, stream)?;
+        }
+        stream.synchronize()?;
+        self.zero_optimizer_states(stream)?;
+        if self.has_persistent_grads() {
+            self.zero_grads(stream)?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn offload(&self) -> Option<&CpuOffloadOptimizer> {
         match &self.optimizer {
@@ -7044,13 +7325,15 @@ impl Transformer4BitEngine {
                 0,
             );
         }
-        push(
-            EMB_BWD_NAME,
-            self.emb_bwd.jit_stats(),
-            self.emb_bwd.occupancy(),
-            TRANSFORMER_HELPER_THREADS,
-            0,
-        );
+        if let Some(ref k) = self.emb_bwd {
+            push(
+                EMB_BWD_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                0,
+            );
+        }
         push(
             RMS_FWD_NAME,
             self.rmsnorm_fwd.jit_stats(),
@@ -7083,13 +7366,15 @@ impl Transformer4BitEngine {
                 ResidualRmsNormFwdInvF16Kernel::SMEM_BYTES,
             );
         }
-        push(
-            RMS_BWD_NAME,
-            self.rmsnorm_bwd.jit_stats(),
-            self.rmsnorm_bwd.occupancy(),
-            TRANSFORMER_HELPER_THREADS,
-            RmsNormBwdKernel::SMEM_BYTES,
-        );
+        if let Some(ref k) = self.rmsnorm_bwd {
+            push(
+                RMS_BWD_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                RmsNormBwdKernel::SMEM_BYTES,
+            );
+        }
         if let Some(ref k) = self.rmsnorm_bwd_f16 {
             push(
                 RMS_BWD_F16_NAME,
@@ -7106,13 +7391,15 @@ impl Transformer4BitEngine {
             TRANSFORMER_HELPER_THREADS,
             0,
         );
-        push(
-            SWIGLU_BWD_NAME,
-            self.swiglu_bwd.jit_stats(),
-            self.swiglu_bwd.occupancy(),
-            TRANSFORMER_HELPER_THREADS,
-            0,
-        );
+        if let Some(ref k) = self.swiglu_bwd {
+            push(
+                SWIGLU_BWD_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                0,
+            );
+        }
         if let Some(ref k) = self.swiglu_fwd_f16 {
             push(
                 SWIGLU_FWD_F16_NAME,
@@ -7131,20 +7418,24 @@ impl Transformer4BitEngine {
                 0,
             );
         }
-        push(
-            ADD_INPLACE_NAME,
-            self.add_inplace.jit_stats(),
-            self.add_inplace.occupancy(),
-            TRANSFORMER_HELPER_THREADS,
-            0,
-        );
-        push(
-            SPARSE_CE_NAME,
-            self.sparse_ce.jit_stats(),
-            self.sparse_ce.occupancy(),
-            TRANSFORMER_HELPER_THREADS,
-            SparseCrossEntropyFwdBwdKernel::SMEM_BYTES,
-        );
+        if let Some(ref k) = self.add_inplace {
+            push(
+                ADD_INPLACE_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                0,
+            );
+        }
+        if let Some(ref k) = self.sparse_ce {
+            push(
+                SPARSE_CE_NAME,
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                SparseCrossEntropyFwdBwdKernel::SMEM_BYTES,
+            );
+        }
         push(
             "flash_attn_fwd",
             self.flash_fwd.jit_stats(),
@@ -7152,32 +7443,34 @@ impl Transformer4BitEngine {
             FLASH_ATTN_THREADS,
             self.flash_fwd.smem_bytes(),
         );
-        push(
-            "flash_attn_zero_dq",
-            self.flash_bwd.zero_dq_jit_stats(),
-            self.flash_bwd.zero_dq_occupancy(),
-            FLASH_ATTN_THREADS,
-            0,
-        );
-        push(
-            "flash_attn_bwd_pre",
-            self.flash_bwd.preprocess_jit_stats(),
-            occupancy_from_jit_stats(
-                self.cfg.arch,
+        if let Some(ref k) = self.flash_bwd {
+            push(
+                "flash_attn_zero_dq",
+                k.zero_dq_jit_stats(),
+                k.zero_dq_occupancy(),
                 FLASH_ATTN_THREADS,
-                self.flash_bwd.preprocess_jit_stats(),
                 0,
-            ),
-            FLASH_ATTN_THREADS,
-            0,
-        );
-        push(
-            "flash_attn_bwd",
-            self.flash_bwd.jit_stats(),
-            self.flash_bwd.occupancy(),
-            FLASH_ATTN_THREADS,
-            self.flash_bwd.smem_bytes(),
-        );
+            );
+            push(
+                "flash_attn_bwd_pre",
+                k.preprocess_jit_stats(),
+                occupancy_from_jit_stats(
+                    self.cfg.arch,
+                    FLASH_ATTN_THREADS,
+                    k.preprocess_jit_stats(),
+                    0,
+                ),
+                FLASH_ATTN_THREADS,
+                0,
+            );
+            push(
+                "flash_attn_bwd",
+                k.jit_stats(),
+                k.occupancy(),
+                FLASH_ATTN_THREADS,
+                k.smem_bytes(),
+            );
+        }
         if let Some(ref k) = self.flash_fwd_nope {
             push(
                 "flash_attn_fwd_nope",
@@ -7206,6 +7499,7 @@ impl Transformer4BitEngine {
             );
         }
         match &self.optimizer {
+            EngineOptimizer::None => {}
             EngineOptimizer::Fp32 { f32_k, q4_k } => {
                 push(
                     "adamw_f32",
@@ -7320,20 +7614,24 @@ impl Transformer4BitEngine {
                 k.config().smem_bytes(),
             );
         }
-        push(
-            "gemm_q4_nn",
-            self.gemm_q4_nn.jit_stats(),
-            self.gemm_q4_nn.occupancy(),
-            self.gemm_q4_nn.config().num_threads(),
-            self.gemm_q4_nn.config().smem_bytes(),
-        );
-        push(
-            "gemm_f32_tn",
-            self.gemm_f32_tn.jit_stats(),
-            self.gemm_f32_tn.occupancy(),
-            self.gemm_f32_tn.config().num_threads(),
-            self.gemm_f32_tn.config().smem_bytes(),
-        );
+        if let Some(ref k) = self.gemm_q4_nn {
+            push(
+                "gemm_q4_nn",
+                k.jit_stats(),
+                k.occupancy(),
+                k.config().num_threads(),
+                k.config().smem_bytes(),
+            );
+        }
+        if let Some(ref k) = self.gemm_f32_tn {
+            push(
+                "gemm_f32_tn",
+                k.jit_stats(),
+                k.occupancy(),
+                k.config().num_threads(),
+                k.config().smem_bytes(),
+            );
+        }
         if let Some(ref k) = self.gemm_f32_tn_accum {
             push(
                 "gemm_f32_tn_accum",
@@ -7369,6 +7667,15 @@ impl Transformer4BitEngine {
         if let Some(ref k) = self.decode_attn {
             push(
                 "decode_attn_gqa_f16kv",
+                k.jit_stats(),
+                k.occupancy(),
+                DECODE_ATTN_THREADS,
+                k.smem_bytes(),
+            );
+        }
+        if let Some(ref k) = self.chunked_attn {
+            push(
+                "chunked_causal_attn_gqa_f16kv",
                 k.jit_stats(),
                 k.occupancy(),
                 DECODE_ATTN_THREADS,
@@ -7436,6 +7743,13 @@ impl Transformer4BitEngine {
         Ok(valid_tokens)
     }
 
+    fn ensure_sparse_ce(&mut self, ctx: &DeviceContext) -> Result<()> {
+        if self.sparse_ce.is_none() {
+            self.sparse_ce = Some(SparseCrossEntropyFwdBwdKernel::compile(ctx, self.cfg.arch)?);
+        }
+        Ok(())
+    }
+
     fn ensure_sparse_weighted_ce(&mut self, ctx: &DeviceContext) -> Result<()> {
         if self.sparse_weighted_ce.is_none() {
             self.sparse_weighted_ce =
@@ -7458,6 +7772,17 @@ impl Transformer4BitEngine {
         Ok(())
     }
 
+    fn ensure_chunked_attn_kernel(&mut self, ctx: &DeviceContext) -> Result<()> {
+        if self.chunked_attn.is_none() {
+            self.chunked_attn = Some(ChunkedCausalAttnGqaF16KvKernel::compile(
+                ctx,
+                self.cfg.arch,
+                self.cfg.head_dim as u32,
+            )?);
+        }
+        Ok(())
+    }
+
     /// Allocates the host-resident FP16 full-parameter gradient accumulator (`0 B` persistent VRAM)
     /// for multi-microbatch gradient accumulation and exact FP64 global L2 norm clipping.
     ///
@@ -7467,6 +7792,11 @@ impl Transformer4BitEngine {
         ctx: &DeviceContext,
         max_host_bytes: Option<usize>,
     ) -> Result<usize> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "init_host_grad_accum() is unavailable when inference_only=true".into(),
+            ));
+        }
         let accum = HostFp16GradAccum::new(ctx, self.cfg.arch, &self.param_numels, max_host_bytes)?;
         let bytes = accum.total_host_bytes();
         self.host_grad_accum = Some(Box::new(accum));
@@ -7517,6 +7847,36 @@ impl Transformer4BitEngine {
     }
 
     fn resolve_layer_work(&self, slot_idx: usize, layer_idx: usize) -> Result<LayerWorkBuffers> {
+        if self.cfg.inference_only {
+            let x_alt_r = self
+                .slot_offsets
+                .x_alt
+                .expect("x_alt allocated in inference_only mode");
+            let x_alt = self
+                .arena
+                .layout()
+                .slot_subslice(slot_idx, x_alt_r.0, x_alt_r.1)?;
+            let inv_rms = self.arena.layout().slot_subslice(
+                slot_idx,
+                self.slot_offsets.inv_rms_final.0,
+                self.slot_offsets.inv_rms_final.1,
+            )?;
+            let gate_up_bytes = self.cfg.num_tokens()
+                * (2 * self.cfg.d_ffn)
+                * if self.cfg.f16_gate_up { 2 } else { 4 };
+            return Ok(LayerWorkBuffers {
+                inv_rms1: inv_rms,
+                x_norm1: None,
+                qkv: self.tmp.dqkv,
+                attn_o: self.tmp.d_x,
+                attn_lse: self.tmp.d_vec,
+                x_mid: x_alt,
+                inv_rms2: inv_rms,
+                x_norm2: None,
+                gate_up: self.tmp.d_gate_up.subslice(0, gate_up_bytes)?,
+                swiglu: None,
+            });
+        }
         if let Some(ref lw) = self.slot_offsets.layer_work[layer_idx] {
             lw.resolve_slot(&self.arena, slot_idx)
         } else {
@@ -7995,6 +8355,7 @@ impl Transformer4BitEngine {
         target_ids: &[u32],
     ) -> Result<f32> {
         self.validate_tokens(token_ids, target_ids)?;
+        self.ensure_sparse_ce(ctx)?;
         let stream = ctx.compute_stream();
         let a = self.arena.arena();
         let slot_idx = 0usize;
@@ -8054,16 +8415,19 @@ impl Transformer4BitEngine {
                     d as u32,
                 ),
             )?;
-            self.sparse_ce.launch(
-                a,
-                stream,
-                logits_chunk,
-                tgt_chunk,
-                self.tmp.loss_scalar,
-                cur_t as u32,
-                v as u32,
-                inv_total,
-            )?;
+            self.sparse_ce
+                .as_ref()
+                .expect("sparse_ce compiled")
+                .launch(
+                    a,
+                    stream,
+                    logits_chunk,
+                    tgt_chunk,
+                    self.tmp.loss_scalar,
+                    cur_t as u32,
+                    v as u32,
+                    inv_total,
+                )?;
             chunk_start += cur_t;
         }
 
@@ -8123,7 +8487,11 @@ impl Transformer4BitEngine {
             a.copy_htod_async(tgt_slice, u32_as_bytes(target_ids), stream)?;
         }
 
+        self.forward_all_layers(stream, slot_idx, tok_slice, x_final_in, inv_rms_final, None)?;
+
         // Reuse dead `tmp.d_x` for `[T]` token_weights, logprobs_out, and entropy_out (0 B extra VRAM).
+        // Uploaded strictly AFTER `forward_all_layers` so `inference_only` mode can safely use
+        // `tmp.d_x` as its `attn_o` scratch buffer during layer forward!
         let stride = (t * 4).div_ceil(16) * 16;
         let w_slice = self.tmp.d_x.subslice(0, t * 4)?;
         let lp_slice = self.tmp.d_x.subslice(stride, t * 4)?;
@@ -8137,8 +8505,6 @@ impl Transformer4BitEngine {
         unsafe {
             a.copy_htod_async(w_slice, f32_as_bytes(&uniform_weights), stream)?;
         }
-
-        self.forward_all_layers(stream, slot_idx, tok_slice, x_final_in, inv_rms_final, None)?;
 
         let chunk_t = self.effective_lm_head_chunk_tokens;
         let sw_ce = self
@@ -8236,6 +8602,11 @@ impl Transformer4BitEngine {
         token_ids: &[u32],
         target_ids: &[u32],
     ) -> Result<f32> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "forward_backward() is unavailable when inference_only=true".into(),
+            ));
+        }
         if self.cfg.streaming_optimizer {
             return Err(CodegenError::InvalidLaunch(
                 "forward_backward() is unsupported when streaming_optimizer=true (gradients are consumed inline in Region 3; call train_step or train_step_profiled)".into(),
@@ -8265,6 +8636,9 @@ impl Transformer4BitEngine {
         let stream = ctx.compute_stream();
         let arena = self.arena.arena();
         match &mut self.optimizer {
+            EngineOptimizer::None => Err(CodegenError::InvalidConfig(
+                "optimizer step is unavailable when inference_only=true".into(),
+            )),
             EngineOptimizer::Fp32 { f32_k, .. } => f32_k.launch(
                 arena,
                 stream,
@@ -8370,6 +8744,9 @@ impl Transformer4BitEngine {
         let stream = ctx.compute_stream();
         let arena = self.arena.arena();
         match &mut self.optimizer {
+            EngineOptimizer::None => Err(CodegenError::InvalidConfig(
+                "optimizer step is unavailable when inference_only=true".into(),
+            )),
             EngineOptimizer::Fp32 { q4_k, .. } => q4_k.launch(
                 arena,
                 stream,
@@ -8525,6 +8902,11 @@ impl Transformer4BitEngine {
         sink: GradSink,
         mut prof: Option<&mut StepProfiler<'_>>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "backward/training is unavailable when inference_only=true".into(),
+            ));
+        }
         let stream = ctx.compute_stream();
         let slot_idx = 0usize;
         let t = self.cfg.num_tokens();
@@ -8700,35 +9082,41 @@ impl Transformer4BitEngine {
                         true,
                     )?;
             } else {
-                self.sparse_ce.launch(
-                    a,
-                    stream,
-                    logits_chunk,
-                    tgt_chunk,
-                    self.tmp.loss_scalar,
-                    cur_t as u32,
-                    v as u32,
-                    inv_total,
-                )?;
+                self.sparse_ce
+                    .as_ref()
+                    .expect("sparse_ce compiled in training mode")
+                    .launch(
+                        a,
+                        stream,
+                        logits_chunk,
+                        tgt_chunk,
+                        self.tmp.loss_scalar,
+                        cur_t as u32,
+                        v as u32,
+                        inv_total,
+                    )?;
             }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::LmHeadCe)?;
             }
 
             // LM Head Bwd dX (Q4 NN): [cur_t, V] @ [V, D] -> [cur_t, D]
-            self.gemm_q4_nn.launch(
-                a,
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    logits_chunk,
-                    self.w_lm.w,
-                    dx_chunk,
-                    None,
-                    cur_t as u32,
-                    d as u32,
-                    v as u32,
-                ),
-            )?;
+            self.gemm_q4_nn
+                .as_ref()
+                .expect("gemm_q4_nn compiled in training mode")
+                .launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        logits_chunk,
+                        self.w_lm.w,
+                        dx_chunk,
+                        None,
+                        cur_t as u32,
+                        d as u32,
+                        v as u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
@@ -8760,19 +9148,22 @@ impl Transformer4BitEngine {
                             cur_v as u32,
                             v_start as u32,
                         )?;
-                        self.gemm_f32_tn.launch(
-                            self.arena.arena(),
-                            stream,
-                            &GemmF32LaunchArgs::gemm_2d(
-                                tile_logits,
-                                x_chunk,
-                                tile_dw,
-                                None,
-                                cur_v as u32,
-                                d as u32,
-                                cur_t as u32,
-                            ),
-                        )?;
+                        self.gemm_f32_tn
+                            .as_ref()
+                            .expect("gemm_f32_tn compiled in training mode")
+                            .launch(
+                                self.arena.arena(),
+                                stream,
+                                &GemmF32LaunchArgs::gemm_2d(
+                                    tile_logits,
+                                    x_chunk,
+                                    tile_dw,
+                                    None,
+                                    cur_v as u32,
+                                    d as u32,
+                                    cur_t as u32,
+                                ),
+                            )?;
                         if use_host_accum {
                             self.host_grad_accum
                                 .as_mut()
@@ -8806,19 +9197,22 @@ impl Transformer4BitEngine {
                     }
                 } else {
                     if chunk_start == 0 {
-                        self.gemm_f32_tn.launch(
-                            a,
-                            stream,
-                            &GemmF32LaunchArgs::gemm_2d(
-                                logits_chunk,
-                                x_chunk,
-                                dw_lm_buf,
-                                None,
-                                v as u32,
-                                d as u32,
-                                cur_t as u32,
-                            ),
-                        )?;
+                        self.gemm_f32_tn
+                            .as_ref()
+                            .expect("gemm_f32_tn compiled in training mode")
+                            .launch(
+                                a,
+                                stream,
+                                &GemmF32LaunchArgs::gemm_2d(
+                                    logits_chunk,
+                                    x_chunk,
+                                    dw_lm_buf,
+                                    None,
+                                    v as u32,
+                                    d as u32,
+                                    cur_t as u32,
+                                ),
+                            )?;
                     } else {
                         self.gemm_f32_tn_accum
                             .as_ref()
@@ -8939,19 +9333,22 @@ impl Transformer4BitEngine {
                 false,
             )?;
         } else {
-            self.rmsnorm_bwd.launch(
-                self.arena.arena(),
-                stream,
-                x_final_in,
-                self.gamma_final.w,
-                inv_rms_final,
-                self.tmp.d_branch,
-                self.tmp.d_x,
-                d_gamma_final_buf,
-                t as u32,
-                d as u32,
-                false,
-            )?;
+            self.rmsnorm_bwd
+                .as_ref()
+                .expect("rmsnorm_bwd compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    x_final_in,
+                    self.gamma_final.w,
+                    inv_rms_final,
+                    self.tmp.d_branch,
+                    self.tmp.d_x,
+                    d_gamma_final_buf,
+                    t as u32,
+                    d as u32,
+                    false,
+                )?;
         }
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::NormsSwiglu)?;
@@ -9054,36 +9451,42 @@ impl Transformer4BitEngine {
 
             // ---- FFN Backward ----
             let dw_down_buf = dw_buf(lp.w_down)?;
-            self.gemm_f32_tn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.d_x,
-                    swiglu_src,
-                    dw_down_buf,
-                    None,
-                    d_u32,
-                    f_u32,
-                    t_u32,
-                ),
-            )?;
+            self.gemm_f32_tn
+                .as_ref()
+                .expect("gemm_f32_tn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmF32LaunchArgs::gemm_2d(
+                        self.tmp.d_x,
+                        swiglu_src,
+                        dw_down_buf,
+                        None,
+                        d_u32,
+                        f_u32,
+                        t_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            self.gemm_q4_nn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.d_x,
-                    lp.w_down.w,
-                    self.tmp.swiglu,
-                    None,
-                    t_u32,
-                    f_u32,
-                    d_u32,
-                ),
-            )?;
+            self.gemm_q4_nn
+                .as_ref()
+                .expect("gemm_q4_nn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        self.tmp.d_x,
+                        lp.w_down.w,
+                        self.tmp.swiglu,
+                        None,
+                        t_u32,
+                        f_u32,
+                        d_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
@@ -9126,15 +9529,18 @@ impl Transformer4BitEngine {
                     f_u32,
                 )?;
             } else {
-                self.swiglu_bwd.launch(
-                    self.arena.arena(),
-                    stream,
-                    self.tmp.swiglu,
-                    work.gate_up,
-                    self.tmp.d_gate_up,
-                    t_u32,
-                    f_u32,
-                )?;
+                self.swiglu_bwd
+                    .as_ref()
+                    .expect("swiglu_bwd compiled in training mode")
+                    .launch(
+                        self.arena.arena(),
+                        stream,
+                        self.tmp.swiglu,
+                        work.gate_up,
+                        self.tmp.d_gate_up,
+                        t_u32,
+                        f_u32,
+                    )?;
             }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
@@ -9142,36 +9548,42 @@ impl Transformer4BitEngine {
 
             // Fused dW_gate_up [2*F, D]
             let dw_gate_up_buf = dw_buf(lp.w_gate_up)?;
-            self.gemm_f32_tn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.d_gate_up,
-                    x_norm2_src,
-                    dw_gate_up_buf,
-                    None,
-                    two_f_u32,
-                    d_u32,
-                    t_u32,
-                ),
-            )?;
+            self.gemm_f32_tn
+                .as_ref()
+                .expect("gemm_f32_tn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmF32LaunchArgs::gemm_2d(
+                        self.tmp.d_gate_up,
+                        x_norm2_src,
+                        dw_gate_up_buf,
+                        None,
+                        two_f_u32,
+                        d_u32,
+                        t_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            self.gemm_q4_nn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.d_gate_up,
-                    lp.w_gate_up.w,
-                    self.tmp.d_branch,
-                    None,
-                    t_u32,
-                    d_u32,
-                    two_f_u32,
-                ),
-            )?;
+            self.gemm_q4_nn
+                .as_ref()
+                .expect("gemm_q4_nn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        self.tmp.d_gate_up,
+                        lp.w_gate_up.w,
+                        self.tmp.d_branch,
+                        None,
+                        t_u32,
+                        d_u32,
+                        two_f_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
@@ -9225,19 +9637,22 @@ impl Transformer4BitEngine {
                     true,
                 )?;
             } else {
-                self.rmsnorm_bwd.launch(
-                    self.arena.arena(),
-                    stream,
-                    work.x_mid,
-                    lp.gamma2.w,
-                    work.inv_rms2,
-                    self.tmp.d_branch,
-                    self.tmp.d_x,
-                    dg2_buf,
-                    t_u32,
-                    d_u32,
-                    true,
-                )?;
+                self.rmsnorm_bwd
+                    .as_ref()
+                    .expect("rmsnorm_bwd compiled in training mode")
+                    .launch(
+                        self.arena.arena(),
+                        stream,
+                        work.x_mid,
+                        lp.gamma2.w,
+                        work.inv_rms2,
+                        self.tmp.d_branch,
+                        self.tmp.d_x,
+                        dg2_buf,
+                        t_u32,
+                        d_u32,
+                        true,
+                    )?;
             }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
@@ -9264,36 +9679,42 @@ impl Transformer4BitEngine {
 
             // ---- Attention Backward ----
             let dw_o_buf = dw_buf(lp.w_o)?;
-            self.gemm_f32_tn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.d_x,
-                    work.attn_o,
-                    dw_o_buf,
-                    None,
-                    d_u32,
-                    d_u32,
-                    t_u32,
-                ),
-            )?;
+            self.gemm_f32_tn
+                .as_ref()
+                .expect("gemm_f32_tn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmF32LaunchArgs::gemm_2d(
+                        self.tmp.d_x,
+                        work.attn_o,
+                        dw_o_buf,
+                        None,
+                        d_u32,
+                        d_u32,
+                        t_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            self.gemm_q4_nn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.d_x,
-                    lp.w_o.w,
-                    self.tmp.d_branch,
-                    None,
-                    t_u32,
-                    d_u32,
-                    d_u32,
-                ),
-            )?;
+            self.gemm_q4_nn
+                .as_ref()
+                .expect("gemm_q4_nn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        self.tmp.d_x,
+                        lp.w_o.w,
+                        self.tmp.d_branch,
+                        None,
+                        t_u32,
+                        d_u32,
+                        d_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
@@ -9356,10 +9777,14 @@ impl Transformer4BitEngine {
                 rope_theta: self.cfg.rope_theta,
                 pos_offset: 0,
             };
+            let fa_bwd_default = self
+                .flash_bwd
+                .as_ref()
+                .expect("flash_bwd compiled in training mode");
             let fa_bwd = if self.cfg.is_nope_layer(l) {
-                self.flash_bwd_nope.as_ref().unwrap_or(&self.flash_bwd)
+                self.flash_bwd_nope.as_ref().unwrap_or(fa_bwd_default)
             } else {
-                &self.flash_bwd
+                fa_bwd_default
             };
             fa_bwd.launch_with_strides(
                 self.arena.arena(),
@@ -9407,36 +9832,42 @@ impl Transformer4BitEngine {
             };
 
             let dw_qkv_buf = dw_buf(lp.w_qkv)?;
-            self.gemm_f32_tn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmF32LaunchArgs::gemm_2d(
-                    self.tmp.dqkv,
-                    x_norm1_src,
-                    dw_qkv_buf,
-                    None,
-                    d_qkv_u32,
-                    d_u32,
-                    t_u32,
-                ),
-            )?;
+            self.gemm_f32_tn
+                .as_ref()
+                .expect("gemm_f32_tn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmF32LaunchArgs::gemm_2d(
+                        self.tmp.dqkv,
+                        x_norm1_src,
+                        dw_qkv_buf,
+                        None,
+                        d_qkv_u32,
+                        d_u32,
+                        t_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDw)?;
             }
 
-            self.gemm_q4_nn.launch(
-                self.arena.arena(),
-                stream,
-                &GemmQ4LaunchArgs::gemm_2d(
-                    self.tmp.dqkv,
-                    lp.w_qkv.w,
-                    self.tmp.d_branch,
-                    None,
-                    t_u32,
-                    d_u32,
-                    d_qkv_u32,
-                ),
-            )?;
+            self.gemm_q4_nn
+                .as_ref()
+                .expect("gemm_q4_nn compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        self.tmp.dqkv,
+                        lp.w_qkv.w,
+                        self.tmp.d_branch,
+                        None,
+                        t_u32,
+                        d_u32,
+                        d_qkv_u32,
+                    ),
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
@@ -9489,19 +9920,22 @@ impl Transformer4BitEngine {
                     true,
                 )?;
             } else {
-                self.rmsnorm_bwd.launch(
-                    self.arena.arena(),
-                    stream,
-                    x_in,
-                    lp.gamma1.w,
-                    work.inv_rms1,
-                    self.tmp.d_branch,
-                    self.tmp.d_x,
-                    dg1_buf,
-                    t_u32,
-                    d_u32,
-                    true,
-                )?;
+                self.rmsnorm_bwd
+                    .as_ref()
+                    .expect("rmsnorm_bwd compiled in training mode")
+                    .launch(
+                        self.arena.arena(),
+                        stream,
+                        x_in,
+                        lp.gamma1.w,
+                        work.inv_rms1,
+                        self.tmp.d_branch,
+                        self.tmp.d_x,
+                        dg1_buf,
+                        t_u32,
+                        d_u32,
+                        true,
+                    )?;
             }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
@@ -9628,16 +10062,19 @@ impl Transformer4BitEngine {
                             true,
                         )?;
                 } else {
-                    self.sparse_ce.launch(
-                        a,
-                        stream,
-                        logits_full,
-                        tgt_slice,
-                        loss_dummy,
-                        t_u32,
-                        v as u32,
-                        inv_total,
-                    )?;
+                    self.sparse_ce
+                        .as_ref()
+                        .expect("sparse_ce compiled in training mode")
+                        .launch(
+                            a,
+                            stream,
+                            logits_full,
+                            tgt_slice,
+                            loss_dummy,
+                            t_u32,
+                            v as u32,
+                            inv_total,
+                        )?;
                 }
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::LmHeadCe)?;
@@ -9659,17 +10096,20 @@ impl Transformer4BitEngine {
                     let tile_logits = d_logits_tile_full.subslice(0, t * cur_v * 4)?;
                     let a = self.arena.arena();
                     a.memset_zero_async(tile_dw, stream)?;
-                    self.emb_bwd.launch_vocab_range(
-                        a,
-                        stream,
-                        self.tmp.d_x,
-                        tok_slice,
-                        tile_dw,
-                        t_u32,
-                        d_u32,
-                        v_start as u32,
-                        cur_v as u32,
-                    )?;
+                    self.emb_bwd
+                        .as_ref()
+                        .expect("emb_bwd compiled in training mode")
+                        .launch_vocab_range(
+                            a,
+                            stream,
+                            self.tmp.d_x,
+                            tok_slice,
+                            tile_dw,
+                            t_u32,
+                            d_u32,
+                            v_start as u32,
+                            cur_v as u32,
+                        )?;
                     copy_k.launch(
                         a,
                         stream,
@@ -9714,15 +10154,18 @@ impl Transformer4BitEngine {
                 }
             } else {
                 self.arena.arena().memset_zero_async(dw_lm_buf, stream)?;
-                self.emb_bwd.launch(
-                    self.arena.arena(),
-                    stream,
-                    self.tmp.d_x,
-                    tok_slice,
-                    dw_lm_buf,
-                    t_u32,
-                    d_u32,
-                )?;
+                self.emb_bwd
+                    .as_ref()
+                    .expect("emb_bwd compiled in training mode")
+                    .launch(
+                        self.arena.arena(),
+                        stream,
+                        self.tmp.d_x,
+                        tok_slice,
+                        dw_lm_buf,
+                        t_u32,
+                        d_u32,
+                    )?;
                 let mut cs = 0usize;
                 while cs < t {
                     let cur_t = (t - cs).min(chunk_t);
@@ -9764,16 +10207,19 @@ impl Transformer4BitEngine {
                                 true,
                             )?;
                     } else {
-                        self.sparse_ce.launch(
-                            a,
-                            stream,
-                            logits_chunk,
-                            tgt_chunk,
-                            loss_dummy,
-                            cur_t as u32,
-                            v as u32,
-                            inv_total,
-                        )?;
+                        self.sparse_ce
+                            .as_ref()
+                            .expect("sparse_ce compiled in training mode")
+                            .launch(
+                                a,
+                                stream,
+                                logits_chunk,
+                                tgt_chunk,
+                                loss_dummy,
+                                cur_t as u32,
+                                v as u32,
+                                inv_total,
+                            )?;
                     }
                     if let Some(p) = prof.as_deref_mut() {
                         p.mark(ProfBucket::LmHeadCe)?;
@@ -9829,17 +10275,20 @@ impl Transformer4BitEngine {
                 let cur_v = (v - v_start).min(v_tile);
                 let tile_g = g_emb_base.subslice(0, cur_v * d * 4)?;
                 self.arena.arena().memset_zero_async(tile_g, stream)?;
-                self.emb_bwd.launch_vocab_range(
-                    self.arena.arena(),
-                    stream,
-                    self.tmp.d_x,
-                    tok_slice,
-                    tile_g,
-                    t_u32,
-                    d_u32,
-                    v_start as u32,
-                    cur_v as u32,
-                )?;
+                self.emb_bwd
+                    .as_ref()
+                    .expect("emb_bwd compiled in training mode")
+                    .launch_vocab_range(
+                        self.arena.arena(),
+                        stream,
+                        self.tmp.d_x,
+                        tok_slice,
+                        tile_g,
+                        t_u32,
+                        d_u32,
+                        v_start as u32,
+                        cur_v as u32,
+                    )?;
                 if use_host_accum {
                     self.host_grad_accum
                         .as_mut()
@@ -9887,15 +10336,18 @@ impl Transformer4BitEngine {
             } else {
                 self.w_emb.grad.expect("R1 w_emb grad")
             };
-            self.emb_bwd.launch(
-                self.arena.arena(),
-                stream,
-                self.tmp.d_x,
-                tok_slice,
-                g_emb_buf,
-                t_u32,
-                d_u32,
-            )?;
+            self.emb_bwd
+                .as_ref()
+                .expect("emb_bwd compiled in training mode")
+                .launch(
+                    self.arena.arena(),
+                    stream,
+                    self.tmp.d_x,
+                    tok_slice,
+                    g_emb_buf,
+                    t_u32,
+                    d_u32,
+                )?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
@@ -10026,6 +10478,11 @@ impl Transformer4BitEngine {
         target_ids: &[u32],
         opt: AdamWParams,
     ) -> Result<f32> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "train_step() is unavailable when inference_only=true".into(),
+            ));
+        }
         self.validate_tokens(token_ids, target_ids)?;
         opt.validate()?;
 
@@ -10056,6 +10513,11 @@ impl Transformer4BitEngine {
         target_ids: &[u32],
         opt: AdamWParams,
     ) -> Result<StepProfile> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "train_step_profiled() is unavailable when inference_only=true".into(),
+            ));
+        }
         self.validate_tokens(token_ids, target_ids)?;
         opt.validate()?;
         let stream = ctx.compute_stream();
@@ -10092,6 +10554,11 @@ impl Transformer4BitEngine {
         token_weights: &[f32],
         opt: AdamWParams,
     ) -> Result<WeightedStepResult> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "train_step_weighted() is unavailable when inference_only=true".into(),
+            ));
+        }
         let valid_tokens = self.validate_tokens_masked(token_ids, target_ids)?;
         if token_weights.len() != self.cfg.num_tokens() {
             return Err(CodegenError::InvalidLaunch(format!(
@@ -10161,6 +10628,11 @@ impl Transformer4BitEngine {
         target_ids: &[u32],
         token_weights: Option<&[f32]>,
     ) -> Result<WeightedStepResult> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "accumulate_microbatch() is unavailable when inference_only=true".into(),
+            ));
+        }
         if self.host_grad_accum.is_none() {
             return Err(CodegenError::InvalidLaunch(
                 "host gradient accumulator not initialized; call init_host_grad_accum() first"
@@ -10234,6 +10706,11 @@ impl Transformer4BitEngine {
         grad_scale: f32,
         max_grad_norm: Option<f32>,
     ) -> Result<ApplyGradsResult> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "apply_accumulated_grads() is unavailable when inference_only=true".into(),
+            ));
+        }
         opt.validate()?;
         if !grad_scale.is_finite() {
             return Err(CodegenError::InvalidLaunch(format!(
@@ -11343,6 +11820,292 @@ impl Transformer4BitEngine {
             kv_cache_bytes: total_kv_bytes,
         })
     }
+
+    /// Runs a batch-1 KV-cached forward chunk of length `tokens.len()` starting at `pos_offset`
+    /// into an externally owned persistent FP16 `kv_arena` (used by [`crate::DecodeSession`]).
+    ///
+    /// - Uses `DecodeAttnGqaF16KvKernel` when `cur_t == 1` and `ChunkedCausalAttnGqaF16KvKernel`
+    ///   when `cur_t > 1`, honoring `is_nope_layer(l)` and `rope_theta`.
+    /// - When `compute_last_logits` is `Some(dst)`, runs the `1 x V` Q4 LM head on ONLY the final
+    ///   token (`cur_t - 1`), copies the `[V]` FP32 logits into `dst`, and synchronizes `stream`.
+    /// - Performs zero `cudaMalloc` / `cudaFree` calls.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_kv_forward_chunk(
+        &mut self,
+        ctx: &DeviceContext,
+        kv_arena: &VramArena,
+        k_caches: &[BufferSlice],
+        v_caches: &[BufferSlice],
+        tokens: &[u32],
+        pos_offset: usize,
+        max_kv_len: usize,
+        compute_last_logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let cur_t = tokens.len();
+        if cur_t == 0 {
+            return Ok(());
+        }
+        if cur_t > self.cfg.num_tokens() {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "run_kv_forward_chunk cur_t ({cur_t}) exceeds engine num_tokens capacity ({})",
+                self.cfg.num_tokens()
+            )));
+        }
+        let end_pos = pos_offset.checked_add(cur_t).ok_or_else(|| {
+            CodegenError::InvalidLaunch("run_kv_forward_chunk pos_offset + cur_t overflow".into())
+        })?;
+        if end_pos > max_kv_len {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "run_kv_forward_chunk pos_offset ({pos_offset}) + cur_t ({cur_t}) = {end_pos} exceeds max_kv_len ({max_kv_len})"
+            )));
+        }
+        let n_layers = self.cfg.n_layers;
+        if k_caches.len() != n_layers || v_caches.len() != n_layers {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "run_kv_forward_chunk expected {n_layers} KV cache layers, got ({}, {})",
+                k_caches.len(),
+                v_caches.len()
+            )));
+        }
+
+        self.ensure_decode_kernels(ctx)?;
+        if cur_t > 1 {
+            self.ensure_chunked_attn_kernel(ctx)?;
+        }
+
+        let d = self.cfg.d_model;
+        let d_qkv = self.cfg.d_qkv();
+        let f = self.cfg.d_ffn;
+        let two_f = 2 * f;
+        let v = self.cfg.vocab_size;
+        let n_heads = self.cfg.n_heads;
+        let n_kv_heads = self.cfg.n_kv_heads;
+        let head_dim = self.cfg.head_dim;
+        let cur_t_u32 = cur_t as u32;
+        let pos_u32 = pos_offset as u32;
+        let max_kv_u32 = max_kv_len as u32;
+
+        let stream = ctx.compute_stream();
+        let a = self.arena.arena();
+        let tok_slice = self
+            .arena
+            .layout()
+            .slot_subslice(0, self.slot_offsets.token_ids.0, self.slot_offsets.token_ids.1)?
+            .subslice(0, cur_t * 4)?;
+        unsafe {
+            a.copy_htod_async(tok_slice, u32_as_bytes(tokens), stream)?;
+        }
+
+        let dx = self.tmp.d_x.subslice(0, cur_t * d * 4)?;
+        let xn = self.tmp.x_norm.subslice(0, cur_t * d * 4)?;
+        let db = self.tmp.d_branch.subslice(0, cur_t * d * 4)?;
+        let dqkv = self.tmp.dqkv.subslice(0, cur_t * d_qkv * 4)?;
+        let oproj = self.tmp.dqkv.subslice(0, cur_t * d * 4)?;
+        let gu = self.tmp.d_gate_up.subslice(0, cur_t * two_f * 4)?;
+        let swi = self.tmp.swiglu.subslice(0, cur_t * f * 4)?;
+        let inv_tmp = self.tmp.d_vec.subslice(0, cur_t * 4)?;
+
+        if let Some(ref k) = self.emb_fwd_q4 {
+            k.launch(
+                a,
+                stream,
+                self.w_emb.w,
+                tok_slice,
+                dx,
+                cur_t_u32,
+                v as u32,
+                d as u32,
+            )?;
+        } else {
+            self.emb_fwd
+                .launch(a, stream, self.w_emb.w, tok_slice, dx, cur_t_u32, d as u32)?;
+        }
+        self.rmsnorm_fwd.launch(
+            a,
+            stream,
+            dx,
+            self.layers[0].gamma1.w,
+            xn,
+            inv_tmp,
+            cur_t_u32,
+            d as u32,
+            self.cfg.rms_eps,
+        )?;
+
+        let rope_kv = self.rope_kv_append.as_ref().expect("rope_kv_append compiled");
+        let dec_attn = self.decode_attn.as_ref().expect("decode_attn compiled");
+        let chunk_attn = self.chunked_attn.as_ref();
+
+        for l in 0..n_layers {
+            let lp = self.layers[l];
+            let apply_rope_u32 = u32::from(!self.cfg.is_nope_layer(l));
+
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(
+                    xn,
+                    lp.w_qkv.w,
+                    dqkv,
+                    None,
+                    cur_t_u32,
+                    d_qkv as u32,
+                    d as u32,
+                ),
+            )?;
+
+            let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
+                dqkv,
+                xn,
+                k_caches[l],
+                v_caches[l],
+                1,
+                cur_t_u32,
+                pos_u32,
+                max_kv_u32,
+                n_heads as u32,
+                n_kv_heads as u32,
+                head_dim as u32,
+            );
+            kv_args.rope_theta = self.cfg.rope_theta;
+            kv_args.apply_rope = apply_rope_u32;
+            rope_kv.launch_split_arenas(a, kv_arena, stream, &kv_args)?;
+
+            if cur_t == 1 {
+                let da_args = DecodeAttnGqaF16KvLaunchArgs::new(
+                    xn,
+                    k_caches[l],
+                    v_caches[l],
+                    db,
+                    1,
+                    max_kv_u32,
+                    n_heads as u32,
+                    n_kv_heads as u32,
+                    head_dim as u32,
+                    pos_u32 + 1,
+                );
+                dec_attn.launch_split_arenas(a, kv_arena, stream, &da_args)?;
+            } else {
+                let ca_args = ChunkedCausalAttnGqaF16KvLaunchArgs::new(
+                    xn,
+                    k_caches[l],
+                    v_caches[l],
+                    db,
+                    cur_t_u32,
+                    pos_u32,
+                    max_kv_u32,
+                    n_heads as u32,
+                    n_kv_heads as u32,
+                    head_dim as u32,
+                );
+                chunk_attn
+                    .expect("chunked_attn compiled when cur_t > 1")
+                    .launch_split_arenas(a, kv_arena, stream, &ca_args)?;
+            }
+
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(db, lp.w_o.w, oproj, None, cur_t_u32, d as u32, d as u32),
+            )?;
+            self.residual_rmsnorm_fwd.launch(
+                a,
+                stream,
+                dx,
+                oproj,
+                lp.gamma2.w,
+                db,
+                xn,
+                inv_tmp,
+                cur_t_u32,
+                d as u32,
+                self.cfg.rms_eps,
+            )?;
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(
+                    xn,
+                    lp.w_gate_up.w,
+                    gu,
+                    None,
+                    cur_t_u32,
+                    two_f as u32,
+                    d as u32,
+                ),
+            )?;
+            self.swiglu_fwd
+                .launch(a, stream, gu, swi, cur_t_u32, f as u32)?;
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(
+                    swi,
+                    lp.w_down.w,
+                    oproj,
+                    None,
+                    cur_t_u32,
+                    d as u32,
+                    f as u32,
+                ),
+            )?;
+            let next_gamma = if l + 1 < n_layers {
+                self.layers[l + 1].gamma1.w
+            } else {
+                self.gamma_final.w
+            };
+            self.residual_rmsnorm_fwd.launch(
+                a,
+                stream,
+                db,
+                oproj,
+                next_gamma,
+                dx,
+                xn,
+                inv_tmp,
+                cur_t_u32,
+                d as u32,
+                self.cfg.rms_eps,
+            )?;
+        }
+
+        if let Some(logits_dst) = compute_last_logits {
+            if logits_dst.len() != v {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "run_kv_forward_chunk logits_dst len ({}) != vocab_size ({v})",
+                    logits_dst.len()
+                )));
+            }
+            let last_hidden = xn.subslice((cur_t - 1) * d * 4, d * 4)?;
+            let logits_1 = self.tmp.logits.subslice(0, v * 4)?;
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(
+                    last_hidden,
+                    self.w_lm.w,
+                    logits_1,
+                    None,
+                    1,
+                    v as u32,
+                    d as u32,
+                ),
+            )?;
+            let mut logits_bytes = vec![0u8; v * 4];
+            unsafe {
+                a.copy_dtoh_async(&mut logits_bytes, logits_1, stream)?;
+            }
+            stream.synchronize()?;
+            for (dst, chunk) in logits_dst
+                .iter_mut()
+                .zip(logits_bytes.as_chunks::<4>().0.iter())
+            {
+                *dst = f32::from_le_bytes(*chunk);
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -11592,6 +12355,8 @@ mod tests {
             lm_head_chunk_tokens: 32,
             num_slots: 1,
             arch: TargetArch::Sm61,
+            inference_only: false,
+            skip_weight_init: false,
         }
     }
 
@@ -13679,6 +14444,8 @@ mod tests {
                 lm_head_chunk_tokens: 512,
                 num_slots: 1,
                 arch: TargetArch::Sm61,
+                inference_only: false,
+                skip_weight_init: false,
             }
         };
 
@@ -13728,6 +14495,51 @@ mod tests {
     }
 
     #[test]
+    fn plan_transformer_memory_inference_only_cpu() {
+        // 1. 134M preset: inference_only zeroes R1_grad, R1_opt, host_opt, host_staging,
+        //    shrinks R2 to 2 ping-pong residual buffers, and compacts R3.
+        let train_100m = Transformer4BitConfig::preset_100m_with_policy(
+            1,
+            512,
+            RematPolicy::Full,
+            TargetArch::Sm61,
+        )
+        .with_optimizer_kind(OptimizerKind::AdamW8BitCpuOffload);
+        let inf_100m = train_100m.with_inference_only(true);
+        let m_train = plan_transformer_memory(&train_100m).unwrap();
+        let m_inf = plan_transformer_memory(&inf_100m).unwrap();
+
+        assert_eq!(m_inf.vram.region1_weights_bytes, m_train.vram.region1_weights_bytes);
+        assert_eq!(m_inf.vram.region1_grad_bytes, 0);
+        assert_eq!(m_inf.vram.region1_opt_bytes, 0);
+        assert_eq!(m_inf.host_opt_bytes, 0);
+        assert_eq!(m_inf.host_staging_bytes, 0);
+        assert_eq!(m_inf.total_host_bytes, 0);
+        assert!(m_inf.vram.region2_saved_bytes < m_train.vram.region2_saved_bytes / 3);
+        assert!(m_inf.vram.region3_transient_bytes < m_train.vram.region3_transient_bytes);
+
+        // 2. SmolLM3-3B inference_only fits comfortably in ~2.1 GiB VRAM (leaving >5 GiB for KV cache!)
+        let smol_train = Transformer4BitConfig::preset_smollm3_3b(1, 256, TargetArch::Sm61);
+        let smol_inf = smol_train.with_inference_only(true);
+        let sm_t = plan_transformer_memory(&smol_train).unwrap();
+        let sm_i = plan_transformer_memory(&smol_inf).unwrap();
+        assert_eq!(sm_i.vram.region1_weights_bytes, sm_t.vram.region1_weights_bytes);
+        assert_eq!(sm_i.vram.region1_grad_bytes, 0);
+        assert_eq!(sm_i.vram.region1_opt_bytes, 0);
+        assert_eq!(sm_i.total_host_bytes, 0);
+        assert!(
+            sm_i.vram.region2_saved_bytes < 4 * 1024 * 1024,
+            "SmolLM3-3B inference_only R2={} B should be < 4 MiB",
+            sm_i.vram.region2_saved_bytes
+        );
+        assert!(
+            sm_i.vram.total_vram_bytes < 2400 * 1024 * 1024,
+            "SmolLM3-3B inference_only total VRAM={} MiB should be < 2400 MiB",
+            sm_i.vram.total_vram_bytes / (1024 * 1024)
+        );
+    }
+
+    #[test]
     fn transformer_50_step_convergence_quantized_and_adafactor() {
         let ctx = DeviceContext::new(0).expect("CUDA init");
         let base_cfg = Transformer4BitConfig {
@@ -13757,6 +14569,8 @@ mod tests {
             lm_head_chunk_tokens: 64,
             num_slots: 1,
             arch: TargetArch::Sm61,
+            inference_only: false,
+            skip_weight_init: false,
         };
         let (tokens, targets) = make_structured_batch(
             base_cfg.batch_size,

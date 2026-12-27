@@ -55,6 +55,8 @@ fn tiny_smollm3_cfg(
         tie_embeddings: true,
         max_host_ram_bytes: None,
         arch: TargetArch::Sm61,
+        inference_only: false,
+        skip_weight_init: false,
     }
 }
 
@@ -379,6 +381,8 @@ fn test_decode_kv_cache_parity_rope_and_nope() {
         tie_embeddings: true,
         max_host_ram_bytes: None,
         arch: TargetArch::Sm61,
+        inference_only: false,
+        skip_weight_init: false,
     };
     let mut engine = Transformer4BitEngine::new(&ctx, cfg).unwrap();
 

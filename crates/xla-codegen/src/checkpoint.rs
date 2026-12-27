@@ -1217,10 +1217,10 @@ impl Transformer4BitEngine {
     }
 
     /// Returns `true` if this engine maintains persistent FP32 gradient buffers in Region 1
-    /// (`streaming_optimizer == false`).
+    /// (`streaming_optimizer == false && inference_only == false`).
     #[inline]
     pub fn has_persistent_grads(&self) -> bool {
-        !self.cfg.streaming_optimizer
+        !self.cfg.streaming_optimizer && !self.cfg.inference_only
     }
 
     /// Downloads raw weight bytes for `name` directly into caller-provided `dst` (enabling
@@ -1305,6 +1305,11 @@ impl Transformer4BitEngine {
         v_dst: &mut [u8],
         stream: &GpuStream,
     ) -> Result<()> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(format!(
+                "download_optimizer_state_into('{name}') is unavailable when inference_only=true"
+            )));
+        }
         let (bufs, _) = self.resolve_param(name)?;
         if self.cfg.optimizer_kind.is_cpu_offloaded() {
             let offload = self.offload().ok_or_else(|| {
@@ -1357,6 +1362,11 @@ impl Transformer4BitEngine {
         name: &str,
         stream: &GpuStream,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(format!(
+                "download_optimizer_state('{name}') is unavailable when inference_only=true"
+            )));
+        }
         let (bufs, _) = self.resolve_param(name)?;
         if self.cfg.optimizer_kind.is_cpu_offloaded() {
             let offload = self.offload().ok_or_else(|| {
@@ -1382,6 +1392,11 @@ impl Transformer4BitEngine {
         v_bytes: &[u8],
         stream: &GpuStream,
     ) -> Result<()> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(format!(
+                "upload_optimizer_state('{name}') is unavailable when inference_only=true"
+            )));
+        }
         let (bufs, _) = self.resolve_param(name)?;
         if self.cfg.optimizer_kind.is_cpu_offloaded() {
             let offload = self.offload_mut().ok_or_else(|| {
@@ -1565,6 +1580,13 @@ impl Transformer4BitEngine {
         let target_path = path.as_ref();
         let include_opt = matches!(mode, CheckpointMode::FullTraining);
         let include_grads = matches!(mode, CheckpointMode::FullTraining) && meta.include_grads;
+
+        if include_opt && self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "cannot save FullTraining checkpoint when inference_only=true; use save_weights() or CheckpointMode::WeightsOnly"
+                    .into(),
+            ));
+        }
 
         if include_grads && !self.has_persistent_grads() {
             return Err(CodegenError::InvalidLaunch(
@@ -1988,6 +2010,12 @@ impl Transformer4BitEngine {
 
         // 1b. Validate optimizer state compatibility only when loading optimizer state
         let will_load_opt = options.load_optimizer_state && header.meta.include_optimizer_state;
+        if will_load_opt && self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "cannot load optimizer state into an inference_only=true engine (use load_weights() or LoadCheckpointOptions::weights_only())"
+                    .into(),
+            ));
+        }
         if will_load_opt
             && !optimizer_state_compatible(header.arch.optimizer_kind, self.cfg.optimizer_kind)
         {

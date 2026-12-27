@@ -2540,6 +2540,8 @@ fn phase2_q4_tied_embeddings_chunked_dw_lm_and_g128_convergence() {
         lm_head_chunk_tokens: 16,
         num_slots: 1,
         arch: TargetArch::Sm61,
+        inference_only: false,
+        skip_weight_init: false,
     };
 
     let t = base.num_tokens();
@@ -2635,6 +2637,8 @@ fn phase2_q4_tied_embeddings_chunked_dw_lm_and_g128_convergence() {
         lm_head_chunk_tokens: 512,
         num_slots: 1,
         arch: TargetArch::Sm61,
+        inference_only: false,
+        skip_weight_init: false,
     };
     let m_untied = plan_transformer_memory(&cfg_big_base).unwrap();
     let m_tied = plan_transformer_memory(&cfg_big_base.with_tie_embeddings(true)).unwrap();
@@ -2677,6 +2681,8 @@ fn phase3_cpu_offload_exact_parity_budget_guard_and_50_step_convergence() {
         lm_head_chunk_tokens: 32,
         num_slots: 1,
         arch: TargetArch::Sm61,
+        inference_only: false,
+        skip_weight_init: false,
     };
 
     let t = base.num_tokens();

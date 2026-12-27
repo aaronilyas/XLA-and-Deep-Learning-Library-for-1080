@@ -120,6 +120,11 @@ fn decode_attn_kernel_name(head_dim: u32) -> String {
     format!("decode_attn_gqa_f16kv_d{head_dim}")
 }
 
+#[inline]
+fn chunked_causal_attn_kernel_name(head_dim: u32) -> String {
+    format!("chunked_causal_attn_gqa_f16kv_d{head_dim}")
+}
+
 /// Static shared memory bytes for [`DecodeAttnGqaF16KvKernel`]:
 /// `4 * 4 (m_w) + 4 * 4 (l_w) + 4 * head_dim * 4 (acc_w)` = `1,056 B` (`D=64`) or `2,080 B` (`D=128`).
 #[inline]
@@ -1257,6 +1262,587 @@ impl DecodeAttnGqaF16KvKernel {
 }
 
 // ============================================================================
+// 2b. ChunkedCausalAttnGqaF16KvKernel (Chunked Prefill GQA Causal Attention over F16 KV Cache)
+// ============================================================================
+
+/// Emit PTX `.version 7.8` for [`ChunkedCausalAttnGqaF16KvKernel`] targeting `sm_61` or `sm_52`
+/// for `head_dim ∈ {64, 128}`.
+///
+/// - Entry name: `chunked_causal_attn_gqa_f16kv_d{head_dim}`.
+/// - Grid: `[n_heads, cur_t, 1]`, Block: `[128, 1, 1]` (`4` warps).
+/// - For query row `t = %ctaid.y` (`0..cur_t`) and query head `hq = %ctaid.x` (`0..n_heads`),
+///   computes exact causal GQA attention over positions `0 .. min(pos_offset + t + 1, max_seq)`
+///   of the batch-1 FP16 KV cache (`[1, max_seq, n_kv_heads, head_dim]`).
+/// - Uses the exact same warp-parallel 4-warp log2-space online softmax + bank-conflict-free SMEM
+///   merge (`1,056 B` for `D_h = 64`, `2,080 B` for `D_h = 128`) as [`DecodeAttnGqaF16KvKernel`],
+///   guaranteeing `0` register spills, `0 B` stack frame, and `100%` occupancy on `sm_61` & `sm_52`.
+pub fn emit_chunked_causal_attn_gqa_f16kv_ptx(target: TargetArch, head_dim: u32) -> Result<String> {
+    validate_head_dim_config(head_dim)?;
+
+    let entry = chunked_causal_attn_kernel_name(head_dim);
+    let elems_per_lane = head_dim / 32; // 2 for D=64, 4 for D=128
+    let smem_bytes = decode_attn_smem_bytes(head_dim);
+    let q_head_shift: u32 = if head_dim == 64 { 8 } else { 9 }; // D*4: 256 (<<8), 512 (<<9)
+    let lane_q_shift: u32 = if head_dim == 64 { 3 } else { 4 }; // E*4: 8 (<<3), 16 (<<4)
+    let kv_head_shift: u32 = if head_dim == 64 { 7 } else { 8 }; // D*2: 128 (<<7), 256 (<<8)
+    let lane_kv_shift: u32 = if head_dim == 64 { 2 } else { 3 }; // E*2: 4 (<<2), 8 (<<3)
+    let kv_step_shift: u32 = kv_head_shift + 2; // 4 * n_kv * (D*2): <<9 (512) or <<10 (1024)
+    let warp_acc_shift: u32 = if head_dim == 64 { 8 } else { 9 }; // D*4: 256 B or 512 B per warp
+    let warp_acc_bytes: u32 = head_dim * 4;
+
+    let mut out = String::with_capacity(6144);
+    writeln!(out, ".version 7.8").unwrap();
+    writeln!(out, ".target {}", target.ptx_target()).unwrap();
+    writeln!(out, ".address_size 64").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, ".visible .entry {entry}(").unwrap();
+    writeln!(out, "    .param .u64 p_q,").unwrap();
+    writeln!(out, "    .param .u64 p_k_cache,").unwrap();
+    writeln!(out, "    .param .u64 p_v_cache,").unwrap();
+    writeln!(out, "    .param .u64 p_out,").unwrap();
+    writeln!(out, "    .param .u32 p_cur_t,").unwrap();
+    writeln!(out, "    .param .u32 p_pos_offset,").unwrap();
+    writeln!(out, "    .param .u32 p_max_seq,").unwrap();
+    writeln!(out, "    .param .u32 p_n_heads,").unwrap();
+    writeln!(out, "    .param .u32 p_n_kv_heads,").unwrap();
+    writeln!(out, "    .param .u32 p_gqa_ratio,").unwrap();
+    writeln!(out, "    .param .f32 p_scale_l2e").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(out, "    .shared .align 16 .b8 smem[{smem_bytes}];").unwrap();
+
+    writeln!(out, "    .reg .pred %p0, %p_tmp;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_hq, %r_t, %r_lane, %r_warp, %r_smem, %r_soff;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_max_seq, %r_nh, %r_nkv, %r_gqa, %r_hkv, %r_kv_len, %r_p, %r_shfl, %r_tmp0;"
+    )
+    .unwrap();
+    if head_dim == 64 {
+        writeln!(out, "    .reg .u32 %r_pk0, %r_pv0;").unwrap();
+    } else {
+        writeln!(out, "    .reg .u32 %r_pk0, %r_pk1, %r_pv0, %r_pv1;").unwrap();
+    }
+    writeln!(out, "    .reg .b16 %h0, %h1;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_q, %rd_k, %rd_v, %rd_out, %rd_step, %rd_tmp0, %rd_tmp1;"
+    )
+    .unwrap();
+    if head_dim == 64 {
+        writeln!(out, "    .reg .f32 %f_q0, %f_q1, %f_a0, %f_a1;").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    .reg .f32 %f_q0, %f_q1, %f_q2, %f_q3, %f_a0, %f_a1, %f_a2, %f_a3;"
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "    .reg .f32 %f_k0, %f_k1, %f_scale_l2e, %f_dot, %f_score, %f_m, %f_l;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %f_mnew, %f_alpha, %f_beta, %f_inv_l, %f_tmp0, %f_tmp1;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .f32 %f_m0, %f_m1, %f_m2, %f_m3, %f_l0, %f_l1, %f_l2, %f_l3;"
+    )
+    .unwrap();
+
+    // Thread/block indices: hq = ctaid.x, t = ctaid.y
+    writeln!(out, "    mov.u32 %r_t, %ctaid.y;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_tmp0, [p_cur_t];").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_t, %r_tmp0;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_hq, %ctaid.x;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_q, [p_q];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_k, [p_k_cache];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_v, [p_v_cache];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_max_seq, [p_max_seq];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_nh, [p_n_heads];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_nkv, [p_n_kv_heads];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_gqa, [p_gqa_ratio];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_scale_l2e, [p_scale_l2e];").unwrap();
+
+    // Causal KV range for query row t: 0 .. min(pos_offset + t + 1, max_seq)
+    writeln!(out, "    ld.param.u32 %r_tmp0, [p_pos_offset];").unwrap();
+    writeln!(out, "    add.u32 %r_kv_len, %r_tmp0, %r_t;").unwrap();
+    writeln!(out, "    add.u32 %r_kv_len, %r_kv_len, 1;").unwrap();
+    writeln!(out, "    min.u32 %r_kv_len, %r_kv_len, %r_max_seq;").unwrap();
+
+    // Load Q[t, hq, lane*E ..] into per-lane registers
+    writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_t, %r_nh;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_hq;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp0, %rd_tmp0, {q_head_shift};").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_lane, {lane_q_shift};").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    add.u64 %rd_q, %rd_q, %rd_tmp0;").unwrap();
+    if head_dim == 64 {
+        writeln!(out, "    ld.global.nc.v2.f32 {{%f_q0, %f_q1}}, [%rd_q];").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    ld.global.nc.v4.f32 {{%f_q0, %f_q1, %f_q2, %f_q3}}, [%rd_q];"
+        )
+        .unwrap();
+    }
+
+    // Compute h_kv = h_q / gqa_ratio and initial batch-1 K/V pointers at p = warp
+    writeln!(out, "    div.u32 %r_hkv, %r_hq, %r_gqa;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_warp, %r_nkv;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_hkv;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp0, %rd_tmp0, {kv_head_shift};").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_lane, {lane_kv_shift};").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_tmp0;").unwrap();
+
+    // Pointer stride for p += 4: step_bytes = 4 * n_kv_heads * (head_dim * 2)
+    writeln!(out, "    cvt.u64.u32 %rd_step, %r_nkv;").unwrap();
+    writeln!(out, "    shl.b64 %rd_step, %rd_step, {kv_step_shift};").unwrap();
+
+    // Initialize online softmax state (m in log2 space, l, acc[0..E])
+    writeln!(out, "    mov.f32 %f_m, 0fFF800000;").unwrap();
+    writeln!(out, "    mov.f32 %f_l, 0f00000000;").unwrap();
+    for e in 0..elems_per_lane {
+        writeln!(out, "    mov.f32 %f_a{e}, 0f00000000;").unwrap();
+    }
+    writeln!(out, "    mov.u32 %r_p, %r_warp;").unwrap();
+
+    // Warp-uniform KV position loop: p = warp, warp + 4, ... < kv_len
+    writeln!(out, "KV_LOOP:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_p, %r_kv_len;").unwrap();
+    writeln!(out, "    @%p0 bra KV_DONE;").unwrap();
+
+    if head_dim == 64 {
+        writeln!(out, "    ld.global.nc.u32 %r_pk0, [%rd_k];").unwrap();
+        writeln!(out, "    ld.global.nc.u32 %r_pv0, [%rd_v];").unwrap();
+        writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_pk0;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k0, %h0;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k1, %h1;").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_dot, %f_q0, %f_k0;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_dot, %f_q1, %f_k1, %f_dot;").unwrap();
+    } else {
+        writeln!(out, "    ld.global.nc.v2.u32 {{%r_pk0, %r_pk1}}, [%rd_k];").unwrap();
+        writeln!(out, "    ld.global.nc.v2.u32 {{%r_pv0, %r_pv1}}, [%rd_v];").unwrap();
+        writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_pk0;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k0, %h0;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k1, %h1;").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_dot, %f_q0, %f_k0;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_dot, %f_q1, %f_k1, %f_dot;").unwrap();
+        writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_pk1;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k0, %h0;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k1, %h1;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_dot, %f_q2, %f_k0, %f_dot;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_dot, %f_q3, %f_k1, %f_dot;").unwrap();
+    }
+
+    for delta in [16u32, 8, 4, 2, 1] {
+        writeln!(out, "    mov.b32 %r_shfl, %f_dot;").unwrap();
+        writeln!(
+            out,
+            "    shfl.sync.bfly.b32 %r_shfl, %r_shfl, {delta}, 31, 0xffffffff;"
+        )
+        .unwrap();
+        writeln!(out, "    mov.b32 %f_tmp0, %r_shfl;").unwrap();
+        writeln!(out, "    add.rn.f32 %f_dot, %f_dot, %f_tmp0;").unwrap();
+    }
+
+    writeln!(out, "    mul.rn.f32 %f_score, %f_dot, %f_scale_l2e;").unwrap();
+    writeln!(out, "    max.f32 %f_mnew, %f_m, %f_score;").unwrap();
+    writeln!(out, "    sub.rn.f32 %f_tmp0, %f_m, %f_mnew;").unwrap();
+    writeln!(out, "    setp.eq.f32 %p_tmp, %f_m, %f_mnew;").unwrap();
+    writeln!(out, "    selp.f32 %f_tmp0, 0f00000000, %f_tmp0, %p_tmp;").unwrap();
+    writeln!(out, "    ex2.approx.ftz.f32 %f_alpha, %f_tmp0;").unwrap();
+    writeln!(out, "    sub.rn.f32 %f_tmp1, %f_score, %f_mnew;").unwrap();
+    writeln!(out, "    ex2.approx.ftz.f32 %f_beta, %f_tmp1;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_l, %f_l, %f_alpha, %f_beta;").unwrap();
+    writeln!(out, "    mov.f32 %f_m, %f_mnew;").unwrap();
+
+    writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_pv0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %f_k0, %h0;").unwrap();
+    writeln!(out, "    cvt.f32.f16 %f_k1, %h1;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_a0, %f_a0, %f_alpha;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_a0, %f_beta, %f_k0, %f_a0;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_a1, %f_a1, %f_alpha;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_a1, %f_beta, %f_k1, %f_a1;").unwrap();
+    if head_dim == 128 {
+        writeln!(out, "    mov.b32 {{%h0, %h1}}, %r_pv1;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k0, %h0;").unwrap();
+        writeln!(out, "    cvt.f32.f16 %f_k1, %h1;").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_a2, %f_a2, %f_alpha;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_a2, %f_beta, %f_k0, %f_a2;").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_a3, %f_a3, %f_alpha;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_a3, %f_beta, %f_k1, %f_a3;").unwrap();
+    }
+
+    writeln!(out, "    add.u64 %rd_k, %rd_k, %rd_step;").unwrap();
+    writeln!(out, "    add.u64 %rd_v, %rd_v, %rd_step;").unwrap();
+    writeln!(out, "    add.u32 %r_p, %r_p, 4;").unwrap();
+    writeln!(out, "    bra KV_LOOP;").unwrap();
+
+    // ---- 4-Warp Bank-Conflict-Free SMEM Merge ----
+    writeln!(out, "KV_DONE:").unwrap();
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    and.b32 %r_lane, %r_tid, 31;").unwrap();
+    writeln!(out, "    shr.u32 %r_warp, %r_tid, 5;").unwrap();
+    writeln!(out, "    mov.u32 %r_smem, smem;").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_lane, 0;").unwrap();
+    writeln!(out, "    @!%p0 bra SKIP_ML_ST;").unwrap();
+    writeln!(out, "    shl.b32 %r_soff, %r_warp, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_soff, %r_smem, %r_soff;").unwrap();
+    writeln!(out, "    st.shared.f32 [%r_soff], %f_m;").unwrap();
+    writeln!(out, "    st.shared.f32 [%r_soff+16], %f_l;").unwrap();
+    writeln!(out, "SKIP_ML_ST:").unwrap();
+
+    writeln!(out, "    shl.b32 %r_soff, %r_warp, {warp_acc_shift};").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_lane, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_soff, %r_soff, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u32 %r_soff, %r_soff, %r_smem;").unwrap();
+    for e in 0..elems_per_lane {
+        let off = 32 + e * 128;
+        writeln!(out, "    st.shared.f32 [%r_soff+{off}], %f_a{e};").unwrap();
+    }
+    writeln!(out, "    bar.sync 0;").unwrap();
+
+    writeln!(out, "    setp.ne.u32 %p0, %r_warp, 0;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+
+    writeln!(out, "    ld.shared.f32 %f_m0, [%r_smem];").unwrap();
+    writeln!(out, "    ld.shared.f32 %f_m1, [%r_smem+4];").unwrap();
+    writeln!(out, "    ld.shared.f32 %f_m2, [%r_smem+8];").unwrap();
+    writeln!(out, "    ld.shared.f32 %f_m3, [%r_smem+12];").unwrap();
+    writeln!(out, "    ld.shared.f32 %f_l0, [%r_smem+16];").unwrap();
+    writeln!(out, "    ld.shared.f32 %f_l1, [%r_smem+20];").unwrap();
+    writeln!(out, "    ld.shared.f32 %f_l2, [%r_smem+24];").unwrap();
+    writeln!(out, "    ld.shared.f32 %f_l3, [%r_smem+28];").unwrap();
+
+    writeln!(out, "    max.f32 %f_tmp0, %f_m0, %f_m1;").unwrap();
+    writeln!(out, "    max.f32 %f_tmp1, %f_m2, %f_m3;").unwrap();
+    writeln!(out, "    max.f32 %f_m, %f_tmp0, %f_tmp1;").unwrap();
+
+    writeln!(out, "    mov.f32 %f_l, 0f00000000;").unwrap();
+    for e in 0..elems_per_lane {
+        writeln!(out, "    mov.f32 %f_a{e}, 0f00000000;").unwrap();
+    }
+
+    writeln!(out, "    shl.b32 %r_tmp0, %r_lane, 2;").unwrap();
+    writeln!(out, "    add.u32 %r_soff, %r_smem, %r_tmp0;").unwrap();
+
+    for w in 0..4u32 {
+        writeln!(out, "    sub.rn.f32 %f_tmp0, %f_m{w}, %f_m;").unwrap();
+        writeln!(out, "    ex2.approx.ftz.f32 %f_alpha, %f_tmp0;").unwrap();
+        writeln!(out, "    setp.eq.f32 %p_tmp, %f_l{w}, 0f00000000;").unwrap();
+        writeln!(out, "    selp.f32 %f_alpha, 0f00000000, %f_alpha, %p_tmp;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_l, %f_l{w}, %f_alpha, %f_l;").unwrap();
+        for e in 0..elems_per_lane {
+            let off = 32 + w * warp_acc_bytes + e * 128;
+            writeln!(out, "    ld.shared.f32 %f_tmp1, [%r_soff+{off}];").unwrap();
+            writeln!(out, "    fma.rn.f32 %f_a{e}, %f_tmp1, %f_alpha, %f_a{e};").unwrap();
+        }
+    }
+
+    writeln!(out, "    setp.gt.f32 %p_tmp, %f_l, 0f00000000;").unwrap();
+    writeln!(out, "    div.rn.f32 %f_inv_l, 0f3F800000, %f_l;").unwrap();
+    writeln!(out, "    selp.f32 %f_inv_l, %f_inv_l, 0f00000000, %p_tmp;").unwrap();
+    for e in 0..elems_per_lane {
+        writeln!(out, "    mul.rn.f32 %f_a{e}, %f_a{e}, %f_inv_l;").unwrap();
+    }
+
+    // Compute out[t, hq, lane*E ..] pointer in warp 0 only
+    writeln!(out, "    mov.u32 %r_hq, %ctaid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_t, %ctaid.y;").unwrap();
+    writeln!(out, "    ld.param.u32 %r_nh, [p_n_heads];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_out, [p_out];").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_tmp0, %r_t, %r_nh;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_hq;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    shl.b64 %rd_tmp0, %rd_tmp0, {q_head_shift};").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp0, %r_lane, {lane_q_shift};").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp1, %r_tmp0;").unwrap();
+    writeln!(out, "    add.u64 %rd_tmp0, %rd_tmp0, %rd_tmp1;").unwrap();
+    writeln!(out, "    add.u64 %rd_out, %rd_out, %rd_tmp0;").unwrap();
+
+    if head_dim == 64 {
+        writeln!(out, "    st.global.v2.f32 [%rd_out], {{%f_a0, %f_a1}};").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    st.global.v4.f32 [%rd_out], {{%f_a0, %f_a1, %f_a2, %f_a3}};"
+        )
+        .unwrap();
+    }
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    Ok(out)
+}
+
+/// Runtime launch arguments for [`ChunkedCausalAttnGqaF16KvKernel`].
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkedCausalAttnGqaF16KvLaunchArgs {
+    /// Query tensor `[cur_t, n_heads, head_dim]` (`F32`).
+    pub q: BufferSlice,
+    /// FP16 key cache `[1, max_seq, n_kv_heads, head_dim]` (`F16`).
+    pub k_cache: BufferSlice,
+    /// FP16 value cache `[1, max_seq, n_kv_heads, head_dim]` (`F16`).
+    pub v_cache: BufferSlice,
+    /// Attention output tensor `[cur_t, n_heads, head_dim]` (`F32`).
+    pub out: BufferSlice,
+    /// Number of query rows in this prefill chunk.
+    pub cur_t: u32,
+    /// Starting KV-cache position for query row `0` (row `t` attends to `0 .. pos_offset + t + 1`).
+    pub pos_offset: u32,
+    /// Capacity of the KV cache along the sequence dimension.
+    pub max_seq: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    /// Softmax attention scale (default: `1.0 / (head_dim as f32).sqrt()`).
+    pub scale: f32,
+}
+
+impl ChunkedCausalAttnGqaF16KvLaunchArgs {
+    /// Convenience constructor using default `scale = 1.0 / sqrt(head_dim)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        out: BufferSlice,
+        cur_t: u32,
+        pos_offset: u32,
+        max_seq: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+    ) -> Self {
+        Self {
+            q,
+            k_cache,
+            v_cache,
+            out,
+            cur_t,
+            pos_offset,
+            max_seq,
+            n_heads,
+            n_kv_heads,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+        }
+    }
+}
+
+/// Compiled `ChunkedCausalAttnGqaF16KvKernel` for chunked prefill GQA causal attention over
+/// batch-1 FP16 KV caches.
+#[derive(Debug, Clone)]
+pub struct ChunkedCausalAttnGqaF16KvKernel {
+    ptx: String,
+    kernel: PtxKernel,
+    head_dim: u32,
+    smem_bytes: u32,
+    target: TargetArch,
+}
+
+impl ChunkedCausalAttnGqaF16KvKernel {
+    /// Generates PTX and JIT-compiles `chunked_causal_attn_gqa_f16kv_d{head_dim}` for
+    /// `(target, head_dim)`.
+    pub fn compile(ctx: &DeviceContext, target: TargetArch, head_dim: u32) -> Result<Self> {
+        let ptx = emit_chunked_causal_attn_gqa_f16kv_ptx(target, head_dim)?;
+        let entry = chunked_causal_attn_kernel_name(head_dim);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(&entry)?;
+        let smem_bytes = kernel
+            .jit_stats()
+            .smem_bytes
+            .unwrap_or_else(|| decode_attn_smem_bytes(head_dim));
+        Ok(Self {
+            ptx,
+            kernel,
+            head_dim,
+            smem_bytes,
+            target,
+        })
+    }
+
+    #[inline]
+    pub fn ptx(&self) -> &str {
+        &self.ptx
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(
+            self.target,
+            DECODE_ATTN_THREADS,
+            self.jit_stats(),
+            self.smem_bytes,
+        )
+    }
+
+    #[inline]
+    pub fn smem_bytes(&self) -> u32 {
+        self.smem_bytes
+    }
+
+    #[inline]
+    pub fn head_dim(&self) -> u32 {
+        self.head_dim
+    }
+
+    #[inline]
+    pub fn target(&self) -> TargetArch {
+        self.target
+    }
+
+    /// Validates dimensions/buffers and launches `chunked_causal_attn_gqa_f16kv_d{head_dim}`.
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &ChunkedCausalAttnGqaF16KvLaunchArgs,
+    ) -> Result<()> {
+        self.launch_split_arenas(arena, arena, stream, args)
+    }
+
+    /// Like [`Self::launch`], resolving `q` and `out` from `work_arena` and `k_cache`/`v_cache`
+    /// from a separate `kv_arena` (e.g. a persistent [`crate::DecodeSession`] KV cache).
+    pub fn launch_split_arenas(
+        &self,
+        work_arena: &VramArena,
+        kv_arena: &VramArena,
+        stream: &GpuStream,
+        args: &ChunkedCausalAttnGqaF16KvLaunchArgs,
+    ) -> Result<()> {
+        if args.n_heads == 0 || args.n_kv_heads == 0 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "chunked_causal_attn_gqa_f16kv requires n_heads > 0 and n_kv_heads > 0, got ({}, {})",
+                args.n_heads, args.n_kv_heads
+            )));
+        }
+        if !args.n_heads.is_multiple_of(args.n_kv_heads) {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "chunked_causal_attn_gqa_f16kv requires n_heads ({}) divisible by n_kv_heads ({})",
+                args.n_heads, args.n_kv_heads
+            )));
+        }
+        if !args.scale.is_finite() {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "chunked_causal_attn_gqa_f16kv requires finite scale, got {}",
+                args.scale
+            )));
+        }
+        if args.cur_t == 0 {
+            return Ok(());
+        }
+        if args.cur_t > 65_535 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "chunked_causal_attn_gqa_f16kv cur_t ({}) exceeds CUDA gridDim.y limit (65535)",
+                args.cur_t
+            )));
+        }
+        let end_pos = args.pos_offset.checked_add(args.cur_t).ok_or_else(|| {
+            CodegenError::InvalidLaunch("chunked_causal_attn pos_offset + cur_t overflow".into())
+        })?;
+        if end_pos > args.max_seq {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "chunked_causal_attn_gqa_f16kv pos_offset ({}) + cur_t ({}) = {end_pos} exceeds max_seq ({})",
+                args.pos_offset, args.cur_t, args.max_seq
+            )));
+        }
+
+        let cur_t_usize = args.cur_t as usize;
+        let max_seq_usize = args.max_seq as usize;
+        let nh_usize = args.n_heads as usize;
+        let nkv_usize = args.n_kv_heads as usize;
+        let hd_usize = self.head_dim as usize;
+
+        let q_out_bytes = cur_t_usize
+            .checked_mul(nh_usize)
+            .and_then(|v| v.checked_mul(hd_usize))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| CodegenError::InvalidLaunch("q/out byte size overflow".into()))?;
+        let kv_bytes = max_seq_usize
+            .checked_mul(nkv_usize)
+            .and_then(|v| v.checked_mul(hd_usize))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| CodegenError::InvalidLaunch("kv_cache byte size overflow".into()))?;
+
+        check_slice_len("q", args.q, q_out_bytes)?;
+        check_slice_len("out", args.out, q_out_bytes)?;
+        check_slice_len("k_cache", args.k_cache, kv_bytes)?;
+        check_slice_len("v_cache", args.v_cache, kv_bytes)?;
+
+        let q_align = if self.head_dim == 64 { 8u64 } else { 16u64 };
+        let kv_align = if self.head_dim == 64 { 4u64 } else { 8u64 };
+
+        let mut p_q = work_arena.device_ptr(args.q)?;
+        let mut p_k_cache = kv_arena.device_ptr(args.k_cache)?;
+        let mut p_v_cache = kv_arena.device_ptr(args.v_cache)?;
+        let mut p_out = work_arena.device_ptr(args.out)?;
+        check_align("q", p_q, q_align)?;
+        check_align("out", p_out, q_align)?;
+        check_align("k_cache", p_k_cache, kv_align)?;
+        check_align("v_cache", p_v_cache, kv_align)?;
+
+        let mut cur_t = args.cur_t;
+        let mut pos_offset = args.pos_offset;
+        let mut max_seq = args.max_seq;
+        let mut n_heads = args.n_heads;
+        let mut n_kv_heads = args.n_kv_heads;
+        let mut gqa_ratio = args.n_heads / args.n_kv_heads;
+        let mut scale_l2e = (args.scale as f64 * std::f64::consts::LOG2_E) as f32;
+
+        let mut params: [*mut c_void; 11] = [
+            (&mut p_q as *mut u64).cast(),
+            (&mut p_k_cache as *mut u64).cast(),
+            (&mut p_v_cache as *mut u64).cast(),
+            (&mut p_out as *mut u64).cast(),
+            (&mut cur_t as *mut u32).cast(),
+            (&mut pos_offset as *mut u32).cast(),
+            (&mut max_seq as *mut u32).cast(),
+            (&mut n_heads as *mut u32).cast(),
+            (&mut n_kv_heads as *mut u32).cast(),
+            (&mut gqa_ratio as *mut u32).cast(),
+            (&mut scale_l2e as *mut f32).cast(),
+        ];
+
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [args.n_heads, args.cur_t, 1],
+                [DECODE_ATTN_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
 // 3. Exact FP64-Accumulated Pure-Rust CPU References
 // ============================================================================
 
@@ -1533,6 +2119,119 @@ pub fn decode_attn_gqa_f16kv_cpu_ref(
                 let w = (s - max_score).exp();
                 sum_exp += w;
                 let kv_base = ((b * max_seq + p) * n_kv_heads + hkv) * head_dim;
+                for d in 0..head_dim {
+                    acc[d] += w * (f16_to_f32(v_cache[kv_base + d]) as f64);
+                }
+            }
+
+            let inv_l = 1.0 / sum_exp;
+            for d in 0..head_dim {
+                out[q_base + d] = (acc[d] * inv_l) as f32;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Exact FP64-accumulated pure-Rust CPU reference for [`ChunkedCausalAttnGqaF16KvKernel`].
+///
+/// Computes causal GQA attention for `cur_t` query rows starting at `pos_offset`:
+/// `q [cur_t, n_heads, head_dim]` (`F32`), `k_cache` & `v_cache [1, max_seq, n_kv_heads, head_dim]`
+/// (`u16` IEEE 754 `F16` bits), returning `out [cur_t, n_heads, head_dim]` (`F32`), where query
+/// row `t` attends causally over positions `0 .. min(pos_offset + t + 1, max_seq)`.
+#[allow(clippy::too_many_arguments)]
+pub fn chunked_causal_attn_gqa_f16kv_cpu_ref(
+    q: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    cur_t: usize,
+    pos_offset: usize,
+    max_seq: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Result<Vec<f32>> {
+    if head_dim != 64 && head_dim != 128 {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "chunked_causal_attn_gqa_f16kv_cpu_ref supports head_dim 64 or 128, got {head_dim}"
+        )));
+    }
+    if n_heads == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "chunked_causal_attn_gqa_f16kv_cpu_ref requires n_heads ({n_heads}) > 0, n_kv_heads ({n_kv_heads}) > 0, and n_heads % n_kv_heads == 0"
+        )));
+    }
+    if !scale.is_finite() {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "chunked_causal_attn_gqa_f16kv_cpu_ref requires finite scale, got {scale}"
+        )));
+    }
+
+    let q_req = cur_t
+        .checked_mul(n_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| CodegenError::InvalidLaunch("q_req overflow".into()))?;
+    let kv_req = max_seq
+        .checked_mul(n_kv_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| CodegenError::InvalidLaunch("kv_req overflow".into()))?;
+
+    if q.len() < q_req {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "q slice too small: {} < {q_req}",
+            q.len()
+        )));
+    }
+    if k_cache.len() < kv_req {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "k_cache slice too small: {} < {kv_req}",
+            k_cache.len()
+        )));
+    }
+    if v_cache.len() < kv_req {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "v_cache slice too small: {} < {kv_req}",
+            v_cache.len()
+        )));
+    }
+
+    let gqa = n_heads / n_kv_heads;
+    let scale_f64 = scale as f64;
+    let mut out = vec![0.0_f32; q_req];
+
+    for t in 0..cur_t {
+        let active_len = (pos_offset + t + 1).min(max_seq);
+        if active_len == 0 {
+            continue;
+        }
+        for hq in 0..n_heads {
+            let hkv = hq / gqa;
+            let q_base = (t * n_heads + hq) * head_dim;
+            let q_slice = &q[q_base..q_base + head_dim];
+
+            let mut scores = Vec::with_capacity(active_len);
+            let mut max_score = f64::NEG_INFINITY;
+            for p in 0..active_len {
+                let kv_base = (p * n_kv_heads + hkv) * head_dim;
+                let mut dot = 0.0_f64;
+                for d in 0..head_dim {
+                    dot += (q_slice[d] as f64) * (f16_to_f32(k_cache[kv_base + d]) as f64);
+                }
+                let s = dot * scale_f64;
+                if s > max_score {
+                    max_score = s;
+                }
+                scores.push(s);
+            }
+
+            let mut sum_exp = 0.0_f64;
+            let mut acc = vec![0.0_f64; head_dim];
+            for (p, &s) in scores.iter().enumerate() {
+                let w = (s - max_score).exp();
+                sum_exp += w;
+                let kv_base = (p * n_kv_heads + hkv) * head_dim;
                 for d in 0..head_dim {
                     acc[d] += w * (f16_to_f32(v_cache[kv_base + d]) as f64);
                 }
@@ -2293,7 +2992,157 @@ pub mod cpu_tests {
             for bad_d in [0u32, 32, 96, 256] {
                 let err = emit_decode_attn_gqa_f16kv_ptx(target, bad_d).unwrap_err();
                 assert!(matches!(err, CodegenError::InvalidConfig(_)));
+                let err_c = emit_chunked_causal_attn_gqa_f16kv_ptx(target, bad_d).unwrap_err();
+                assert!(matches!(err_c, CodegenError::InvalidConfig(_)));
             }
+
+            // 3. ChunkedCausalAttnGqaF16KvKernel PTX for head_dim = 64 and head_dim = 128
+            for head_dim in [64u32, 128u32] {
+                let ptx_chunk = emit_chunked_causal_attn_gqa_f16kv_ptx(target, head_dim)
+                    .expect("emit_chunked_causal_attn_gqa_f16kv_ptx");
+                verify_ptx_structure(&ptx_chunk);
+                assert!(ptx_chunk.contains(".version 7.8"));
+                assert!(ptx_chunk.contains(&format!(".target {}", target.ptx_target())));
+                assert!(ptx_chunk.contains(".address_size 64"));
+                assert!(ptx_chunk.contains(&format!(
+                    ".visible .entry chunked_causal_attn_gqa_f16kv_d{head_dim}("
+                )));
+                let expected_smem = decode_attn_smem_bytes(head_dim);
+                assert!(
+                    ptx_chunk.contains(&format!(".shared .align 16 .b8 smem[{expected_smem}];")),
+                    "expected SMEM size {expected_smem} for D={head_dim}"
+                );
+                assert!(ptx_chunk.contains("p_cur_t"));
+                assert!(ptx_chunk.contains("p_pos_offset"));
+                assert!(ptx_chunk.contains("shfl.sync.bfly.b32"));
+                assert!(ptx_chunk.contains("ex2.approx.ftz.f32"));
+                assert!(ptx_chunk.contains("cvt.f32.f16"));
+                assert!(ptx_chunk.contains("bar.sync 0;"));
+                if head_dim == 64 {
+                    assert!(ptx_chunk.contains("ld.global.nc.v2.f32"));
+                    assert!(ptx_chunk.contains("ld.global.nc.u32 %r_pk0"));
+                    assert!(ptx_chunk.contains("st.global.v2.f32"));
+                } else {
+                    assert!(ptx_chunk.contains("ld.global.nc.v4.f32"));
+                    assert!(ptx_chunk.contains("ld.global.nc.v2.u32"));
+                    assert!(ptx_chunk.contains("st.global.v4.f32"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_causal_attn_cpu_ref_matches_single_step_and_full_prefill() {
+        let n_heads = 16usize;
+        let n_kv_heads = 4usize;
+        let total_seq = 13usize;
+        let max_seq = 24usize;
+        let rope_theta = 500_000.0_f32;
+
+        for &head_dim in &[64usize, 128usize] {
+            let scale = 1.0_f32 / (head_dim as f32).sqrt();
+            let qkv_dim = (n_heads + 2 * n_kv_heads) * head_dim;
+            let full_qkv = det_f32(total_seq * qkv_dim, head_dim + 19, 0.8);
+
+            // Full single-shot prefill into KV cache
+            let mut kc_full = vec![0x7E00u16; max_seq * n_kv_heads * head_dim];
+            let mut vc_full = vec![0x7E00u16; max_seq * n_kv_heads * head_dim];
+            let q_full = rope_split_kv_append_f16_cpu_ref(
+                &full_qkv,
+                &mut kc_full,
+                &mut vc_full,
+                1,
+                total_seq,
+                0,
+                None,
+                max_seq,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                rope_theta,
+                true,
+            )
+            .expect("full rope_split");
+            let out_full = chunked_causal_attn_gqa_f16kv_cpu_ref(
+                &q_full,
+                &kc_full,
+                &vc_full,
+                total_seq,
+                0,
+                max_seq,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                scale,
+            )
+            .expect("full chunked_causal_attn");
+
+            // Chunked prefill with chunks of size 4 (4 + 4 + 4 + 1 = 13)
+            let mut kc_chunked = vec![0x7E00u16; max_seq * n_kv_heads * head_dim];
+            let mut vc_chunked = vec![0x7E00u16; max_seq * n_kv_heads * head_dim];
+            let mut out_chunked = Vec::with_capacity(out_full.len());
+            let mut pos = 0usize;
+            while pos < total_seq {
+                let cur_t = (total_seq - pos).min(4);
+                let qkv_slice = &full_qkv[pos * qkv_dim..(pos + cur_t) * qkv_dim];
+                let q_chunk = rope_split_kv_append_f16_cpu_ref(
+                    qkv_slice,
+                    &mut kc_chunked,
+                    &mut vc_chunked,
+                    1,
+                    cur_t,
+                    pos,
+                    None,
+                    max_seq,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    rope_theta,
+                    true,
+                )
+                .expect("chunk rope_split");
+                let out_chunk = chunked_causal_attn_gqa_f16kv_cpu_ref(
+                    &q_chunk,
+                    &kc_chunked,
+                    &vc_chunked,
+                    cur_t,
+                    pos,
+                    max_seq,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    scale,
+                )
+                .expect("chunk attn");
+                out_chunked.extend_from_slice(&out_chunk);
+
+                // Also verify each row matches single-step DecodeAttnGqaF16Kv with kv_len = pos + t + 1
+                for t in 0..cur_t {
+                    let row_q = &q_chunk[t * n_heads * head_dim..(t + 1) * n_heads * head_dim];
+                    let single_out = decode_attn_gqa_f16kv_cpu_ref(
+                        row_q,
+                        &kc_chunked,
+                        &vc_chunked,
+                        1,
+                        max_seq,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        pos + t + 1,
+                        None,
+                        scale,
+                    )
+                    .expect("single-step ref");
+                    let chunk_row = &out_chunk[t * n_heads * head_dim..(t + 1) * n_heads * head_dim];
+                    assert_eq!(chunk_row, &single_out[..]);
+                }
+
+                pos += cur_t;
+            }
+
+            assert_eq!(kc_full, kc_chunked);
+            assert_eq!(vc_full, vc_chunked);
+            assert_eq!(out_full, out_chunked);
         }
     }
 }

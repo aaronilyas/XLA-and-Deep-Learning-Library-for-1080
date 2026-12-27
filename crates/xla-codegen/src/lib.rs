@@ -11,6 +11,7 @@
 pub mod arch;
 pub mod checkpoint;
 pub mod decode_kv;
+pub mod decode_session;
 pub mod elementwise;
 pub mod embedding_q4;
 pub mod epilogue;
@@ -41,10 +42,15 @@ pub use checkpoint::{
     TransformerTensorRole, CHECKPOINT_DATA_ALIGN, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
 };
 pub use decode_kv::{
-    decode_attn_gqa_f16kv_cpu_ref, emit_decode_attn_gqa_f16kv_ptx,
+    chunked_causal_attn_gqa_f16kv_cpu_ref, decode_attn_gqa_f16kv_cpu_ref, decode_attn_smem_bytes,
+    emit_chunked_causal_attn_gqa_f16kv_ptx, emit_decode_attn_gqa_f16kv_ptx,
     emit_rope_split_kv_append_f16_ptx, kv_cache_bytes, rope_split_kv_append_f16_cpu_ref,
+    ChunkedCausalAttnGqaF16KvKernel, ChunkedCausalAttnGqaF16KvLaunchArgs,
     DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs, RopeSplitKvAppendF16Kernel,
     RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS,
+};
+pub use decode_session::{
+    sample_from_logits, DecodeSession, DecodeStepOutput, PrefillStats, SampleConfig,
 };
 pub use elementwise::{
     emit_elementwise_ptx, emit_q4_dequantize_ptx, emit_q4_quantize_ptx, ElementwiseKernel,

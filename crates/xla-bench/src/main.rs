@@ -3856,6 +3856,8 @@ fn make_highcap_cfg(
         lm_head_chunk_tokens: 512,
         num_slots: 1,
         arch,
+        inference_only: false,
+        skip_weight_init: false,
     }
 }
 
