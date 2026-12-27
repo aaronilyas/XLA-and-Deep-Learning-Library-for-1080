@@ -215,7 +215,7 @@ fn test_eval_logprobs_and_masked_sft_and_host_accum_tiled() {
     let (total_p, _, _) = smol.param_count();
     assert!(total_p > 3_000_000_000 && total_p < 3_150_000_000, "params={total_p}");
     assert!(
-        mem.vram.total_vram_bytes < 5_800_000_000,
+        mem.vram.total_vram_bytes < 6_000_000_000,
         "SmolLM3-3B VRAM too high: {} bytes",
         mem.vram.total_vram_bytes
     );

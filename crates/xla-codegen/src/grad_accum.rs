@@ -173,6 +173,155 @@ pub fn grad_accum_host_bytes(param_numels: &[usize]) -> usize {
     params_bytes.saturating_add(grad_accum_staging_bytes(max_numel))
 }
 
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2", enable = "f16c")]
+unsafe fn accumulate_f16_u16_avx2_f16c(dst: &mut [u16], incoming: &[u16]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(dst.len(), incoming.len());
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = incoming.as_ptr();
+    let v_pos_max = _mm256_set1_ps(F16_MAX_FINITE);
+    let v_neg_max = _mm256_set1_ps(-F16_MAX_FINITE);
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let a_h = _mm_loadu_si128(d_ptr.add(i) as *const __m128i);
+            let b_h = _mm_loadu_si128(s_ptr.add(i) as *const __m128i);
+            let a_f = _mm256_cvtph_ps(a_h);
+            let b_f = _mm256_cvtph_ps(b_h);
+            let sum = _mm256_add_ps(a_f, b_f);
+            let clamped = _mm256_min_ps(_mm256_max_ps(sum, v_neg_max), v_pos_max);
+            // Preserve NaN lanes identically to scalar `f32_to_f16_bits_clamped`.
+            let is_ord = _mm256_cmp_ps::<_CMP_ORD_Q>(sum, sum);
+            let fin_or_nan = _mm256_blendv_ps(sum, clamped, is_ord);
+            let out_h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(fin_or_nan);
+            _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, out_h);
+        }
+        i += 8;
+    }
+    while i < len {
+        let sum = f16_bits_to_f32(dst[i]) + f16_bits_to_f32(incoming[i]);
+        dst[i] = f32_to_f16_bits_clamped(sum);
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2", enable = "f16c")]
+unsafe fn accumulate_f16_bytes_avx2_f16c(dst: &mut [u16], incoming_le_bytes: &[u8]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(dst.len() * 2, incoming_le_bytes.len());
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = incoming_le_bytes.as_ptr();
+    let v_pos_max = _mm256_set1_ps(F16_MAX_FINITE);
+    let v_neg_max = _mm256_set1_ps(-F16_MAX_FINITE);
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let a_h = _mm_loadu_si128(d_ptr.add(i) as *const __m128i);
+            let b_h = _mm_loadu_si128(s_ptr.add(i * 2) as *const __m128i);
+            let a_f = _mm256_cvtph_ps(a_h);
+            let b_f = _mm256_cvtph_ps(b_h);
+            let sum = _mm256_add_ps(a_f, b_f);
+            let clamped = _mm256_min_ps(_mm256_max_ps(sum, v_neg_max), v_pos_max);
+            let is_ord = _mm256_cmp_ps::<_CMP_ORD_Q>(sum, sum);
+            let fin_or_nan = _mm256_blendv_ps(sum, clamped, is_ord);
+            let out_h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(fin_or_nan);
+            _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, out_h);
+        }
+        i += 8;
+    }
+    while i < len {
+        let inc = u16::from_le_bytes([incoming_le_bytes[i * 2], incoming_le_bytes[i * 2 + 1]]);
+        let sum = f16_bits_to_f32(dst[i]) + f16_bits_to_f32(inc);
+        dst[i] = f32_to_f16_bits_clamped(sum);
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2", enable = "f16c")]
+unsafe fn sum_sq_f16_avx2_f16c_f64(slice: &[u16]) -> f64 {
+    use std::arch::x86_64::*;
+    let len = slice.len();
+    let ptr = slice.as_ptr();
+    let mut acc_lo = _mm256_setzero_pd();
+    let mut acc_hi = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let h = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+            let f = _mm256_cvtph_ps(h);
+            let d_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(f));
+            let d_hi = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(f));
+            acc_lo = _mm256_add_pd(acc_lo, _mm256_mul_pd(d_lo, d_lo));
+            acc_hi = _mm256_add_pd(acc_hi, _mm256_mul_pd(d_hi, d_hi));
+        }
+        i += 8;
+    }
+    let acc = _mm256_add_pd(acc_lo, acc_hi);
+    let mut tmp = [0.0f64; 4];
+    unsafe {
+        _mm256_storeu_pd(tmp.as_mut_ptr(), acc);
+    }
+    let mut sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    while i < len {
+        let v = f64::from(f16_bits_to_f32(slice[i]));
+        sum += v * v;
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn host_accum_threads(numel: usize) -> usize {
+    if numel < 131_072 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(numel / 65_536)
+        .max(1)
+}
+
+fn sum_sq_f16_slice(slice: &[u16]) -> f64 {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+        // SAFETY: runtime AVX2 + F16C check succeeded above.
+        return unsafe { sum_sq_f16_avx2_f16c_f64(slice) };
+    }
+    const BLOCK_ELEMS: usize = 4096;
+    let mut param_sq_sum = 0.0_f64;
+    for block in slice.chunks(BLOCK_ELEMS) {
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let (chunks4, rem) = block.as_chunks::<4>();
+        for &c in chunks4 {
+            let v0 = f64::from(f16_bits_to_f32(c[0]));
+            let v1 = f64::from(f16_bits_to_f32(c[1]));
+            let v2 = f64::from(f16_bits_to_f32(c[2]));
+            let v3 = f64::from(f16_bits_to_f32(c[3]));
+            s0 += v0 * v0;
+            s1 += v1 * v1;
+            s2 += v2 * v2;
+            s3 += v3 * v3;
+        }
+        for &h in rem {
+            let v = f64::from(f16_bits_to_f32(h));
+            s0 += v * v;
+        }
+        param_sq_sum += (s0 + s1) + (s2 + s3);
+    }
+    param_sq_sum
+}
+
 /// Pure-CPU FP16-in-FP32 gradient accumulation helper:
 /// `dst[i] = f32_to_f16_bits_clamped(f16_bits_to_f32(dst[i]) + f16_bits_to_f32(incoming[i]))`.
 pub fn accumulate_f16_bits_slice(dst: &mut [u16], incoming: &[u16]) -> Result<()> {
@@ -182,6 +331,25 @@ pub fn accumulate_f16_bits_slice(dst: &mut [u16], incoming: &[u16]) -> Result<()
             dst.len(),
             incoming.len()
         )));
+    }
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+        let n_threads = host_accum_threads(dst.len());
+        if n_threads <= 1 {
+            // SAFETY: runtime AVX2 + F16C check succeeded above.
+            unsafe { accumulate_f16_u16_avx2_f16c(dst, incoming) };
+            return Ok(());
+        }
+        let chunk = dst.len().div_ceil(n_threads).div_ceil(8) * 8;
+        std::thread::scope(|s| {
+            for (d_ch, i_ch) in dst.chunks_mut(chunk).zip(incoming.chunks(chunk)) {
+                s.spawn(move || {
+                    // SAFETY: runtime AVX2 + F16C check succeeded above.
+                    unsafe { accumulate_f16_u16_avx2_f16c(d_ch, i_ch) };
+                });
+            }
+        });
+        return Ok(());
     }
     for (slot, &inc) in dst.iter_mut().zip(incoming.iter()) {
         let sum = f16_bits_to_f32(*slot) + f16_bits_to_f32(inc);
@@ -193,6 +361,28 @@ pub fn accumulate_f16_bits_slice(dst: &mut [u16], incoming: &[u16]) -> Result<()
 #[inline]
 fn accumulate_f16_le_bytes_into(dst: &mut [u16], incoming_le_bytes: &[u8]) {
     debug_assert_eq!(dst.len() * 2, incoming_le_bytes.len());
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+        let n_threads = host_accum_threads(dst.len());
+        if n_threads <= 1 {
+            // SAFETY: runtime AVX2 + F16C check succeeded above.
+            unsafe { accumulate_f16_bytes_avx2_f16c(dst, incoming_le_bytes) };
+            return;
+        }
+        let chunk = dst.len().div_ceil(n_threads).div_ceil(8) * 8;
+        std::thread::scope(|s| {
+            for (d_ch, b_ch) in dst
+                .chunks_mut(chunk)
+                .zip(incoming_le_bytes.chunks(chunk * 2))
+            {
+                s.spawn(move || {
+                    // SAFETY: runtime AVX2 + F16C check succeeded above.
+                    unsafe { accumulate_f16_bytes_avx2_f16c(d_ch, b_ch) };
+                });
+            }
+        });
+        return;
+    }
     let (pairs, rem) = incoming_le_bytes.as_chunks::<2>();
     debug_assert!(rem.is_empty());
     for (slot, &pair) in dst.iter_mut().zip(pairs.iter()) {
@@ -205,36 +395,43 @@ fn accumulate_f16_le_bytes_into(dst: &mut [u16], incoming_le_bytes: &[u8]) {
 /// Computes exact blocked FP64 global L2 norm `sqrt(sum_all_params (f16_bits_to_f32(g) as f64)^2)`
 /// across a collection of host FP16 gradient buffers.
 pub fn global_l2_norm_f16_params(params: &[Vec<u16>]) -> f64 {
-    const BLOCK_ELEMS: usize = 4096;
-    let mut total_sq_sum = 0.0_f64;
-
-    for param in params {
-        let mut param_sq_sum = 0.0_f64;
-        for block in param.chunks(BLOCK_ELEMS) {
-            let mut s0 = 0.0_f64;
-            let mut s1 = 0.0_f64;
-            let mut s2 = 0.0_f64;
-            let mut s3 = 0.0_f64;
-            let (chunks4, rem) = block.as_chunks::<4>();
-            for &c in chunks4 {
-                let v0 = f64::from(f16_bits_to_f32(c[0]));
-                let v1 = f64::from(f16_bits_to_f32(c[1]));
-                let v2 = f64::from(f16_bits_to_f32(c[2]));
-                let v3 = f64::from(f16_bits_to_f32(c[3]));
-                s0 += v0 * v0;
-                s1 += v1 * v1;
-                s2 += v2 * v2;
-                s3 += v3 * v3;
-            }
-            for &h in rem {
-                let v = f64::from(f16_bits_to_f32(h));
-                s0 += v * v;
-            }
-            param_sq_sum += (s0 + s1) + (s2 + s3);
+    let total_elems: usize = params.iter().map(Vec::len).sum();
+    let n_threads = host_accum_threads(total_elems);
+    if n_threads <= 1 {
+        let mut total_sq_sum = 0.0_f64;
+        for param in params {
+            total_sq_sum += sum_sq_f16_slice(param);
         }
-        total_sq_sum += param_sq_sum;
+        return total_sq_sum.sqrt();
     }
 
+    // Partition all parameter slices into work chunks so even a single huge tensor (e.g. w_lm)
+    // saturates all CPU cores deterministically.
+    let target_chunk = total_elems.div_ceil(n_threads * 2).max(65_536);
+    let mut slices: Vec<&[u16]> = Vec::new();
+    for p in params {
+        if p.is_empty() {
+            continue;
+        }
+        for ch in p.chunks(target_chunk) {
+            slices.push(ch);
+        }
+    }
+    let mut partials = vec![0.0_f64; slices.len()];
+    let per_worker = slices.len().div_ceil(n_threads);
+    std::thread::scope(|s| {
+        for (sl_group, out_group) in slices
+            .chunks(per_worker)
+            .zip(partials.chunks_mut(per_worker))
+        {
+            s.spawn(move || {
+                for (&sl, out) in sl_group.iter().zip(out_group.iter_mut()) {
+                    *out = sum_sq_f16_slice(sl);
+                }
+            });
+        }
+    });
+    let total_sq_sum: f64 = partials.into_iter().sum();
     total_sq_sum.sqrt()
 }
 
@@ -943,10 +1140,20 @@ impl HostFp16GradAccum {
             self.pinned.set_len(f16_bytes)?;
             {
                 let src_u16 = &self.params[param_id][elem_offset + off..elem_offset + off + n];
-                let (pairs, rem) = self.pinned.as_mut_slice().as_chunks_mut::<2>();
-                debug_assert!(rem.is_empty());
-                for (pair, &bits) in pairs.iter_mut().zip(src_u16.iter()) {
-                    *pair = bits.to_le_bytes();
+                #[cfg(target_endian = "little")]
+                {
+                    // SAFETY: `u16` has no padding and on little-endian hosts matches LE bytes.
+                    let src_bytes =
+                        unsafe { std::slice::from_raw_parts(src_u16.as_ptr() as *const u8, f16_bytes) };
+                    self.pinned.as_mut_slice().copy_from_slice(src_bytes);
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    let (pairs, rem) = self.pinned.as_mut_slice().as_chunks_mut::<2>();
+                    debug_assert!(rem.is_empty());
+                    for (pair, &bits) in pairs.iter_mut().zip(src_u16.iter()) {
+                        *pair = bits.to_le_bytes();
+                    }
                 }
             }
 

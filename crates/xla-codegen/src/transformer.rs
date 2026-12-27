@@ -5023,7 +5023,8 @@ impl Transformer4BitConfig {
     /// Official `HuggingFaceTB/SmolLM3-3B-Base` architecture preset (`3.08B` unique params:
     /// `36L, D=2048, F=11008, 16Q/4KV GQA, head_dim=128, V=128256, tie_embeddings=true,
     /// no_rope_layer_interval=Some(4), rope_theta=5e6, rms_eps=1e-6`), configured for 8 GiB VRAM
-    /// (`Q4Block g=128`, `AdamW4Bit`, `lm_head_vocab_tile=32768`, `Full` remat, streaming).
+    /// (`Q4Block g=32` matching lossless GGUF `Q4_0`, `AdamW4Bit`, `lm_head_vocab_tile=32768`,
+    /// `Full` remat, streaming).
     pub fn preset_smollm3_3b(batch_size: usize, seq_len: usize, arch: TargetArch) -> Self {
         Self {
             vocab_size: 128_256,
@@ -5033,7 +5034,7 @@ impl Transformer4BitConfig {
             n_kv_heads: 4,
             head_dim: 128,
             d_ffn: 11_008,
-            q4_group_size: 128,
+            q4_group_size: 32,
             batch_size,
             seq_len,
             rope_theta: 5_000_000.0,
