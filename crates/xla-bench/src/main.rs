@@ -3851,6 +3851,8 @@ fn make_highcap_cfg(
         q4_embeddings: true,
         tie_embeddings: true,
         max_host_ram_bytes: None,
+        no_rope_layer_interval: None,
+        lm_head_vocab_tile: 0,
         lm_head_chunk_tokens: 512,
         num_slots: 1,
         arch,

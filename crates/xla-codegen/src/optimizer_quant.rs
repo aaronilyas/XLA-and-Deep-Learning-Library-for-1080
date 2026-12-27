@@ -1146,6 +1146,7 @@ fn emit_adamw_quant_ptx(
     writeln!(out, "    .param .u64 p_state_scales_off,").unwrap();
     writeln!(out, "    .param .u32 p_numel,").unwrap();
     writeln!(out, "    .param .u32 p_elem_offset,").unwrap();
+    writeln!(out, "    .param .u32 p_grad_elem_offset,").unwrap();
     writeln!(out, "    .param .u32 p_num_blocks,").unwrap();
     writeln!(out, "    .param .u32 p_align_flags,").unwrap();
     if is_q4_w {
@@ -1333,8 +1334,10 @@ fn emit_adamw_quant_ptx(
         }
     }
 
-    // 2. Load scaled grad and old weight
-    writeln!(out, "    mul.wide.u32 %rd_off, %r_gidx, 4;").unwrap();
+    // 2. Load scaled grad (indexed via p_grad_elem_offset + %r_lidx) and old weight (%r_gidx)
+    writeln!(out, "    ld.param.u32 %r_t0, [p_grad_elem_offset];").unwrap();
+    writeln!(out, "    add.u32 %r_t0, %r_t0, %r_lidx;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_t0, 4;").unwrap();
     writeln!(out, "    ld.param.u64 %rd_base, [p_grad];").unwrap();
     writeln!(out, "    add.u64 %rd_a, %rd_base, %rd_off;").unwrap();
     writeln!(out, "    ld.global.nc.f32 %ft0, [%rd_a];").unwrap();
@@ -1343,6 +1346,7 @@ fn emit_adamw_quant_ptx(
 
     match weight_kind {
         WeightKind::F32 => {
+            writeln!(out, "    mul.wide.u32 %rd_off, %r_gidx, 4;").unwrap();
             writeln!(out, "    ld.param.u64 %rd_base, [p_w];").unwrap();
             writeln!(out, "    add.u64 %rd_a, %rd_base, %rd_off;").unwrap();
             writeln!(out, "    ld.global.f32 %fw, [%rd_a];").unwrap();
@@ -1768,7 +1772,8 @@ fn launch_quant_f32(
     let mut wd_scale = 1.0 - args.params.lr * args.params.weight_decay;
     let mut grad_scale = args.params.grad_scale;
 
-    let mut params: [*mut c_void; 19] = [
+    let mut grad_elem_offset = args.elem_offset;
+    let mut params: [*mut c_void; 20] = [
         &mut w_ptr as *mut u64 as *mut c_void,
         &mut g_ptr as *mut u64 as *mut c_void,
         &mut m_ptr as *mut u64 as *mut c_void,
@@ -1776,6 +1781,7 @@ fn launch_quant_f32(
         &mut state_scales_off as *mut u64 as *mut c_void,
         &mut numel as *mut u32 as *mut c_void,
         &mut elem_offset as *mut u32 as *mut c_void,
+        &mut grad_elem_offset as *mut u32 as *mut c_void,
         &mut num_blocks as *mut u32 as *mut c_void,
         &mut align_flags as *mut u32 as *mut c_void,
         &mut beta1 as *mut f32 as *mut c_void,
@@ -1903,7 +1909,8 @@ fn launch_quant_q4(
     let mut wd_scale = 1.0 - args.params.lr * args.params.weight_decay;
     let mut grad_scale = args.params.grad_scale;
 
-    let mut params: [*mut c_void; 21] = [
+    let mut grad_elem_offset = args.elem_offset;
+    let mut params: [*mut c_void; 22] = [
         &mut wq4_ptr as *mut u64 as *mut c_void,
         &mut g_ptr as *mut u64 as *mut c_void,
         &mut m_ptr as *mut u64 as *mut c_void,
@@ -1912,6 +1919,7 @@ fn launch_quant_q4(
         &mut state_scales_off as *mut u64 as *mut c_void,
         &mut numel as *mut u32 as *mut c_void,
         &mut elem_offset as *mut u32 as *mut c_void,
+        &mut grad_elem_offset as *mut u32 as *mut c_void,
         &mut num_blocks as *mut u32 as *mut c_void,
         &mut align_flags as *mut u32 as *mut c_void,
         &mut seed_mix as *mut u32 as *mut c_void,
@@ -1938,6 +1946,139 @@ fn launch_quant_q4(
     }
     Ok(())
 }
+
+/// Launches a quantized Q4 AdamW update on a contiguous tile `[elem_offset .. elem_offset + numel)`
+/// of a full in-VRAM `(w_q4, m_q_full, v_q_full)` parameter using a tile-local `grad_tile [0..numel]`.
+#[allow(clippy::too_many_arguments)]
+fn launch_quant_q4_tile_in_vram(
+    kernel: &PtxKernel,
+    sm_count: u32,
+    state_bits: StateBits,
+    group_size: usize,
+    arena: &VramArena,
+    stream: &GpuStream,
+    w_q4: BufferSlice,
+    grad_tile: BufferSlice,
+    m_q_full: BufferSlice,
+    v_q_full: BufferSlice,
+    elem_offset: u32,
+    numel: u32,
+    w_total_numel: u32,
+    opt: AdamWParams,
+) -> Result<()> {
+    opt.validate()?;
+    let block_size = state_bits.block_size();
+    if !elem_offset.is_multiple_of(block_size)
+        || !(elem_offset as usize).is_multiple_of(group_size)
+    {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "tile elem_offset ({elem_offset}) must be divisible by block_size ({block_size}) and group_size ({group_size})"
+        )));
+    }
+    let end_elem = elem_offset
+        .checked_add(numel)
+        .ok_or_else(|| CodegenError::InvalidLaunch("tile elem_offset + numel overflow".into()))?;
+    if end_elem > w_total_numel {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "tile range [{elem_offset}..{end_elem}) exceeds w_total_numel ({w_total_numel})"
+        )));
+    }
+    if numel == 0 {
+        return Ok(());
+    }
+    let w_layout = q4_layout(w_total_numel as usize, group_size)?;
+    let full_state = match state_bits {
+        StateBits::Bits8 => quant8_layout(w_total_numel as usize),
+        StateBits::Bits4 => quant4_layout(w_total_numel as usize),
+    };
+    if w_q4.len < w_layout.total_bytes
+        || grad_tile.len < (numel as usize) * 4
+        || m_q_full.len < full_state.total_bytes
+        || v_q_full.len < full_state.total_bytes
+    {
+        return Err(CodegenError::InvalidLaunch(
+            "AdamWQuantQ4 tile_in_vram buffer too small".into(),
+        ));
+    }
+
+    let data_byte_off: u64 = match state_bits {
+        StateBits::Bits8 => u64::from(elem_offset),
+        StateBits::Bits4 => u64::from(elem_offset / 2),
+    };
+    let scale_byte_off: u64 = u64::from(elem_offset / block_size) * 4;
+    let mut state_scales_off = (full_state.scales_offset as u64) + scale_byte_off - data_byte_off;
+
+    let mut wq4_ptr = arena.device_ptr(w_q4)?;
+    let mut g_ptr = arena.device_ptr(grad_tile)?;
+    let mut m_ptr = arena.device_ptr(m_q_full)? + data_byte_off;
+    let mut v_ptr = arena.device_ptr(v_q_full)? + data_byte_off;
+    let mut w_scales_off = w_layout.scales_offset as u64;
+    let mut numel_u32 = numel;
+    let mut elem_off_u32 = elem_offset;
+    let mut grad_elem_offset: u32 = 0;
+    let mut num_blocks = numel.div_ceil(block_size);
+
+    let mut align_flags: u32 = 0;
+    if (wq4_ptr & 0x3) == 0 {
+        align_flags |= 1;
+    }
+    if (m_ptr & 0x3) == 0 {
+        align_flags |= 2;
+    }
+    if (v_ptr & 0x3) == 0 {
+        align_flags |= 4;
+    }
+
+    let mut seed_mix = opt.rng_seed.wrapping_mul(SEED_MIX_MUL);
+    let mut beta1 = opt.beta1;
+    let mut one_m_b1 = 1.0 - opt.beta1;
+    let mut beta2 = opt.beta2;
+    let mut one_m_b2 = 1.0 - opt.beta2;
+    let mut inv_bc1 = opt.inv_bc1();
+    let mut sqrt_inv_bc2 = opt.inv_bc2().sqrt();
+    let mut lr = opt.lr;
+    let mut eps = opt.eps;
+    let mut wd_scale = 1.0 - opt.lr * opt.weight_decay;
+    let mut grad_scale = opt.grad_scale;
+
+    let mut params: [*mut c_void; 22] = [
+        &mut wq4_ptr as *mut u64 as *mut c_void,
+        &mut g_ptr as *mut u64 as *mut c_void,
+        &mut m_ptr as *mut u64 as *mut c_void,
+        &mut v_ptr as *mut u64 as *mut c_void,
+        &mut w_scales_off as *mut u64 as *mut c_void,
+        &mut state_scales_off as *mut u64 as *mut c_void,
+        &mut numel_u32 as *mut u32 as *mut c_void,
+        &mut elem_off_u32 as *mut u32 as *mut c_void,
+        &mut grad_elem_offset as *mut u32 as *mut c_void,
+        &mut num_blocks as *mut u32 as *mut c_void,
+        &mut align_flags as *mut u32 as *mut c_void,
+        &mut seed_mix as *mut u32 as *mut c_void,
+        &mut beta1 as *mut f32 as *mut c_void,
+        &mut one_m_b1 as *mut f32 as *mut c_void,
+        &mut beta2 as *mut f32 as *mut c_void,
+        &mut one_m_b2 as *mut f32 as *mut c_void,
+        &mut inv_bc1 as *mut f32 as *mut c_void,
+        &mut sqrt_inv_bc2 as *mut f32 as *mut c_void,
+        &mut lr as *mut f32 as *mut c_void,
+        &mut eps as *mut f32 as *mut c_void,
+        &mut wd_scale as *mut f32 as *mut c_void,
+        &mut grad_scale as *mut f32 as *mut c_void,
+    ];
+
+    let work_ctas = match state_bits {
+        StateBits::Bits8 => num_blocks,
+        StateBits::Bits4 => num_blocks.div_ceil(2),
+    };
+    let grid_x = work_ctas.min(sm_count * 32).max(1);
+    unsafe {
+        kernel.launch(stream, [grid_x, 1, 1], [OPTIMIZER_THREADS, 1, 1], 0, &mut params)?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn _launch_quant_q4_sentinel() {}
 
 // ============================================================================
 // Compiled Kernel Wrappers
@@ -2071,6 +2212,40 @@ impl AdamW8BitQ4Kernel {
             args,
         )
     }
+
+    /// Launch 8-bit quantized-state Q4 update on a tile `[elem_offset .. elem_offset + numel)`
+    /// of a full in-VRAM `(w_q4, m_q_full, v_q_full)` parameter using tile-local `grad_tile`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_tile_in_vram(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        w_q4: BufferSlice,
+        grad_tile: BufferSlice,
+        m_q_full: BufferSlice,
+        v_q_full: BufferSlice,
+        elem_offset: u32,
+        numel: u32,
+        w_total_numel: u32,
+        opt: AdamWParams,
+    ) -> Result<()> {
+        launch_quant_q4_tile_in_vram(
+            &self.kernel,
+            self.sm_count,
+            StateBits::Bits8,
+            self.config.group_size,
+            arena,
+            stream,
+            w_q4,
+            grad_tile,
+            m_q_full,
+            v_q_full,
+            elem_offset,
+            numel,
+            w_total_numel,
+            opt,
+        )
+    }
 }
 
 /// Compiled 4-bit quantized-state decoupled AdamW PTX kernel for FP32 parameters.
@@ -2199,6 +2374,40 @@ impl AdamW4BitQ4Kernel {
             arena,
             stream,
             args,
+        )
+    }
+
+    /// Launch 4-bit quantized-state Q4 update on a tile `[elem_offset .. elem_offset + numel)`
+    /// of a full in-VRAM `(w_q4, m_q_full, v_q_full)` parameter using tile-local `grad_tile`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_tile_in_vram(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        w_q4: BufferSlice,
+        grad_tile: BufferSlice,
+        m_q_full: BufferSlice,
+        v_q_full: BufferSlice,
+        elem_offset: u32,
+        numel: u32,
+        w_total_numel: u32,
+        opt: AdamWParams,
+    ) -> Result<()> {
+        launch_quant_q4_tile_in_vram(
+            &self.kernel,
+            self.sm_count,
+            StateBits::Bits4,
+            self.config.group_size,
+            arena,
+            stream,
+            w_q4,
+            grad_tile,
+            m_q_full,
+            v_q_full,
+            elem_offset,
+            numel,
+            w_total_numel,
+            opt,
         )
     }
 }

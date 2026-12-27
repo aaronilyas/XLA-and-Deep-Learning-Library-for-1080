@@ -849,6 +849,39 @@ impl GgufTokenizerMeta {
         }
     }
 
+    /// Builds BPE (`"gpt2"` / Llama-3 / SmolLM3) tokenizer metadata directly from vocab, merges,
+    /// token types, special token IDs, optional pre-tokenizer name (e.g. `"llama-bpe"`), and
+    /// optional chat template.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_bpe(
+        tokens: Vec<String>,
+        merges: Vec<String>,
+        token_types: Option<Vec<i32>>,
+        bos_token_id: Option<u32>,
+        eos_token_id: Option<u32>,
+        pad_token_id: Option<u32>,
+        pre: Option<String>,
+        chat_template: Option<String>,
+    ) -> Self {
+        let mut extra_kv = Vec::new();
+        if let Some(p) = pre {
+            extra_kv.push(("tokenizer.ggml.pre".into(), GgufMetadataValue::String(p)));
+        }
+        Self {
+            model: "gpt2".into(),
+            tokens,
+            scores: None,
+            token_types,
+            merges: Some(merges),
+            bos_token_id,
+            eos_token_id,
+            unk_token_id: None,
+            pad_token_id,
+            chat_template,
+            extra_kv,
+        }
+    }
+
     /// Extracts all `tokenizer.ggml.*` and `tokenizer.chat_template` metadata keys from an
     /// existing GGUF v3 file (regardless of the source file's tensor quantization types), enabling
     /// effortless transplantation of a real Llama tokenizer into an exported model for Ollama.
@@ -1880,14 +1913,20 @@ fn validate_gguf_arch_metadata(info: &GgufFileInfo, cfg: &Transformer4BitConfig)
         .ok_or_else(|| {
             CodegenError::Export("GGUF file missing required 'general.architecture' metadata".into())
         })?;
-    if arch != "llama" {
+    let expected_arch = if cfg.no_rope_layer_interval.is_some() {
+        "smollm3"
+    } else {
+        "llama"
+    };
+    if arch != expected_arch {
         return Err(CodegenError::Export(format!(
-            "unsupported GGUF architecture '{arch}' (expected 'llama')"
+            "unsupported GGUF architecture '{arch}' (expected '{expected_arch}')"
         )));
     }
 
-    let check_u32 = |key: &str, expected: usize, required: bool| -> Result<()> {
-        match info.get_metadata(key) {
+    let check_u32 = |suffix: &str, expected: usize, required: bool| -> Result<()> {
+        let key = format!("{arch}.{suffix}");
+        match info.get_metadata(&key) {
             Some(v) => {
                 let got = v.as_u32().ok_or_else(|| {
                     CodegenError::Export(format!("GGUF metadata '{key}' is not an integer"))
@@ -1906,24 +1945,25 @@ fn validate_gguf_arch_metadata(info: &GgufFileInfo, cfg: &Transformer4BitConfig)
         }
     };
 
-    check_u32("llama.embedding_length", cfg.d_model, true)?;
-    check_u32("llama.block_count", cfg.n_layers, true)?;
-    check_u32("llama.feed_forward_length", cfg.d_ffn, true)?;
-    check_u32("llama.attention.head_count", cfg.n_heads, true)?;
+    check_u32("embedding_length", cfg.d_model, true)?;
+    check_u32("block_count", cfg.n_layers, true)?;
+    check_u32("feed_forward_length", cfg.d_ffn, true)?;
+    check_u32("attention.head_count", cfg.n_heads, true)?;
     // Older Llama GGUFs may omit head_count_kv when equal to head_count (MHA).
-    match info.get_metadata("llama.attention.head_count_kv") {
-        Some(_) => check_u32("llama.attention.head_count_kv", cfg.n_kv_heads, true)?,
+    let kv_key = format!("{arch}.attention.head_count_kv");
+    match info.get_metadata(&kv_key) {
+        Some(_) => check_u32("attention.head_count_kv", cfg.n_kv_heads, true)?,
         None => {
             if cfg.n_kv_heads != cfg.n_heads {
                 return Err(CodegenError::Export(format!(
-                    "GGUF architecture mismatch: file omits 'llama.attention.head_count_kv' (implies MHA={}), engine expects n_kv_heads={}",
+                    "GGUF architecture mismatch: file omits '{kv_key}' (implies MHA={}), engine expects n_kv_heads={}",
                     cfg.n_heads, cfg.n_kv_heads
                 )));
             }
         }
     }
-    check_u32("llama.rope.dimension_count", cfg.head_dim, false)?;
-    check_u32("llama.vocab_size", cfg.vocab_size, false)?;
+    check_u32("rope.dimension_count", cfg.head_dim, false)?;
+    check_u32("vocab_size", cfg.vocab_size, false)?;
 
     Ok(())
 }
@@ -1962,17 +2002,21 @@ impl Transformer4BitEngine {
             weight_dt.to_file_type()
         };
 
-        let model_name = opts
-            .model_name
-            .clone()
-            .unwrap_or_else(|| format!("xla1080-llama-{}L-{}D", cfg.n_layers, cfg.d_model));
+        let arch_str = if cfg.no_rope_layer_interval.is_some() {
+            "smollm3"
+        } else {
+            "llama"
+        };
+        let model_name = opts.model_name.clone().unwrap_or_else(|| {
+            format!("xla1080-{arch_str}-{}L-{}D", cfg.n_layers, cfg.d_model)
+        });
         let context_length = opts.context_length.unwrap_or(cfg.seq_len as u32);
 
         // 1. Build metadata KV table
         let mut metadata: Vec<(String, GgufMetadataValue)> = vec![
             (
                 "general.architecture".into(),
-                GgufMetadataValue::String("llama".into()),
+                GgufMetadataValue::String(arch_str.into()),
             ),
             ("general.name".into(), GgufMetadataValue::String(model_name)),
             (
@@ -1988,46 +2032,52 @@ impl Transformer4BitEngine {
                 GgufMetadataValue::UInt32(GGUF_QUANTIZATION_VERSION),
             ),
             (
-                "llama.context_length".into(),
+                format!("{arch_str}.context_length"),
                 GgufMetadataValue::UInt32(context_length),
             ),
             (
-                "llama.embedding_length".into(),
+                format!("{arch_str}.embedding_length"),
                 GgufMetadataValue::UInt32(cfg.d_model as u32),
             ),
             (
-                "llama.block_count".into(),
+                format!("{arch_str}.block_count"),
                 GgufMetadataValue::UInt32(cfg.n_layers as u32),
             ),
             (
-                "llama.feed_forward_length".into(),
+                format!("{arch_str}.feed_forward_length"),
                 GgufMetadataValue::UInt32(cfg.d_ffn as u32),
             ),
             (
-                "llama.attention.head_count".into(),
+                format!("{arch_str}.attention.head_count"),
                 GgufMetadataValue::UInt32(cfg.n_heads as u32),
             ),
             (
-                "llama.attention.head_count_kv".into(),
+                format!("{arch_str}.attention.head_count_kv"),
                 GgufMetadataValue::UInt32(cfg.n_kv_heads as u32),
             ),
             (
-                "llama.attention.layer_norm_rms_epsilon".into(),
+                format!("{arch_str}.attention.layer_norm_rms_epsilon"),
                 GgufMetadataValue::Float32(cfg.rms_eps),
             ),
             (
-                "llama.rope.freq_base".into(),
+                format!("{arch_str}.rope.freq_base"),
                 GgufMetadataValue::Float32(cfg.rope_theta),
             ),
             (
-                "llama.rope.dimension_count".into(),
+                format!("{arch_str}.rope.dimension_count"),
                 GgufMetadataValue::UInt32(cfg.head_dim as u32),
             ),
             (
-                "llama.vocab_size".into(),
+                format!("{arch_str}.vocab_size"),
                 GgufMetadataValue::UInt32(cfg.vocab_size as u32),
             ),
         ];
+        if let Some(step) = cfg.no_rope_layer_interval {
+            metadata.push((
+                format!("{arch_str}.rope.no_rope_layer_step"),
+                GgufMetadataValue::UInt32(step as u32),
+            ));
+        }
         if let Some(ref tok) = opts.tokenizer {
             tok.push_kvs(&mut metadata);
         }

@@ -47,6 +47,57 @@ pub enum SafetensorsDType {
     F32,
     /// 16-bit IEEE 754 float (`"F16"`).
     F16,
+    /// 16-bit bfloat16 (`"BF16"`).
+    BF16,
+}
+
+#[inline]
+pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+#[inline]
+pub(crate) fn f32_to_bf16(val: f32) -> Result<u16> {
+    if !val.is_finite() {
+        return Err(CodegenError::Export(format!(
+            "cannot encode non-finite f32 value {val} to BF16"
+        )));
+    }
+    let bits = val.to_bits();
+    // IEEE round-to-nearest-even from f32 to bf16
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7FFF + lsb;
+    let rounded = bits.wrapping_add(rounding_bias);
+    Ok((rounded >> 16) as u16)
+}
+
+fn bf16_le_bytes_to_f32_vec(raw: &[u8]) -> Result<Vec<f32>> {
+    if !raw.len().is_multiple_of(2) {
+        return Err(CodegenError::Export(format!(
+            "BF16 byte buffer length {} is not a multiple of 2",
+            raw.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for &chunk in raw.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes(chunk);
+        let v = bf16_to_f32(bits);
+        if !v.is_finite() {
+            return Err(CodegenError::Export(format!(
+                "Safetensors BF16 payload contains non-finite value 0x{bits:04X}"
+            )));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn f32_slice_to_bf16_le_bytes(vals: &[f32]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_bf16(v)?.to_le_bytes());
+    }
+    Ok(out)
 }
 
 impl SafetensorsDType {
@@ -55,6 +106,7 @@ impl SafetensorsDType {
         match self {
             SafetensorsDType::F32 => "F32",
             SafetensorsDType::F16 => "F16",
+            SafetensorsDType::BF16 => "BF16",
         }
     }
 
@@ -62,7 +114,7 @@ impl SafetensorsDType {
     pub const fn element_bytes(self) -> usize {
         match self {
             SafetensorsDType::F32 => 4,
-            SafetensorsDType::F16 => 2,
+            SafetensorsDType::F16 | SafetensorsDType::BF16 => 2,
         }
     }
 
@@ -70,8 +122,9 @@ impl SafetensorsDType {
         match s {
             "F32" => Ok(SafetensorsDType::F32),
             "F16" => Ok(SafetensorsDType::F16),
+            "BF16" => Ok(SafetensorsDType::BF16),
             other => Err(CodegenError::Export(format!(
-                "unsupported Safetensors dtype '{other}' (supported: \"F32\", \"F16\")"
+                "unsupported Safetensors dtype '{other}' (supported: \"F32\", \"F16\", \"BF16\")"
             ))),
         }
     }
@@ -665,6 +718,77 @@ impl<'a> JsonParser<'a> {
         })
     }
 
+    fn skip_json_value(&mut self) -> Result<()> {
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.expect_byte(b':')?;
+                    self.skip_json_value()?;
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        other => {
+                            return Err(CodegenError::Export(format!(
+                                "expected ',' or '}}' skipping JSON object at byte {}, got {:?}",
+                                self.pos,
+                                other.map(|b| b as char)
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_json_value()?;
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        other => {
+                            return Err(CodegenError::Export(format!(
+                                "expected ',' or ']' skipping JSON array at byte {}, got {:?}",
+                                self.pos,
+                                other.map(|b| b as char)
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                while self.pos < self.bytes.len()
+                    && !matches!(
+                        self.bytes[self.pos],
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    self.pos += 1;
+                }
+                Ok(())
+            }
+            None => Err(CodegenError::Export("unexpected EOF in JSON value".into())),
+        }
+    }
+
     fn parse_top_level(
         &mut self,
     ) -> Result<(BTreeMap<String, String>, BTreeMap<String, SafetensorsTensorInfo>)> {
@@ -920,6 +1044,7 @@ fn encode_f32_for_safetensors(vals: &[f32], dtype: SafetensorsDType) -> Result<V
     match dtype {
         SafetensorsDType::F32 => Ok(f32_slice_to_le_bytes(vals)),
         SafetensorsDType::F16 => f32_slice_to_f16_le_bytes(vals),
+        SafetensorsDType::BF16 => f32_slice_to_bf16_le_bytes(vals),
     }
 }
 
@@ -953,6 +1078,7 @@ fn read_safetensors_tensor_f32(
             Ok(vals)
         }
         SafetensorsDType::F16 => f16_le_bytes_to_f32_vec(&raw),
+        SafetensorsDType::BF16 => bf16_le_bytes_to_f32_vec(&raw),
     }
 }
 
@@ -993,8 +1119,57 @@ fn validate_safetensors_tensor_payload(
                 }
             }
         }
+        SafetensorsDType::BF16 => {
+            for &chunk in raw.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(chunk);
+                if !bf16_to_f32(bits).is_finite() {
+                    return Err(CodegenError::Export(format!(
+                        "Safetensors tensor '{}' contains non-finite BF16 value 0x{bits:04X}",
+                        info.name
+                    )));
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Minimal zero-dependency parser extracting `"weight_map": { "<tensor>": "<shard.safetensors>" }`
+/// from a HuggingFace `model.safetensors.index.json` file.
+fn parse_safetensors_index_weight_map(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| CodegenError::Export(format!("safetensors index JSON is not UTF-8: {e}")))?;
+    let mut cur = JsonParser::new(text);
+    cur.expect_byte(b'{')?;
+    let mut weight_map: Option<BTreeMap<String, String>> = None;
+    if cur.peek() == Some(b'}') {
+        return Err(CodegenError::Export(
+            "safetensors index JSON is empty (missing 'weight_map')".into(),
+        ));
+    }
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect_byte(b':')?;
+        if key == "weight_map" {
+            weight_map = Some(cur.parse_metadata_object()?);
+        } else {
+            cur.skip_json_value()?;
+        }
+        match cur.peek() {
+            Some(b',') => cur.pos += 1,
+            Some(b'}') => break,
+            other => {
+                return Err(CodegenError::Export(format!(
+                    "expected ',' or '}}' in safetensors index JSON at byte {}, got {:?}",
+                    cur.pos,
+                    other.map(|b| b as char)
+                )));
+            }
+        }
+    }
+    weight_map.ok_or_else(|| {
+        CodegenError::Export("safetensors index JSON missing required 'weight_map' object".into())
+    })
 }
 
 fn format_json_float(val: f32) -> String {
@@ -1014,11 +1189,19 @@ impl Transformer4BitEngine {
         let cfg = self.config();
         let rms_eps = format_json_float(cfg.rms_eps);
         let rope_theta = format_json_float(cfg.rope_theta);
+        let (arch_name, model_type, nope_line) = match cfg.no_rope_layer_interval {
+            Some(k) => (
+                "SmolLM3ForCausalLM",
+                "smollm3",
+                format!("  \"no_rope_layer_interval\": {k},\n"),
+            ),
+            None => ("LlamaForCausalLM", "llama", String::new()),
+        };
         format!(
             concat!(
                 "{{\n",
                 "  \"architectures\": [\n",
-                "    \"LlamaForCausalLM\"\n",
+                "    \"{}\"\n",
                 "  ],\n",
                 "  \"attention_bias\": false,\n",
                 "  \"attention_dropout\": 0.0,\n",
@@ -1028,7 +1211,8 @@ impl Transformer4BitEngine {
                 "  \"intermediate_size\": {},\n",
                 "  \"max_position_embeddings\": {},\n",
                 "  \"mlp_bias\": false,\n",
-                "  \"model_type\": \"llama\",\n",
+                "  \"model_type\": \"{}\",\n",
+                "{}",
                 "  \"num_attention_heads\": {},\n",
                 "  \"num_hidden_layers\": {},\n",
                 "  \"num_key_value_heads\": {},\n",
@@ -1039,10 +1223,13 @@ impl Transformer4BitEngine {
                 "  \"vocab_size\": {}\n",
                 "}}\n"
             ),
+            arch_name,
             cfg.head_dim,
             cfg.d_model,
             cfg.d_ffn,
             cfg.seq_len,
+            model_type,
+            nope_line,
             cfg.n_heads,
             cfg.n_layers,
             cfg.n_kv_heads,
@@ -1192,6 +1379,10 @@ impl Transformer4BitEngine {
                             let vals = f32_slice_from_le_bytes(raw)?;
                             f32_slice_to_f16_le_bytes(&vals)?
                         }
+                        SafetensorsDType::BF16 => {
+                            let vals = f32_slice_from_le_bytes(raw)?;
+                            f32_slice_to_bf16_le_bytes(&vals)?
+                        }
                     }
                 };
                 write_tensor(&mut writer, "model.embed_tokens.weight", &payload)?;
@@ -1210,6 +1401,10 @@ impl Transformer4BitEngine {
                         SafetensorsDType::F16 => {
                             let vals = f32_slice_from_le_bytes(raw)?;
                             f32_slice_to_f16_le_bytes(&vals)?
+                        }
+                        SafetensorsDType::BF16 => {
+                            let vals = f32_slice_from_le_bytes(raw)?;
+                            f32_slice_to_bf16_le_bytes(&vals)?
                         }
                     };
                     write_tensor(
@@ -1302,6 +1497,10 @@ impl Transformer4BitEngine {
                             let vals = f32_slice_from_le_bytes(raw)?;
                             f32_slice_to_f16_le_bytes(&vals)?
                         }
+                        SafetensorsDType::BF16 => {
+                            let vals = f32_slice_from_le_bytes(raw)?;
+                            f32_slice_to_bf16_le_bytes(&vals)?
+                        }
                     };
                     write_tensor(
                         &mut writer,
@@ -1362,9 +1561,9 @@ impl Transformer4BitEngine {
                 self.download_weight_into("gamma_final", raw, stream)?;
                 let payload = match norm_dt {
                     SafetensorsDType::F32 => raw.to_vec(),
-                    SafetensorsDType::F16 => {
+                    SafetensorsDType::F16 | SafetensorsDType::BF16 => {
                         let vals = f32_slice_from_le_bytes(raw)?;
-                        f32_slice_to_f16_le_bytes(&vals)?
+                        encode_f32_for_safetensors(&vals, norm_dt)?
                     }
                 };
                 write_tensor(&mut writer, "model.norm.weight", &payload)?;
@@ -1597,5 +1796,176 @@ impl Transformer4BitEngine {
         }
 
         Ok(header)
+    }
+
+    /// Imports HuggingFace Safetensors weights (`F32`, `F16`, or `BF16`) from a model directory
+    /// containing either a single `model.safetensors` file or a sharded
+    /// `model.safetensors.index.json` + shard files, streaming tensor-by-tensor with low host RAM.
+    ///
+    /// Returns the total number of imported HuggingFace tensors.
+    pub fn import_safetensors_dir(
+        &mut self,
+        dir: impl AsRef<Path>,
+        permute_rope_from_hf: bool,
+        stream: &GpuStream,
+    ) -> Result<usize> {
+        let dir = dir.as_ref();
+        let single_path = dir.join("model.safetensors");
+        if single_path.is_file() {
+            let hdr = self.import_safetensors(&single_path, permute_rope_from_hf, stream)?;
+            return Ok(hdr.tensors.len());
+        }
+        let index_path = dir.join("model.safetensors.index.json");
+        if !index_path.is_file() {
+            return Err(CodegenError::Export(format!(
+                "directory '{}' contains neither model.safetensors nor model.safetensors.index.json",
+                dir.display()
+            )));
+        }
+        let index_bytes = fs::read(&index_path)?;
+        let weight_map = parse_safetensors_index_weight_map(&index_bytes)?;
+
+        let cfg = self.config();
+        let expected = expected_hf_llama_tensors(&cfg);
+
+        // Open and parse headers for every referenced shard once.
+        let mut shard_files: BTreeMap<String, (File, SafetensorsHeader)> = BTreeMap::new();
+        for exp in &expected {
+            let shard_rel = weight_map.get(&exp.name).ok_or_else(|| {
+                CodegenError::Export(format!(
+                    "model.safetensors.index.json weight_map missing required tensor '{}'",
+                    exp.name
+                ))
+            })?;
+            if !shard_files.contains_key(shard_rel) {
+                let shard_path = dir.join(shard_rel);
+                let mut f = File::open(&shard_path)?;
+                let flen = f.metadata()?.len();
+                let hdr = read_safetensors_header_from_file(&mut f, flen)?;
+                shard_files.insert(shard_rel.clone(), (f, hdr));
+            }
+            let (_, hdr) = &shard_files[shard_rel];
+            let info = hdr.tensors.get(&exp.name).ok_or_else(|| {
+                CodegenError::Export(format!(
+                    "shard '{shard_rel}' missing tensor '{}' declared in index",
+                    exp.name
+                ))
+            })?;
+            let _ = info.supported_dtype()?;
+            if info.shape != exp.shape {
+                return Err(CodegenError::Export(format!(
+                    "Safetensors tensor '{}' shape mismatch: shard has {:?}, engine expects {:?}",
+                    exp.name, info.shape, exp.shape
+                )));
+            }
+        }
+
+        // Pre-validate payload finiteness across all required tensors BEFORE mutating GPU VRAM.
+        for exp in &expected {
+            let shard_rel = &weight_map[&exp.name];
+            let (f, hdr) = shard_files.get_mut(shard_rel).unwrap();
+            let info = hdr.tensors[&exp.name].clone();
+            validate_safetensors_tensor_payload(f, hdr, &info)?;
+        }
+
+        let mut read_tensor = |name: &str| -> Result<Vec<f32>> {
+            let shard_rel = weight_map.get(name).ok_or_else(|| {
+                CodegenError::Export(format!("weight_map missing tensor '{name}'"))
+            })?;
+            let (f, hdr) = shard_files.get_mut(shard_rel).unwrap();
+            read_safetensors_tensor_f32(f, hdr, name)
+        };
+
+        let d = cfg.d_model;
+        let d_kv = cfg.d_kv();
+        let f_dim = cfg.d_ffn;
+        let gs = cfg.q4_group_size;
+
+        // model.embed_tokens.weight
+        {
+            let emb = read_tensor("model.embed_tokens.weight")?;
+            if cfg.tie_embeddings {
+                let emb_q4 = quantize_q4_host(&emb, gs)?;
+                self.upload_weight_bytes("w_lm", &emb_q4, stream)?;
+            } else if cfg.q4_embeddings {
+                let emb_q4 = quantize_q4_host(&emb, gs)?;
+                self.upload_weight_bytes("w_emb", &emb_q4, stream)?;
+            } else {
+                self.upload_weight_bytes("w_emb", &f32_slice_to_le_bytes(&emb), stream)?;
+            }
+        }
+
+        for i in 0..cfg.n_layers {
+            {
+                let g1 = read_tensor(&format!("model.layers.{i}.input_layernorm.weight"))?;
+                self.upload_weight_bytes(
+                    &format!("layers.{i}.gamma1"),
+                    &f32_slice_to_le_bytes(&g1),
+                    stream,
+                )?;
+            }
+            {
+                let mut q = read_tensor(&format!("model.layers.{i}.self_attn.q_proj.weight"))?;
+                if permute_rope_from_hf {
+                    q = permute_rope_hf_to_interleaved(&q, cfg.n_heads, cfg.head_dim, d)?;
+                }
+                let mut k = read_tensor(&format!("model.layers.{i}.self_attn.k_proj.weight"))?;
+                if permute_rope_from_hf {
+                    k = permute_rope_hf_to_interleaved(&k, cfg.n_kv_heads, cfg.head_dim, d)?;
+                }
+                let v = read_tensor(&format!("model.layers.{i}.self_attn.v_proj.weight"))?;
+                let mut fused_f32 = Vec::with_capacity((d + 2 * d_kv) * d);
+                fused_f32.extend_from_slice(&q);
+                fused_f32.extend_from_slice(&k);
+                fused_f32.extend_from_slice(&v);
+                let qkv_q4 = quantize_q4_host(&fused_f32, gs)?;
+                self.upload_weight_bytes(&format!("layers.{i}.w_qkv"), &qkv_q4, stream)?;
+            }
+            {
+                let wo = read_tensor(&format!("model.layers.{i}.self_attn.o_proj.weight"))?;
+                let wo_q4 = quantize_q4_host(&wo, gs)?;
+                self.upload_weight_bytes(&format!("layers.{i}.w_o"), &wo_q4, stream)?;
+            }
+            {
+                let g2 =
+                    read_tensor(&format!("model.layers.{i}.post_attention_layernorm.weight"))?;
+                self.upload_weight_bytes(
+                    &format!("layers.{i}.gamma2"),
+                    &f32_slice_to_le_bytes(&g2),
+                    stream,
+                )?;
+            }
+            {
+                let gate = read_tensor(&format!("model.layers.{i}.mlp.gate_proj.weight"))?;
+                let up = read_tensor(&format!("model.layers.{i}.mlp.up_proj.weight"))?;
+                let mut fused_f32 = Vec::with_capacity(2 * f_dim * d);
+                fused_f32.extend_from_slice(&gate);
+                fused_f32.extend_from_slice(&up);
+                let gu_q4 = quantize_q4_host(&fused_f32, gs)?;
+                self.upload_weight_bytes(&format!("layers.{i}.w_gate_up"), &gu_q4, stream)?;
+            }
+            {
+                let wd = read_tensor(&format!("model.layers.{i}.mlp.down_proj.weight"))?;
+                let wd_q4 = quantize_q4_host(&wd, gs)?;
+                self.upload_weight_bytes(&format!("layers.{i}.w_down"), &wd_q4, stream)?;
+            }
+        }
+
+        {
+            let gf = read_tensor("model.norm.weight")?;
+            self.upload_weight_bytes("gamma_final", &f32_slice_to_le_bytes(&gf), stream)?;
+        }
+        if !cfg.tie_embeddings {
+            let wlm = read_tensor("lm_head.weight")?;
+            let wlm_q4 = quantize_q4_host(&wlm, gs)?;
+            self.upload_weight_bytes("w_lm", &wlm_q4, stream)?;
+        }
+
+        self.zero_optimizer_states(stream)?;
+        if self.has_persistent_grads() {
+            self.zero_grads(stream)?;
+        }
+
+        Ok(expected.len())
     }
 }

@@ -10,6 +10,7 @@
 
 pub mod arch;
 pub mod checkpoint;
+pub mod decode_kv;
 pub mod elementwise;
 pub mod embedding_q4;
 pub mod epilogue;
@@ -20,12 +21,14 @@ pub mod fusion;
 pub mod gemm_f32;
 pub mod gemm_q4_f32;
 pub mod gguf;
+pub mod grad_accum;
 pub mod offload;
 pub mod optimizer;
 pub mod optimizer_adafactor;
 pub mod optimizer_quant;
 pub mod planner;
 pub mod reduction;
+pub mod rl_loss;
 pub mod safetensors;
 pub mod splitk;
 pub mod transformer;
@@ -36,6 +39,12 @@ pub use checkpoint::{
     CheckpointArchConfig, CheckpointHeader, CheckpointMode, CheckpointTensorEntry,
     LoadCheckpointOptions, LoadedCheckpoint, TrainingCheckpointMeta, TransformerTensorDesc,
     TransformerTensorRole, CHECKPOINT_DATA_ALIGN, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
+};
+pub use decode_kv::{
+    decode_attn_gqa_f16kv_cpu_ref, emit_decode_attn_gqa_f16kv_ptx,
+    emit_rope_split_kv_append_f16_ptx, kv_cache_bytes, rope_split_kv_append_f16_cpu_ref,
+    DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs, RopeSplitKvAppendF16Kernel,
+    RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS,
 };
 pub use elementwise::{
     emit_elementwise_ptx, emit_q4_dequantize_ptx, emit_q4_quantize_ptx, ElementwiseKernel,
@@ -75,6 +84,12 @@ pub use gguf::{
     GGML_TYPE_F32, GGML_TYPE_Q4_0, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_Q4_0_BLOCK_BYTES,
     GGUF_Q4_0_BLOCK_SIZE, GGUF_QUANTIZATION_VERSION, GGUF_VERSION,
 };
+pub use grad_accum::{
+    accumulate_f16_bits_slice, emit_f16_to_f32_scale_ptx, emit_f32_to_f16_ptx, f16_bits_to_f32,
+    f32_to_f16_bits_clamped, global_l2_norm_f16_params, grad_accum_staging_bytes,
+    F16ToF32ScaleKernel, F32ToF16Kernel, HostFp16GradAccum, F16_MAX_FINITE,
+    GRAD_ACCUM_MAX_STAGING_BYTES, GRAD_ACCUM_THREADS,
+};
 pub use offload::{
     offload_host_staging_bytes, offload_param_host_bytes, offload_state_layout,
     offload_vram_staging_bytes, CpuOffloadOptimizer, OFFLOAD_CHUNK_ELEMS,
@@ -109,6 +124,10 @@ pub use reduction::{
     emit_softmax_ptx, CrossEntropyKernel, GeneralReductionKernel, GeneralReductionMode,
     LogSoftmaxKernel, RmsNormKernel, SoftmaxKernel, REDUCTION_THREADS,
 };
+pub use rl_loss::{
+    emit_sparse_weighted_ce_ptx, sparse_weighted_ce_cpu_ref, SparseWeightedCeFwdBwdKernel,
+    IGNORE_TARGET_ID, RL_LOSS_THREADS,
+};
 pub use safetensors::{
     permute_rope_hf_to_interleaved, permute_rope_interleaved_to_hf, read_safetensors_header,
     SafetensorsDType, SafetensorsExportOptions, SafetensorsHeader, SafetensorsTensorInfo,
@@ -126,7 +145,9 @@ pub use transformer::{
     RmsNormBwdF16Kernel, RmsNormBwdKernel, RmsNormFwdInvF16Kernel, RmsNormFwdInvKernel,
     SparseCrossEntropyFwdBwdKernel, StepProfile, SwiGluBwdF16Kernel, SwiGluBwdKernel,
     SwiGluFwdF16Kernel, SwiGluFwdKernel, Transformer4BitConfig, Transformer4BitEngine,
-    TransformerKernelStat, TransformerMemoryStats, TransformerVramStats, TRANSFORMER_HELPER_THREADS,
+    TransformerKernelStat, TransformerMemoryStats, TransformerVramStats, WeightedStepResult,
+    ApplyGradsResult, EvalLogprobsResult, GenerateBatchResult, GenerateConfig,
+    TRANSFORMER_HELPER_THREADS,
 };
 
 #[cfg(test)]

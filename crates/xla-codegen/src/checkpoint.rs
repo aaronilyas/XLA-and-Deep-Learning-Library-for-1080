@@ -263,6 +263,9 @@ pub struct CheckpointArchConfig {
     pub q4_embeddings: bool,
     pub tie_embeddings: bool,
     pub optimizer_kind: OptimizerKind,
+    /// Optional NoPE layer interval (e.g., `Some(4)` for SmolLM3 where layers `3,7,11,...`
+    /// skip RoPE). Stored in the v2 header's 4th extension byte (`0 => None`).
+    pub no_rope_layer_interval: Option<usize>,
 }
 
 impl CheckpointArchConfig {
@@ -283,6 +286,7 @@ impl CheckpointArchConfig {
             q4_embeddings: cfg.q4_embeddings,
             tie_embeddings: cfg.tie_embeddings,
             optimizer_kind: cfg.optimizer_kind,
+            no_rope_layer_interval: cfg.no_rope_layer_interval,
         }
     }
 
@@ -364,6 +368,12 @@ impl CheckpointArchConfig {
             mismatches.push(format!(
                 "tie_embeddings (checkpoint={}, engine={})",
                 self.tie_embeddings, cfg.tie_embeddings
+            ));
+        }
+        if self.no_rope_layer_interval != cfg.no_rope_layer_interval {
+            mismatches.push(format!(
+                "no_rope_layer_interval (checkpoint={:?}, engine={:?})",
+                self.no_rope_layer_interval, cfg.no_rope_layer_interval
             ));
         }
         if !mismatches.is_empty() {
@@ -669,7 +679,15 @@ fn serialize_header(
     buf.push(u8::from(arch.q4_embeddings));
     buf.push(u8::from(arch.tie_embeddings));
     buf.push(arch.optimizer_kind.to_tag());
-    buf.push(0u8); // reserved
+    let no_rope_byte = match arch.no_rope_layer_interval {
+        None => 0u8,
+        Some(k) => u8::try_from(k).map_err(|_| {
+            CodegenError::Checkpoint(format!(
+                "no_rope_layer_interval ({k}) exceeds u8::MAX in checkpoint v2 header"
+            ))
+        })?,
+    };
+    buf.push(no_rope_byte);
 
     // Training metadata
     buf.extend_from_slice(&meta.step.to_le_bytes());
@@ -806,39 +824,45 @@ fn read_and_verify_header_from_file(file: &mut File, file_len: u64) -> Result<Ch
     let rope_theta = r.read_f32()?;
     let rms_eps = r.read_f32()?;
 
-    let (q4_embeddings, tie_embeddings, optimizer_kind) = if version == CHECKPOINT_VERSION_V1 {
-        (false, false, OptimizerKind::AdamWFp32)
-    } else {
-        let q4_emb_raw = r.read_u8()?;
-        let tie_emb_raw = r.read_u8()?;
-        let opt_tag = r.read_u8()?;
-        let reserved = r.read_u8()?;
-        let q4_embeddings = match q4_emb_raw {
-            0 => false,
-            1 => true,
-            other => {
-                return Err(CodegenError::Checkpoint(format!(
-                    "invalid q4_embeddings bool byte {other} in checkpoint v2 header"
-                )));
-            }
+    let (q4_embeddings, tie_embeddings, optimizer_kind, no_rope_layer_interval) =
+        if version == CHECKPOINT_VERSION_V1 {
+            (false, false, OptimizerKind::AdamWFp32, None)
+        } else {
+            let q4_emb_raw = r.read_u8()?;
+            let tie_emb_raw = r.read_u8()?;
+            let opt_tag = r.read_u8()?;
+            let no_rope_raw = r.read_u8()?;
+            let q4_embeddings = match q4_emb_raw {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(CodegenError::Checkpoint(format!(
+                        "invalid q4_embeddings bool byte {other} in checkpoint v2 header"
+                    )));
+                }
+            };
+            let tie_embeddings = match tie_emb_raw {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(CodegenError::Checkpoint(format!(
+                        "invalid tie_embeddings bool byte {other} in checkpoint v2 header"
+                    )));
+                }
+            };
+            let optimizer_kind = OptimizerKind::from_tag(opt_tag)?;
+            let no_rope_layer_interval = if no_rope_raw == 0 {
+                None
+            } else {
+                Some(no_rope_raw as usize)
+            };
+            (
+                q4_embeddings,
+                tie_embeddings,
+                optimizer_kind,
+                no_rope_layer_interval,
+            )
         };
-        let tie_embeddings = match tie_emb_raw {
-            0 => false,
-            1 => true,
-            other => {
-                return Err(CodegenError::Checkpoint(format!(
-                    "invalid tie_embeddings bool byte {other} in checkpoint v2 header"
-                )));
-            }
-        };
-        let optimizer_kind = OptimizerKind::from_tag(opt_tag)?;
-        if reserved != 0 {
-            return Err(CodegenError::Checkpoint(format!(
-                "non-zero reserved byte 0x{reserved:02X} in checkpoint v2 header"
-            )));
-        }
-        (q4_embeddings, tie_embeddings, optimizer_kind)
-    };
 
     let arch = CheckpointArchConfig {
         vocab_size,
@@ -854,6 +878,7 @@ fn read_and_verify_header_from_file(file: &mut File, file_len: u64) -> Result<Ch
         q4_embeddings,
         tie_embeddings,
         optimizer_kind,
+        no_rope_layer_interval,
     };
 
     let step = r.read_u32()?;

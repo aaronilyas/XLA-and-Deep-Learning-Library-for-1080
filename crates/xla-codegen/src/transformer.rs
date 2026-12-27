@@ -33,6 +33,10 @@ use xla_runtime::{
 };
 
 use crate::arch::{occupancy_from_jit_stats, OccupancyInfo, TargetArch};
+use crate::decode_kv::{
+    kv_cache_bytes, DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs,
+    RopeSplitKvAppendF16Kernel, RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS,
+};
 use crate::embedding_q4::{EmbeddingFwdQ4F16Kernel, EmbeddingFwdQ4Kernel, EMBEDDING_Q4_THREADS};
 use crate::epilogue::EpilogueKind;
 use crate::error::{CodegenError, Result};
@@ -43,6 +47,7 @@ use crate::flash_attention::{
 };
 use crate::gemm_f32::{GemmF32Config, GemmF32Kernel, GemmF32LaunchArgs};
 use crate::gemm_q4_f32::{GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs};
+use crate::grad_accum::{HostFp16GradAccum, GRAD_ACCUM_THREADS};
 use crate::offload::{
     offload_host_staging_bytes, offload_param_host_bytes, offload_vram_staging_bytes,
     CpuOffloadOptimizer, OFFLOAD_CHUNK_ELEMS,
@@ -59,8 +64,10 @@ use crate::optimizer_adafactor::{
 };
 use crate::optimizer_quant::{
     quant4_layout, quant8_layout, AdamW4BitF32Kernel, AdamW4BitQ4Kernel, AdamW8BitF32Kernel,
-    AdamW8BitQ4Kernel, AdamWQuantF32LaunchArgs, AdamWQuantQ4LaunchArgs,
+    AdamW8BitQ4Kernel, AdamWQuantF32LaunchArgs, AdamWQuantQ4LaunchArgs, ADAMW_4BIT_BLOCK_SIZE,
+    ADAMW_8BIT_BLOCK_SIZE,
 };
+use crate::rl_loss::{SparseWeightedCeFwdBwdKernel, IGNORE_TARGET_ID, RL_LOSS_THREADS};
 
 /// Threads per block for all Transformer PTX helper kernels (`8` warps).
 pub const TRANSFORMER_HELPER_THREADS: u32 = 256;
@@ -669,7 +676,10 @@ impl EmbeddingFwdF16Kernel {
 // 2. EmbeddingBwdKernel
 // ============================================================================
 
-/// Emit PTX for [`EmbeddingBwdKernel`] (`d_emb[tok[t], d] += d_out[t, d]`).
+const STRIDED_COPY_2D_NAME: &str = "xla_strided_copy_2d_f32";
+
+/// Emit PTX for [`EmbeddingBwdKernel`] (`d_emb[tok[t] - v_start, d] += d_out[t, d]` for
+/// `v_start <= tok[t] < v_start + v_count`).
 /// Uses coalesced `v4` loads from `d_out` when aligned and `d_model % 4 == 0`.
 pub fn emit_embedding_bwd_ptx(target: TargetArch) -> String {
     let mut out = String::with_capacity(2048);
@@ -679,11 +689,13 @@ pub fn emit_embedding_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    .param .u64 p_tok,").unwrap();
     writeln!(out, "    .param .u64 p_d_emb,").unwrap();
     writeln!(out, "    .param .u32 p_d_model,").unwrap();
-    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4,").unwrap();
+    writeln!(out, "    .param .u32 p_v_start,").unwrap();
+    writeln!(out, "    .param .u32 p_v_count").unwrap();
     writeln!(out, ") {{").unwrap();
     writeln!(
         out,
-        "    .reg .u32 %r_tid, %r_bid, %r_d, %r_d4, %r_tok, %r_c, %r_v4;"
+        "    .reg .u32 %r_tid, %r_bid, %r_d, %r_d4, %r_tok, %r_c, %r_v4, %r_vs, %r_vc;"
     )
     .unwrap();
     writeln!(
@@ -701,10 +713,19 @@ pub fn emit_embedding_bwd_ptx(target: TargetArch) -> String {
     writeln!(out, "    ld.param.u64 %rd_demb, [p_d_emb];").unwrap();
     writeln!(out, "    ld.param.u32 %r_d, [p_d_model];").unwrap();
     writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_vs, [p_v_start];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_vc, [p_v_count];").unwrap();
 
     writeln!(out, "    mul.wide.u32 %rd_off, %r_bid, 4;").unwrap();
     writeln!(out, "    add.u64 %rd_tmp, %rd_tok, %rd_off;").unwrap();
     writeln!(out, "    ld.global.nc.u32 %r_tok, [%rd_tmp];").unwrap();
+
+    // Range guard for vocab-tiled embedding updates: skip if tok < v_start or (tok - v_start) >= v_count.
+    writeln!(out, "    setp.lt.u32 %p0, %r_tok, %r_vs;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    sub.u32 %r_tok, %r_tok, %r_vs;").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_tok, %r_vc;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
 
     writeln!(out, "    mul.wide.u32 %rd_db, %r_d, 4;").unwrap();
     writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_bid;").unwrap();
@@ -792,7 +813,33 @@ impl EmbeddingBwdKernel {
         num_tokens: u32,
         d_model: u32,
     ) -> Result<()> {
-        if num_tokens == 0 || d_model == 0 {
+        self.launch_vocab_range(
+            arena,
+            stream,
+            d_out,
+            tokens,
+            d_emb,
+            num_tokens,
+            d_model,
+            0,
+            u32::MAX,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_vocab_range(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        d_out: BufferSlice,
+        tokens: BufferSlice,
+        d_emb: BufferSlice,
+        num_tokens: u32,
+        d_model: u32,
+        v_start: u32,
+        v_count: u32,
+    ) -> Result<()> {
+        if num_tokens == 0 || d_model == 0 || v_count == 0 {
             return Ok(());
         }
         let mut p_dout = arena.device_ptr(d_out)?;
@@ -801,18 +848,183 @@ impl EmbeddingBwdKernel {
         let mut d = d_model;
         let mut use_v4: u32 =
             u32::from(d_model.is_multiple_of(4) && ((p_dout | p_demb) & 0xF) == 0);
+        let mut vs = v_start;
+        let mut vc = v_count;
 
-        let mut params: [*mut c_void; 5] = [
+        let mut params: [*mut c_void; 7] = [
             &mut p_dout as *mut u64 as *mut c_void,
             &mut p_tok as *mut u64 as *mut c_void,
             &mut p_demb as *mut u64 as *mut c_void,
             &mut d as *mut u32 as *mut c_void,
             &mut use_v4 as *mut u32 as *mut c_void,
+            &mut vs as *mut u32 as *mut c_void,
+            &mut vc as *mut u32 as *mut c_void,
         ];
         unsafe {
             self.kernel.launch(
                 stream,
                 [num_tokens, 1, 1],
+                [TRANSFORMER_HELPER_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Emit PTX for [`StridedCopy2DKernel`]: copies `dst[r, c] = src[r, col_offset + c]` for
+/// `r in 0..rows`, `c in 0..dst_cols` (used to extract contiguous vocab tiles out of `d_logits`).
+pub fn emit_strided_copy_2d_ptx(target: TargetArch) -> String {
+    let mut out = String::with_capacity(1536);
+    emit_ptx_header(&mut out, target);
+    writeln!(out, ".visible .entry {STRIDED_COPY_2D_NAME}(").unwrap();
+    writeln!(out, "    .param .u64 p_src,").unwrap();
+    writeln!(out, "    .param .u64 p_dst,").unwrap();
+    writeln!(out, "    .param .u32 p_src_cols,").unwrap();
+    writeln!(out, "    .param .u32 p_dst_cols,").unwrap();
+    writeln!(out, "    .param .u32 p_col_offset,").unwrap();
+    writeln!(out, "    .param .u32 p_use_v4").unwrap();
+    writeln!(out, ") {{").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_tid, %r_bid, %r_sc, %r_dc, %r_co, %r_v4, %r_dc4, %r_c;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_src, %rd_dst, %rd_row, %rd_off, %rd_s, %rd_d;"
+    )
+    .unwrap();
+    writeln!(out, "    .reg .f32 %f0, %f1, %f2, %f3;").unwrap();
+    writeln!(out, "    .reg .pred %p0;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_tid, %tid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_bid, %ctaid.x;").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_src, [p_src];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_dst, [p_dst];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_sc, [p_src_cols];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_dc, [p_dst_cols];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_co, [p_col_offset];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_v4, [p_use_v4];").unwrap();
+
+    // src row ptr = src + (bid * src_cols + col_offset) * 4
+    writeln!(out, "    mul.wide.u32 %rd_row, %r_bid, %r_sc;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_off, %r_co;").unwrap();
+    writeln!(out, "    add.u64 %rd_row, %rd_row, %rd_off;").unwrap();
+    writeln!(out, "    shl.b64 %rd_row, %rd_row, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_src, %rd_src, %rd_row;").unwrap();
+
+    // dst row ptr = dst + (bid * dst_cols) * 4
+    writeln!(out, "    mul.wide.u32 %rd_row, %r_bid, %r_dc;").unwrap();
+    writeln!(out, "    shl.b64 %rd_row, %rd_row, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_dst, %rd_dst, %rd_row;").unwrap();
+
+    writeln!(out, "    setp.eq.u32 %p0, %r_v4, 0;").unwrap();
+    writeln!(out, "    @%p0 bra SCALAR;").unwrap();
+
+    writeln!(out, "    shr.u32 %r_dc4, %r_dc, 2;").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "V4_LOOP:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_dc4;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 16;").unwrap();
+    writeln!(out, "    add.u64 %rd_s, %rd_src, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_d, %rd_dst, %rd_off;").unwrap();
+    writeln!(
+        out,
+        "    ld.global.nc.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd_s];"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    st.global.v4.f32 [%rd_d], {{%f0, %f1, %f2, %f3}};"
+    )
+    .unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra V4_LOOP;").unwrap();
+
+    writeln!(out, "SCALAR:").unwrap();
+    writeln!(out, "    mov.u32 %r_c, %r_tid;").unwrap();
+    writeln!(out, "S_LOOP:").unwrap();
+    writeln!(out, "    setp.ge.u32 %p0, %r_c, %r_dc;").unwrap();
+    writeln!(out, "    @%p0 bra DONE;").unwrap();
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_c, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_s, %rd_src, %rd_off;").unwrap();
+    writeln!(out, "    add.u64 %rd_d, %rd_dst, %rd_off;").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f0, [%rd_s];").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_d], %f0;").unwrap();
+    writeln!(out, "    add.u32 %r_c, %r_c, {TRANSFORMER_HELPER_THREADS};").unwrap();
+    writeln!(out, "    bra S_LOOP;").unwrap();
+
+    writeln!(out, "DONE:").unwrap();
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct StridedCopy2DKernel {
+    kernel: PtxKernel,
+    target: TargetArch,
+}
+
+impl StridedCopy2DKernel {
+    pub fn compile(ctx: &DeviceContext, target: TargetArch) -> Result<Self> {
+        let ptx = emit_strided_copy_2d_ptx(target);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(STRIDED_COPY_2D_NAME)?;
+        Ok(Self { kernel, target })
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(self.target, TRANSFORMER_HELPER_THREADS, self.jit_stats(), 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        src: BufferSlice,
+        dst: BufferSlice,
+        rows: u32,
+        src_cols: u32,
+        dst_cols: u32,
+        col_offset: u32,
+    ) -> Result<()> {
+        if rows == 0 || dst_cols == 0 {
+            return Ok(());
+        }
+        let mut p_src = arena.device_ptr(src)?;
+        let mut p_dst = arena.device_ptr(dst)?;
+        let mut sc = src_cols;
+        let mut dc = dst_cols;
+        let mut co = col_offset;
+        let mut use_v4: u32 = u32::from(
+            src_cols.is_multiple_of(4)
+                && dst_cols.is_multiple_of(4)
+                && col_offset.is_multiple_of(4)
+                && ((p_src | p_dst) & 0xF) == 0,
+        );
+        let mut params: [*mut c_void; 6] = [
+            &mut p_src as *mut u64 as *mut c_void,
+            &mut p_dst as *mut u64 as *mut c_void,
+            &mut sc as *mut u32 as *mut c_void,
+            &mut dc as *mut u32 as *mut c_void,
+            &mut co as *mut u32 as *mut c_void,
+            &mut use_v4 as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [rows, 1, 1],
                 [TRANSFORMER_HELPER_THREADS, 1, 1],
                 0,
                 &mut params,
@@ -4757,6 +4969,13 @@ pub struct Transformer4BitConfig {
     /// Optional host DDR4 RAM budget cap (bytes) enforced before allocating CPU-offloaded
     /// optimizer states (`AdamW8BitCpuOffload` / `AdamW4BitCpuOffload`).
     pub max_host_ram_bytes: Option<usize>,
+    /// Optional NoPE (No Positional Embedding) layer interval (e.g., `Some(4)` for SmolLM3-3B
+    /// where every 4th layer `3, 7, 11, ...` skips RoPE). `None` applies RoPE to every layer.
+    pub no_rope_layer_interval: Option<usize>,
+    /// Optional vocab row-tile size for Region 3 `dw_lm` in streaming mode (`0` = untiled full
+    /// `[V, D]`). Setting e.g. `32_768` on `V=128,256, D=2048` shrinks Region 3 `dw_lm` from
+    /// `1,002 MiB` to `256 MiB` (`-746 MiB` VRAM).
+    pub lm_head_vocab_tile: usize,
     pub lm_head_chunk_tokens: usize,
     pub num_slots: usize,
     pub arch: TargetArch,
@@ -4793,7 +5012,44 @@ impl Transformer4BitConfig {
             q4_embeddings: false,
             tie_embeddings: false,
             max_host_ram_bytes: None,
+            no_rope_layer_interval: None,
+            lm_head_vocab_tile: 0,
             lm_head_chunk_tokens: 2048,
+            num_slots: 1,
+            arch,
+        }
+    }
+
+    /// Official `HuggingFaceTB/SmolLM3-3B-Base` architecture preset (`3.08B` unique params:
+    /// `36L, D=2048, F=11008, 16Q/4KV GQA, head_dim=128, V=128256, tie_embeddings=true,
+    /// no_rope_layer_interval=Some(4), rope_theta=5e6, rms_eps=1e-6`), configured for 8 GiB VRAM
+    /// (`Q4Block g=128`, `AdamW4Bit`, `lm_head_vocab_tile=32768`, `Full` remat, streaming).
+    pub fn preset_smollm3_3b(batch_size: usize, seq_len: usize, arch: TargetArch) -> Self {
+        Self {
+            vocab_size: 128_256,
+            n_layers: 36,
+            d_model: 2048,
+            n_heads: 16,
+            n_kv_heads: 4,
+            head_dim: 128,
+            d_ffn: 11_008,
+            q4_group_size: 128,
+            batch_size,
+            seq_len,
+            rope_theta: 5_000_000.0,
+            rms_eps: 1e-6,
+            checkpoint_layers: true,
+            remat_policy: Some(RematPolicy::Full),
+            streaming_optimizer: true,
+            f16_gate_up: true,
+            f16_residual: true,
+            optimizer_kind: OptimizerKind::AdamW4Bit,
+            q4_embeddings: true,
+            tie_embeddings: true,
+            max_host_ram_bytes: None,
+            no_rope_layer_interval: Some(4),
+            lm_head_vocab_tile: 32_768,
+            lm_head_chunk_tokens: 256.min(batch_size * seq_len).max(1),
             num_slots: 1,
             arch,
         }
@@ -4868,6 +5124,39 @@ impl Transformer4BitConfig {
     pub const fn with_max_host_ram_bytes(mut self, max_bytes: Option<usize>) -> Self {
         self.max_host_ram_bytes = max_bytes;
         self
+    }
+
+    /// Sets the optional NoPE (No Positional Embedding) layer interval (`Some(4)` for SmolLM3).
+    #[inline]
+    pub const fn with_no_rope_layer_interval(mut self, interval: Option<usize>) -> Self {
+        self.no_rope_layer_interval = interval;
+        self
+    }
+
+    /// Sets the Region 3 vocab row-tile size for `dw_lm` in streaming mode (`0` = untiled).
+    #[inline]
+    pub const fn with_lm_head_vocab_tile(mut self, tile_rows: usize) -> Self {
+        self.lm_head_vocab_tile = tile_rows;
+        self
+    }
+
+    /// Returns `true` if layer `layer_idx` skips RoPE (NoPE layer).
+    #[inline]
+    pub const fn is_nope_layer(&self, layer_idx: usize) -> bool {
+        match self.no_rope_layer_interval {
+            Some(k) if k > 0 => (layer_idx + 1).is_multiple_of(k),
+            _ => false,
+        }
+    }
+
+    /// Effective vocab row-tile size (`Some(tile)` when tiling is active, `None` when untiled).
+    #[inline]
+    pub const fn effective_lm_head_vocab_tile(&self) -> Option<usize> {
+        if self.streaming_optimizer && self.lm_head_vocab_tile > 0 && self.lm_head_vocab_tile < self.vocab_size {
+            Some(self.lm_head_vocab_tile)
+        } else {
+            None
+        }
     }
 
     /// Returns the requested [`RematPolicy`], falling back to `checkpoint_layers` when
@@ -4965,6 +5254,41 @@ impl Transformer4BitConfig {
                 "rope_theta ({}) must be finite and > 0",
                 self.rope_theta
             )));
+        }
+        if let Some(0) = self.no_rope_layer_interval {
+            return Err(CodegenError::InvalidConfig(
+                "no_rope_layer_interval must be >= 1 when Some".into(),
+            ));
+        }
+        if let Some(tile) = self.effective_lm_head_vocab_tile() {
+            if !matches!(
+                self.optimizer_kind,
+                OptimizerKind::AdamW8Bit | OptimizerKind::AdamW4Bit
+            ) {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "lm_head_vocab_tile ({tile}) requires in-VRAM 8-bit or 4-bit quantized AdamW, got {:?}",
+                    self.optimizer_kind
+                )));
+            }
+            if !self.q4_embeddings {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "lm_head_vocab_tile ({tile}) requires q4_embeddings=true"
+                )));
+            }
+            let block_align = if self.optimizer_kind.is_8bit() {
+                ADAMW_8BIT_BLOCK_SIZE
+            } else {
+                ADAMW_4BIT_BLOCK_SIZE
+            };
+            let tile_elems = tile * self.d_model;
+            if !tile_elems.is_multiple_of(self.q4_group_size)
+                || !tile_elems.is_multiple_of(block_align)
+            {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "lm_head_vocab_tile * d_model ({tile_elems}) must be divisible by q4_group_size ({}) and optimizer block_size ({block_align})",
+                    self.q4_group_size
+                )));
+            }
         }
         Ok(())
     }
@@ -5078,6 +5402,98 @@ pub struct TransformerKernelStat {
     pub occupancy: Option<OccupancyInfo>,
     pub threads_per_block: u32,
     pub smem_bytes: u32,
+}
+
+/// Output of [`Transformer4BitEngine::train_step_weighted`] and
+/// [`Transformer4BitEngine::accumulate_microbatch`].
+#[derive(Debug, Clone)]
+pub struct WeightedStepResult {
+    /// Accumulated weighted scalar loss `sum_{t valid} (-w_t * logp_t)`.
+    pub loss: f32,
+    /// Per-token exact `log_softmax(z_t)[target_t]` (`0.0` for [`IGNORE_TARGET_ID`]), length `T`.
+    pub logprobs: Vec<f32>,
+    /// Per-token exact Shannon entropy `-sum_v p_v * ln(p_v)` (`0.0` for [`IGNORE_TARGET_ID`]), length `T`.
+    pub entropies: Vec<f32>,
+    /// Count of non-ignored target tokens (`target_id != IGNORE_TARGET_ID`).
+    pub valid_tokens: usize,
+}
+
+/// Output of [`Transformer4BitEngine::eval_token_logprobs`].
+#[derive(Debug, Clone)]
+pub struct EvalLogprobsResult {
+    /// Mean negative log-likelihood across valid targets (`0.0` if `valid_tokens == 0`).
+    pub mean_loss: f32,
+    /// Per-token exact `log_softmax(z_t)[target_t]` (`0.0` for [`IGNORE_TARGET_ID`]), length `T`.
+    pub logprobs: Vec<f32>,
+    /// Per-token exact Shannon entropy `-sum_v p_v * ln(p_v)` (`0.0` for [`IGNORE_TARGET_ID`]), length `T`.
+    pub entropies: Vec<f32>,
+    /// Count of non-ignored target tokens (`target_id != IGNORE_TARGET_ID`).
+    pub valid_tokens: usize,
+}
+
+/// Summary returned by [`Transformer4BitEngine::apply_accumulated_grads`].
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyGradsResult {
+    /// Exact FP64 global L2 norm of accumulated gradients BEFORE `grad_scale` and clipping.
+    pub raw_grad_norm: f64,
+    /// Global L2 norm AFTER `grad_scale` (before clipping).
+    pub scaled_grad_norm: f64,
+    /// Final scale multiplier applied to uploaded gradients (`grad_scale * clip_factor`).
+    pub effective_scale: f32,
+    /// Whether global norm clipping reduced the gradient scale.
+    pub clipped: bool,
+    /// Number of microbatches accumulated prior to this step.
+    pub microbatches: usize,
+}
+
+/// Sampling and KV-cache configuration for [`Transformer4BitEngine::generate_batch`].
+#[derive(Debug, Clone)]
+pub struct GenerateConfig {
+    /// Maximum number of newly generated tokens per sequence.
+    pub max_new_tokens: usize,
+    /// Sampling temperature (`<= 0.0` means greedy argmax).
+    pub temperature: f32,
+    /// Top-k cutoff (`0` disables top-k filtering).
+    pub top_k: usize,
+    /// Nucleus top-p threshold in `(0.0, 1.0]` (`>= 1.0` disables top-p filtering).
+    pub top_p: f32,
+    /// Repetition penalty (`1.0` disables; `> 1.0` penalizes previously seen tokens).
+    pub repetition_penalty: f32,
+    /// Token IDs that terminate generation for a sequence once emitted.
+    pub stop_token_ids: Vec<u32>,
+    /// Deterministic PRNG seed for sampling.
+    pub seed: u64,
+    /// Optional explicit KV-cache sequence capacity (`0` = auto `max_prompt_len + max_new_tokens`).
+    pub max_kv_len: usize,
+}
+
+impl Default for GenerateConfig {
+    fn default() -> Self {
+        Self {
+            max_new_tokens: 256,
+            temperature: 0.8,
+            top_k: 50,
+            top_p: 0.95,
+            repetition_penalty: 1.0,
+            stop_token_ids: Vec::new(),
+            seed: 42,
+            max_kv_len: 0,
+        }
+    }
+}
+
+/// Output of [`Transformer4BitEngine::generate_batch`].
+#[derive(Debug, Clone)]
+pub struct GenerateBatchResult {
+    /// Newly generated token IDs for each prompt (excluding the prompt itself).
+    pub sequences: Vec<Vec<u32>>,
+    /// Exact raw-logit (`T = 1.0`) `log_softmax(z_t)[tok]` for each generated token, matching
+    /// [`Transformer4BitEngine::eval_token_logprobs`].
+    pub token_logprobs: Vec<Vec<f32>>,
+    /// Whether each sequence halted upon generating a token in `stop_token_ids`.
+    pub stopped_by_eos: Vec<bool>,
+    /// Bytes allocated for the ephemeral FP16 KV-cache arena (freed before returning).
+    pub kv_cache_bytes: usize,
 }
 
 // ============================================================================
@@ -5291,6 +5707,7 @@ struct ActivationPlan {
     // Phase_LM (disjoint from Phase_Layer & Phase_Emb)
     logits_r: (usize, usize),
     dw_lm_r: Option<(usize, usize)>,
+    d_logits_tile_r: Option<(usize, usize)>,
     // Phase_Layer (disjoint from Phase_LM & Phase_Emb)
     dqkv_r: (usize, usize),
     d_vec_r: (usize, usize),
@@ -5390,15 +5807,19 @@ impl ActivationPlan {
 
         // Phase_LM: active ONLY during chunked LM head Fwd/CE/dX/dW + inline optimizer(w_lm).
         // Chunked dW_lm accumulates directly in-place via EpilogueKind::Accumulate (zero duplicate
-        // dw_lm_chunk allocation in Region 3!).
+        // dw_lm_chunk allocation in Region 3!). When lm_head_vocab_tile > 0, dw_lm is tiled to
+        // [v_tile, D] with a small [chunk_t, v_tile] contiguous slice buffer.
         let mut p_lm = BumpPlanner { cursor: phase_base };
         let chunk_t = lm_chunk_tokens.min(t).max(1);
         let logits_r = p_lm.alloc(chunk_t * v * 4);
+        let v_tile_opt = cfg.effective_lm_head_vocab_tile();
+        let dw_lm_rows = v_tile_opt.unwrap_or(v);
         let dw_lm_r = if cfg.streaming_optimizer {
-            Some(p_lm.alloc(v * d * 4))
+            Some(p_lm.alloc(dw_lm_rows * d * 4))
         } else {
             None
         };
+        let d_logits_tile_r = v_tile_opt.map(|vt| p_lm.alloc(chunk_t * vt * 4));
         let phase_lm_end = p_lm.total_aligned();
 
         // Phase_Layer: active during Forward layers (swiglu/ckpt_work), Final RMSNorm bwd
@@ -5433,7 +5854,7 @@ impl ActivationPlan {
         // (logits, dw_lm) overlay directly so zero extra [V, D] allocation is needed!
         let mut p_emb = BumpPlanner { cursor: phase_base };
         let g_emb_r = if cfg.streaming_optimizer && !cfg.tie_embeddings {
-            Some(p_emb.alloc(v * d * 4))
+            Some(p_emb.alloc(dw_lm_rows * d * 4))
         } else {
             None
         };
@@ -5456,6 +5877,7 @@ impl ActivationPlan {
             offload_staging_r,
             logits_r,
             dw_lm_r,
+            d_logits_tile_r,
             dqkv_r,
             d_vec_r,
             swiglu_r,
@@ -5559,6 +5981,7 @@ struct TransientBuffers {
     // Phase_LM overlay
     logits: BufferSlice,
     dw_lm: Option<BufferSlice>,
+    d_logits_tile: Option<BufferSlice>,
     // Phase_Layer overlay
     /// Packed `[dQ | dK | dV]` gradient buffer `[T, D_q + 2*D_kv]`.
     dqkv: BufferSlice,
@@ -5888,12 +6311,14 @@ pub struct Transformer4BitEngine {
     pub(crate) cfg: Transformer4BitConfig,
     effective_remat_policy: RematPolicy,
     effective_lm_head_chunk_tokens: usize,
-    // Declared BEFORE `arena` so `CpuOffloadOptimizer` (GpuEvents + PinnedBuffers) always
-    // synchronizes and drops cleanly before VRAM is freed.
+    // Declared BEFORE `arena` so `HostFp16GradAccum` and `CpuOffloadOptimizer`
+    // (GpuEvents + PinnedBuffers) always synchronize and drop cleanly before VRAM is freed.
+    host_grad_accum: Option<Box<HostFp16GradAccum>>,
     optimizer: EngineOptimizer,
     pub(crate) arena: ThreeRegionArena,
     pub(crate) vram_stats: TransformerVramStats,
     pub(crate) memory_stats: TransformerMemoryStats,
+    param_numels: Vec<usize>,
 
     // Region 1 parameter descriptors
     pub(crate) w_emb: ParamBuffers,
@@ -5913,11 +6338,14 @@ pub struct Transformer4BitEngine {
     gemm_f32_tn_accum: Option<GemmF32Kernel>,
     flash_fwd: FlashAttnFwdKernel,
     flash_bwd: FlashAttnBwdKernel,
+    flash_fwd_nope: Option<FlashAttnFwdKernel>,
+    flash_bwd_nope: Option<FlashAttnBwdKernel>,
     emb_fwd: EmbeddingFwdKernel,
     emb_fwd_f16: Option<EmbeddingFwdF16Kernel>,
     emb_fwd_q4: Option<EmbeddingFwdQ4Kernel>,
     emb_fwd_q4_f16: Option<EmbeddingFwdQ4F16Kernel>,
     emb_bwd: EmbeddingBwdKernel,
+    strided_copy_2d: Option<StridedCopy2DKernel>,
     rmsnorm_fwd: RmsNormFwdInvKernel,
     rmsnorm_fwd_f16: Option<RmsNormFwdInvF16Kernel>,
     residual_rmsnorm_fwd: ResidualRmsNormFwdInvKernel,
@@ -5930,6 +6358,10 @@ pub struct Transformer4BitEngine {
     swiglu_bwd_f16: Option<SwiGluBwdF16Kernel>,
     add_inplace: AddInplaceKernel,
     sparse_ce: SparseCrossEntropyFwdBwdKernel,
+    // Lazily compiled on first use so baseline engine creation pays zero extra JIT/VRAM cost.
+    sparse_weighted_ce: Option<SparseWeightedCeFwdBwdKernel>,
+    rope_kv_append: Option<RopeSplitKvAppendF16Kernel>,
+    decode_attn: Option<DecodeAttnGqaF16KvKernel>,
 }
 
 impl Transformer4BitEngine {
@@ -5992,6 +6424,18 @@ impl Transformer4BitEngine {
         };
         let flash_fwd = FlashAttnFwdKernel::compile(ctx, flash_cfg)?;
         let flash_bwd = FlashAttnBwdKernel::compile(ctx, flash_cfg)?;
+        let (flash_fwd_nope, flash_bwd_nope) = if cfg.no_rope_layer_interval.is_some() {
+            let nope_cfg = FlashAttnConfig {
+                apply_rope: false,
+                ..flash_cfg
+            };
+            (
+                Some(FlashAttnFwdKernel::compile(ctx, nope_cfg)?),
+                Some(FlashAttnBwdKernel::compile(ctx, nope_cfg)?),
+            )
+        } else {
+            (None, None)
+        };
         let q4_opt_cfg = AdamWQ4Config {
             group_size: cfg.q4_group_size,
             arch: cfg.arch,
@@ -6040,6 +6484,11 @@ impl Transformer4BitEngine {
             (None, None)
         };
         let emb_bwd = EmbeddingBwdKernel::compile(ctx, cfg.arch)?;
+        let strided_copy_2d = if cfg.effective_lm_head_vocab_tile().is_some() {
+            Some(StridedCopy2DKernel::compile(ctx, cfg.arch)?)
+        } else {
+            None
+        };
         let rmsnorm_fwd = RmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
         let residual_rmsnorm_fwd = ResidualRmsNormFwdInvKernel::compile(ctx, cfg.arch)?;
         let rmsnorm_bwd = RmsNormBwdKernel::compile(ctx, cfg.arch)?;
@@ -6190,9 +6639,9 @@ impl Transformer4BitEngine {
         let slot_offsets = act_plan.slot_offsets;
 
         // Compile in-place beta=1 accumulating GEMM when chunked LM head or tied streaming needs it
-        let needs_accum_gemm =
-            cfg.num_tokens() > effective_lm_head_chunk_tokens
-                || (cfg.tie_embeddings && cfg.streaming_optimizer);
+        let needs_accum_gemm = cfg.num_tokens() > effective_lm_head_chunk_tokens
+            || (cfg.tie_embeddings && cfg.streaming_optimizer)
+            || cfg.effective_lm_head_vocab_tile().is_some();
         let gemm_f32_tn_accum = if needs_accum_gemm {
             Some(GemmF32Kernel::compile(
                 ctx,
@@ -6295,6 +6744,7 @@ impl Transformer4BitEngine {
             offload_staging: tsub_opt(act_plan.offload_staging_r)?,
             logits: tsub(act_plan.logits_r)?,
             dw_lm: tsub_opt(act_plan.dw_lm_r)?,
+            d_logits_tile: tsub_opt(act_plan.d_logits_tile_r)?,
             dqkv: tsub(act_plan.dqkv_r)?,
             d_vec: tsub(act_plan.d_vec_r)?,
             swiglu: tsub(act_plan.swiglu_r)?,
@@ -6339,10 +6789,12 @@ impl Transformer4BitEngine {
             cfg,
             effective_remat_policy,
             effective_lm_head_chunk_tokens,
+            host_grad_accum: None,
             optimizer,
             arena,
             vram_stats,
             memory_stats,
+            param_numels,
             w_emb,
             layers,
             gamma_final,
@@ -6356,11 +6808,14 @@ impl Transformer4BitEngine {
             gemm_f32_tn_accum,
             flash_fwd,
             flash_bwd,
+            flash_fwd_nope,
+            flash_bwd_nope,
             emb_fwd,
             emb_fwd_f16,
             emb_fwd_q4,
             emb_fwd_q4_f16,
             emb_bwd,
+            strided_copy_2d,
             rmsnorm_fwd,
             rmsnorm_fwd_f16,
             residual_rmsnorm_fwd,
@@ -6373,6 +6828,9 @@ impl Transformer4BitEngine {
             swiglu_bwd_f16,
             add_inplace,
             sparse_ce,
+            sparse_weighted_ce: None,
+            rope_kv_append: None,
+            decode_attn: None,
         };
 
         engine.init_weights_and_zero_state(ctx)?;
@@ -6719,6 +7177,33 @@ impl Transformer4BitEngine {
             FLASH_ATTN_THREADS,
             self.flash_bwd.smem_bytes(),
         );
+        if let Some(ref k) = self.flash_fwd_nope {
+            push(
+                "flash_attn_fwd_nope",
+                k.jit_stats(),
+                k.occupancy(),
+                FLASH_ATTN_THREADS,
+                k.smem_bytes(),
+            );
+        }
+        if let Some(ref k) = self.flash_bwd_nope {
+            push(
+                "flash_attn_bwd_nope",
+                k.jit_stats(),
+                k.occupancy(),
+                FLASH_ATTN_THREADS,
+                k.smem_bytes(),
+            );
+        }
+        if let Some(ref k) = self.strided_copy_2d {
+            push(
+                "strided_copy_2d",
+                k.jit_stats(),
+                k.occupancy(),
+                TRANSFORMER_HELPER_THREADS,
+                0,
+            );
+        }
         match &self.optimizer {
             EngineOptimizer::Fp32 { f32_k, q4_k } => {
                 push(
@@ -6857,6 +7342,38 @@ impl Transformer4BitEngine {
                 k.config().smem_bytes(),
             );
         }
+        if let Some(ref k) = self.sparse_weighted_ce {
+            push(
+                "rl_sparse_weighted_ce_fwd_bwd",
+                k.jit_stats(),
+                k.occupancy(),
+                RL_LOSS_THREADS,
+                SparseWeightedCeFwdBwdKernel::SMEM_BYTES,
+            );
+        }
+        if let Some(ref accum) = self.host_grad_accum {
+            for (name, st, occ, smem) in accum.kernel_jit_stats() {
+                push(name, st, occ, GRAD_ACCUM_THREADS, smem);
+            }
+        }
+        if let Some(ref k) = self.rope_kv_append {
+            push(
+                "rope_split_kv_append_f16",
+                k.jit_stats(),
+                k.occupancy(),
+                DECODE_THREADS,
+                0,
+            );
+        }
+        if let Some(ref k) = self.decode_attn {
+            push(
+                "decode_attn_gqa_f16kv",
+                k.jit_stats(),
+                k.occupancy(),
+                DECODE_ATTN_THREADS,
+                k.smem_bytes(),
+            );
+        }
         stats
     }
 
@@ -6882,6 +7399,114 @@ impl Transformer4BitEngine {
                 "target_id {bad} out of bounds for vocab_size {v}"
             )));
         }
+        Ok(())
+    }
+
+    fn validate_tokens_masked(&self, token_ids: &[u32], target_ids: &[u32]) -> Result<usize> {
+        let t = self.cfg.num_tokens();
+        if token_ids.len() != t || target_ids.len() != t {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "expected {t} token_ids and target_ids (B={} * N={}), got {} and {}",
+                self.cfg.batch_size,
+                self.cfg.seq_len,
+                token_ids.len(),
+                target_ids.len()
+            )));
+        }
+        let v = self.cfg.vocab_size as u32;
+        if let Some(&bad) = token_ids.iter().find(|&&id| id >= v) {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "token_id {bad} out of bounds for vocab_size {v}"
+            )));
+        }
+        let mut valid_tokens = 0usize;
+        for &id in target_ids {
+            if id == IGNORE_TARGET_ID {
+                continue;
+            }
+            if id >= v {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "target_id {id} out of bounds for vocab_size {v} (use IGNORE_TARGET_ID={} to mask)",
+                    IGNORE_TARGET_ID
+                )));
+            }
+            valid_tokens += 1;
+        }
+        Ok(valid_tokens)
+    }
+
+    fn ensure_sparse_weighted_ce(&mut self, ctx: &DeviceContext) -> Result<()> {
+        if self.sparse_weighted_ce.is_none() {
+            self.sparse_weighted_ce =
+                Some(SparseWeightedCeFwdBwdKernel::compile(ctx, self.cfg.arch)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_decode_kernels(&mut self, ctx: &DeviceContext) -> Result<()> {
+        if self.rope_kv_append.is_none() {
+            self.rope_kv_append = Some(RopeSplitKvAppendF16Kernel::compile(ctx, self.cfg.arch)?);
+        }
+        if self.decode_attn.is_none() {
+            self.decode_attn = Some(DecodeAttnGqaF16KvKernel::compile(
+                ctx,
+                self.cfg.arch,
+                self.cfg.head_dim as u32,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Allocates the host-resident FP16 full-parameter gradient accumulator (`0 B` persistent VRAM)
+    /// for multi-microbatch gradient accumulation and exact FP64 global L2 norm clipping.
+    ///
+    /// Returns the total host RAM bytes allocated (gradients + reusable pinned staging buffer).
+    pub fn init_host_grad_accum(
+        &mut self,
+        ctx: &DeviceContext,
+        max_host_bytes: Option<usize>,
+    ) -> Result<usize> {
+        let accum = HostFp16GradAccum::new(ctx, self.cfg.arch, &self.param_numels, max_host_bytes)?;
+        let bytes = accum.total_host_bytes();
+        self.host_grad_accum = Some(Box::new(accum));
+        Ok(bytes)
+    }
+
+    /// Releases the host-resident FP16 gradient accumulator and frees its DDR4 memory immediately.
+    pub fn drop_host_grad_accum(&mut self) {
+        self.host_grad_accum = None;
+    }
+
+    /// Returns `true` if a [`HostFp16GradAccum`] is currently attached to this engine.
+    #[inline]
+    pub fn has_host_grad_accum(&self) -> bool {
+        self.host_grad_accum.is_some()
+    }
+
+    /// Returns total host RAM bytes held by the attached [`HostFp16GradAccum`], or `0` if none.
+    #[inline]
+    pub fn host_grad_accum_bytes(&self) -> usize {
+        self.host_grad_accum
+            .as_ref()
+            .map_or(0, |a| a.total_host_bytes())
+    }
+
+    /// Number of microbatches currently accumulated in the attached [`HostFp16GradAccum`].
+    #[inline]
+    pub fn accumulated_microbatches(&self) -> usize {
+        self.host_grad_accum
+            .as_ref()
+            .map_or(0, |a| a.microbatch_count())
+    }
+
+    /// Zeroes all accumulated host FP16 gradients without reallocating host memory.
+    pub fn zero_accumulated_grads(&mut self) -> Result<()> {
+        let accum = self.host_grad_accum.as_mut().ok_or_else(|| {
+            CodegenError::InvalidLaunch(
+                "host gradient accumulator not initialized; call init_host_grad_accum() first".into(),
+            )
+        })?;
+        accum.zero_grads();
         Ok(())
     }
 
@@ -7028,8 +7653,12 @@ impl Transformer4BitEngine {
                 self.cfg.head_dim as u32,
             );
             attn_args.rope_theta = self.cfg.rope_theta;
-            self.flash_fwd
-                .launch_with_strides(a, stream, &attn_args, Some(qkv_strides))?;
+            let fa_fwd = if self.cfg.is_nope_layer(l) {
+                self.flash_fwd_nope.as_ref().unwrap_or(&self.flash_fwd)
+            } else {
+                &self.flash_fwd
+            };
+            fa_fwd.launch_with_strides(a, stream, &attn_args, Some(qkv_strides))?;
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::FwdAttn)?;
             }
@@ -7261,8 +7890,12 @@ impl Transformer4BitEngine {
             self.cfg.head_dim as u32,
         );
         attn_args.rope_theta = self.cfg.rope_theta;
-        self.flash_fwd
-            .launch_with_strides(a, stream, &attn_args, Some(qkv_strides))?;
+        let fa_fwd = if self.cfg.is_nope_layer(layer_idx) {
+            self.flash_fwd_nope.as_ref().unwrap_or(&self.flash_fwd)
+        } else {
+            &self.flash_fwd
+        };
+        fa_fwd.launch_with_strides(a, stream, &attn_args, Some(qkv_strides))?;
         if let Some(p) = prof.as_deref_mut() {
             p.mark(ProfBucket::FwdAttn)?;
         }
@@ -7439,6 +8072,155 @@ impl Transformer4BitEngine {
         }
         stream.synchronize()?;
         Ok(f32::from_le_bytes(loss_bytes))
+    }
+
+    /// Evaluates forward pass and exact per-token `log_softmax(z_t)[target_t]` and Shannon entropy
+    /// `-sum_v p_v * ln(p_v)` without mutating weights, gradients, or optimizer states.
+    ///
+    /// Targets equal to [`IGNORE_TARGET_ID`] (`u32::MAX`) are masked (`logprob = 0.0`,
+    /// `entropy = 0.0`, excluded from `mean_loss`).
+    pub fn eval_token_logprobs(
+        &mut self,
+        ctx: &DeviceContext,
+        token_ids: &[u32],
+        target_ids: &[u32],
+    ) -> Result<EvalLogprobsResult> {
+        let valid_tokens = self.validate_tokens_masked(token_ids, target_ids)?;
+        self.ensure_sparse_weighted_ce(ctx)?;
+
+        let stream = ctx.compute_stream();
+        let a = self.arena.arena();
+        let slot_idx = 0usize;
+        let t = self.cfg.num_tokens();
+        let d = self.cfg.d_model;
+        let v = self.cfg.vocab_size;
+
+        let tok_slice = self.arena.layout().slot_subslice(
+            slot_idx,
+            self.slot_offsets.token_ids.0,
+            self.slot_offsets.token_ids.1,
+        )?;
+        let tgt_slice = self.arena.layout().slot_subslice(
+            slot_idx,
+            self.slot_offsets.target_ids.0,
+            self.slot_offsets.target_ids.1,
+        )?;
+        let x_final_in = self.arena.layout().slot_subslice(
+            slot_idx,
+            self.slot_offsets.x_final_in.0,
+            self.slot_offsets.x_final_in.1,
+        )?;
+        let inv_rms_final = self.arena.layout().slot_subslice(
+            slot_idx,
+            self.slot_offsets.inv_rms_final.0,
+            self.slot_offsets.inv_rms_final.1,
+        )?;
+
+        a.memset_zero_async(self.tmp.loss_scalar, stream)?;
+        unsafe {
+            a.copy_htod_async(tok_slice, u32_as_bytes(token_ids), stream)?;
+            a.copy_htod_async(tgt_slice, u32_as_bytes(target_ids), stream)?;
+        }
+
+        // Reuse dead `tmp.d_x` for `[T]` token_weights, logprobs_out, and entropy_out (0 B extra VRAM).
+        let stride = (t * 4).div_ceil(16) * 16;
+        let w_slice = self.tmp.d_x.subslice(0, t * 4)?;
+        let lp_slice = self.tmp.d_x.subslice(stride, t * 4)?;
+        let ent_slice = self.tmp.d_x.subslice(2 * stride, t * 4)?;
+        let inv_valid = if valid_tokens > 0 {
+            1.0f32 / (valid_tokens as f32)
+        } else {
+            0.0f32
+        };
+        let uniform_weights = vec![inv_valid; t];
+        unsafe {
+            a.copy_htod_async(w_slice, f32_as_bytes(&uniform_weights), stream)?;
+        }
+
+        self.forward_all_layers(stream, slot_idx, tok_slice, x_final_in, inv_rms_final, None)?;
+
+        let chunk_t = self.effective_lm_head_chunk_tokens;
+        let sw_ce = self
+            .sparse_weighted_ce
+            .as_ref()
+            .expect("sparse_weighted_ce compiled");
+        let mut chunk_start = 0usize;
+        while chunk_start < t {
+            let cur_t = (t - chunk_start).min(chunk_t);
+            let x_chunk = self.tmp.x_norm.subslice(chunk_start * d * 4, cur_t * d * 4)?;
+            let tgt_chunk = tgt_slice.subslice(chunk_start * 4, cur_t * 4)?;
+            let w_chunk = w_slice.subslice(chunk_start * 4, cur_t * 4)?;
+            let lp_chunk = lp_slice.subslice(chunk_start * 4, cur_t * 4)?;
+            let ent_chunk = ent_slice.subslice(chunk_start * 4, cur_t * 4)?;
+            let logits_chunk = self.tmp.logits.subslice(0, cur_t * v * 4)?;
+
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(
+                    x_chunk,
+                    self.w_lm.w,
+                    logits_chunk,
+                    None,
+                    cur_t as u32,
+                    v as u32,
+                    d as u32,
+                ),
+            )?;
+            sw_ce.launch(
+                a,
+                stream,
+                logits_chunk,
+                tgt_chunk,
+                w_chunk,
+                lp_chunk,
+                ent_chunk,
+                self.tmp.loss_scalar,
+                cur_t as u32,
+                v as u32,
+                false,
+            )?;
+            chunk_start += cur_t;
+        }
+
+        let mut loss_bytes = [0u8; 4];
+        let mut lp_bytes = vec![0u8; t * 4];
+        let mut ent_bytes = vec![0u8; t * 4];
+        unsafe {
+            a.copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
+            a.copy_dtoh_async(&mut lp_bytes, lp_slice, stream)?;
+            a.copy_dtoh_async(&mut ent_bytes, ent_slice, stream)?;
+        }
+        stream.synchronize()?;
+
+        let logprobs = lp_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        let entropies = ent_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        Ok(EvalLogprobsResult {
+            mean_loss: f32::from_le_bytes(loss_bytes),
+            logprobs,
+            entropies,
+            valid_tokens,
+        })
+    }
+
+    /// Evaluates mean cross-entropy loss over non-ignored targets (`target_id != IGNORE_TARGET_ID`).
+    pub fn eval_loss_masked(
+        &mut self,
+        ctx: &DeviceContext,
+        token_ids: &[u32],
+        target_ids: &[u32],
+    ) -> Result<f32> {
+        Ok(self.eval_token_logprobs(ctx, token_ids, target_ids)?.mean_loss)
     }
 
     /// Runs full forward + backward pass populating all Region 1 `grad_acc` buffers (without
@@ -7660,14 +8442,88 @@ impl Transformer4BitEngine {
         }
     }
 
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn step_param_q4_tile(
+        &mut self,
+        ctx: &DeviceContext,
+        p: ParamBuffers,
+        grad_tile: BufferSlice,
+        elem_offset: usize,
+        tile_numel: usize,
+        opt: AdamWParams,
+        tensor_idx: u32,
+    ) -> Result<()> {
+        let mut p_opt = opt;
+        p_opt.rng_seed = opt
+            .rng_seed
+            .wrapping_add(tensor_idx.wrapping_mul(SEED_STRIDE));
+        let stream = ctx.compute_stream();
+        let arena = self.arena.arena();
+        let elem_offset_u32 = u32::try_from(elem_offset)
+            .map_err(|_| CodegenError::InvalidLaunch("elem_offset exceeds u32".into()))?;
+        let tile_numel_u32 = u32::try_from(tile_numel)
+            .map_err(|_| CodegenError::InvalidLaunch("tile_numel exceeds u32".into()))?;
+        let total_numel_u32 = u32::try_from(p.numel)
+            .map_err(|_| CodegenError::InvalidLaunch("p.numel exceeds u32".into()))?;
+        match &mut self.optimizer {
+            EngineOptimizer::Quant8 { q4_k, .. } => q4_k.launch_tile_in_vram(
+                arena,
+                stream,
+                p.w,
+                grad_tile,
+                p.m,
+                p.v,
+                elem_offset_u32,
+                tile_numel_u32,
+                total_numel_u32,
+                p_opt,
+            ),
+            EngineOptimizer::Quant4 { q4_k, .. } => q4_k.launch_tile_in_vram(
+                arena,
+                stream,
+                p.w,
+                grad_tile,
+                p.m,
+                p.v,
+                elem_offset_u32,
+                tile_numel_u32,
+                total_numel_u32,
+                p_opt,
+            ),
+            other => Err(CodegenError::InvalidConfig(format!(
+                "step_param_q4_tile requires in-VRAM AdamW8Bit or AdamW4Bit (got {:?})",
+                std::mem::discriminant(other)
+            ))),
+        }
+    }
+
     fn forward_backward_async(
         &mut self,
         ctx: &DeviceContext,
         token_ids: &[u32],
         target_ids: &[u32],
         inline_opt: Option<AdamWParams>,
-        mut prof: Option<&mut StepProfiler<'_>>,
+        prof: Option<&mut StepProfiler<'_>>,
     ) -> Result<()> {
+        let sink = match inline_opt {
+            Some(opt) => GradSink::InlineOpt(opt),
+            None => GradSink::None,
+        };
+        let _ = self.forward_backward_internal(ctx, token_ids, target_ids, None, sink, prof)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_backward_internal(
+        &mut self,
+        ctx: &DeviceContext,
+        token_ids: &[u32],
+        target_ids: &[u32],
+        weighted_weights: Option<&[f32]>,
+        sink: GradSink,
+        mut prof: Option<&mut StepProfiler<'_>>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let stream = ctx.compute_stream();
         let slot_idx = 0usize;
         let t = self.cfg.num_tokens();
@@ -7675,6 +8531,30 @@ impl Transformer4BitEngine {
         let d_qkv = self.cfg.d_qkv();
         let f = self.cfg.d_ffn;
         let v = self.cfg.vocab_size;
+        let chunk_t = self.effective_lm_head_chunk_tokens;
+        let v_tile_opt = self.cfg.effective_lm_head_vocab_tile();
+
+        let inline_opt = match sink {
+            GradSink::InlineOpt(opt) => Some(opt),
+            GradSink::None | GradSink::HostAccum => None,
+        };
+        let use_host_accum = matches!(sink, GradSink::HostAccum);
+        if use_host_accum && self.host_grad_accum.is_none() {
+            return Err(CodegenError::InvalidLaunch(
+                "host gradient accumulator not initialized; call init_host_grad_accum() first"
+                    .into(),
+            ));
+        }
+        if let Some(v_tile) = v_tile_opt {
+            if inline_opt.is_some() && t > chunk_t {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "single-step streaming train_step with lm_head_vocab_tile ({v_tile}) requires num_tokens ({t}) <= lm_head_chunk_tokens ({chunk_t}); use init_host_grad_accum() + accumulate_microbatch() + apply_accumulated_grads() for chunked tiled training"
+                )));
+            }
+        }
+        if weighted_weights.is_some() {
+            self.ensure_sparse_weighted_ce(ctx)?;
+        }
 
         let tok_slice = self.arena.layout().slot_subslice(
             slot_idx,
@@ -7732,8 +8612,9 @@ impl Transformer4BitEngine {
         )?;
 
         // ---- Phase_LM ----
-        // Prefetch the first inline-updated parameter over PCIe (Rx) while Compute runs Phase_LM!
-        let defer_tied_dw = self.cfg.tie_embeddings && self.cfg.streaming_optimizer;
+        // In HostAccum mode, we accumulate dW_lm directly in Phase_LM and add dW_emb onto the
+        // exact same host param_id in Phase_Emb, eliminating any LM-head recompute for tied weights!
+        let defer_tied_dw = self.cfg.tie_embeddings && self.cfg.streaming_optimizer && !use_host_accum;
         if inline_opt.is_some() {
             let first_pid = if defer_tied_dw {
                 self.layers[self.cfg.n_layers - 1].w_down.param_id
@@ -7747,7 +8628,28 @@ impl Transformer4BitEngine {
         } else {
             self.w_lm.grad.expect("R1 w_lm grad")
         };
-        let chunk_t = self.effective_lm_head_chunk_tokens;
+
+        // Overlay `(token_weights, logprobs_out, entropy_out)` inside dead `tmp.d_x` during Phase_LM.
+        let rl_stride = (t * 4).div_ceil(16) * 16;
+        let (rl_w_slice, rl_lp_slice, rl_ent_slice, phase_lm_f16_scratch) =
+            if let Some(weights) = weighted_weights {
+                let w_s = self.tmp.d_x.subslice(0, t * 4)?;
+                let lp_s = self.tmp.d_x.subslice(rl_stride, t * 4)?;
+                let ent_s = self.tmp.d_x.subslice(2 * rl_stride, t * 4)?;
+                unsafe {
+                    self.arena
+                        .arena()
+                        .copy_htod_async(w_s, f32_as_bytes(weights), stream)?;
+                }
+                let scratch = self
+                    .tmp
+                    .d_x
+                    .subslice(3 * rl_stride, self.tmp.d_x.len - 3 * rl_stride)?;
+                (Some(w_s), Some(lp_s), Some(ent_s), scratch)
+            } else {
+                (None, None, None, self.tmp.d_x)
+            };
+
         let inv_total = 1.0f32 / (t as f32);
         let mut chunk_start = 0usize;
         while chunk_start < t {
@@ -7775,17 +8677,39 @@ impl Transformer4BitEngine {
                     d as u32,
                 ),
             )?;
-            // In-place Sparse CE Fwd + Bwd (logits_chunk becomes d_logits!)
-            self.sparse_ce.launch(
-                a,
-                stream,
-                logits_chunk,
-                tgt_chunk,
-                self.tmp.loss_scalar,
-                cur_t as u32,
-                v as u32,
-                inv_total,
-            )?;
+            // In-place CE / RL Policy-Gradient Fwd + Bwd (logits_chunk becomes d_logits!)
+            if let (Some(w_s), Some(lp_s), Some(ent_s)) = (rl_w_slice, rl_lp_slice, rl_ent_slice) {
+                let w_chunk = w_s.subslice(chunk_start * 4, cur_t * 4)?;
+                let lp_chunk = lp_s.subslice(chunk_start * 4, cur_t * 4)?;
+                let ent_chunk = ent_s.subslice(chunk_start * 4, cur_t * 4)?;
+                self.sparse_weighted_ce
+                    .as_ref()
+                    .expect("sparse_weighted_ce compiled")
+                    .launch(
+                        a,
+                        stream,
+                        logits_chunk,
+                        tgt_chunk,
+                        w_chunk,
+                        lp_chunk,
+                        ent_chunk,
+                        self.tmp.loss_scalar,
+                        cur_t as u32,
+                        v as u32,
+                        true,
+                    )?;
+            } else {
+                self.sparse_ce.launch(
+                    a,
+                    stream,
+                    logits_chunk,
+                    tgt_chunk,
+                    self.tmp.loss_scalar,
+                    cur_t as u32,
+                    v as u32,
+                    inv_total,
+                )?;
+            }
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::LmHeadCe)?;
             }
@@ -7809,25 +8733,79 @@ impl Transformer4BitEngine {
             }
 
             if !defer_tied_dw {
-                if chunk_start == 0 {
-                    self.gemm_f32_tn.launch(
-                        a,
-                        stream,
-                        &GemmF32LaunchArgs::gemm_2d(
+                if let Some(v_tile) = v_tile_opt {
+                    // Row-tiled dW_lm: extract [cur_t, cur_v] slice from logits_chunk, GEMM -> [cur_v, D]
+                    let copy_k = self
+                        .strided_copy_2d
+                        .clone()
+                        .expect("strided_copy_2d compiled for lm_head_vocab_tile");
+                    let d_logits_tile_full = self
+                        .tmp
+                        .d_logits_tile
+                        .expect("d_logits_tile allocated for lm_head_vocab_tile");
+                    let w_lm = self.w_lm;
+                    let mut v_start = 0usize;
+                    while v_start < v {
+                        let cur_v = (v - v_start).min(v_tile);
+                        let tile_logits = d_logits_tile_full.subslice(0, cur_t * cur_v * 4)?;
+                        let tile_dw = dw_lm_buf.subslice(0, cur_v * d * 4)?;
+                        copy_k.launch(
+                            self.arena.arena(),
+                            stream,
                             logits_chunk,
-                            x_chunk,
-                            dw_lm_buf,
-                            None,
-                            v as u32,
-                            d as u32,
+                            tile_logits,
                             cur_t as u32,
-                        ),
-                    )?;
+                            v as u32,
+                            cur_v as u32,
+                            v_start as u32,
+                        )?;
+                        self.gemm_f32_tn.launch(
+                            self.arena.arena(),
+                            stream,
+                            &GemmF32LaunchArgs::gemm_2d(
+                                tile_logits,
+                                x_chunk,
+                                tile_dw,
+                                None,
+                                cur_v as u32,
+                                d as u32,
+                                cur_t as u32,
+                            ),
+                        )?;
+                        if use_host_accum {
+                            self.host_grad_accum
+                                .as_mut()
+                                .expect("host_grad_accum")
+                                .accumulate_gpu_f32_slice(
+                                    self.arena.arena(),
+                                    stream,
+                                    w_lm.param_id,
+                                    v_start * d,
+                                    cur_v * d,
+                                    tile_dw,
+                                    phase_lm_f16_scratch,
+                                )?;
+                        } else if let Some(opt) = inline_opt {
+                            // Safe because `t <= chunk_t` was validated above so all `d_logits`
+                            // are already finalized from pre-update `w_lm`.
+                            self.step_param_q4_tile(
+                                ctx,
+                                w_lm,
+                                tile_dw,
+                                v_start * d,
+                                cur_v * d,
+                                opt,
+                                (4 * self.cfg.n_layers + 1) as u32,
+                            )?;
+                        }
+                        v_start += cur_v;
+                    }
+                    if let Some(p) = prof.as_deref_mut() {
+                        p.mark(ProfBucket::BwdDw)?;
+                    }
                 } else {
-                    self.gemm_f32_tn_accum
-                        .as_ref()
-                        .expect("gemm_f32_tn_accum compiled when T > chunk_t")
-                        .launch(
+                    if chunk_start == 0 {
+                        self.gemm_f32_tn.launch(
                             a,
                             stream,
                             &GemmF32LaunchArgs::gemm_2d(
@@ -7840,17 +8818,80 @@ impl Transformer4BitEngine {
                                 cur_t as u32,
                             ),
                         )?;
-                }
-                if let Some(p) = prof.as_deref_mut() {
-                    p.mark(ProfBucket::BwdDw)?;
+                    } else {
+                        self.gemm_f32_tn_accum
+                            .as_ref()
+                            .expect("gemm_f32_tn_accum compiled when T > chunk_t")
+                            .launch(
+                                a,
+                                stream,
+                                &GemmF32LaunchArgs::gemm_2d(
+                                    logits_chunk,
+                                    x_chunk,
+                                    dw_lm_buf,
+                                    None,
+                                    v as u32,
+                                    d as u32,
+                                    cur_t as u32,
+                                ),
+                            )?;
+                    }
+                    if let Some(p) = prof.as_deref_mut() {
+                        p.mark(ProfBucket::BwdDw)?;
+                    }
                 }
             }
 
             chunk_start += cur_t;
         }
-        // Inline optimizer(w_lm) strictly AFTER all chunks finish using pre-update w_lm!
-        if !defer_tied_dw {
-            if let Some(opt) = inline_opt {
+
+        // Read back per-token logprobs & entropies BEFORE Phase_Layer overwrites `tmp.d_x`!
+        let (out_logprobs, out_entropies) = if let (Some(lp_s), Some(ent_s)) = (rl_lp_slice, rl_ent_slice) {
+            let mut lp_bytes = vec![0u8; t * 4];
+            let mut ent_bytes = vec![0u8; t * 4];
+            unsafe {
+                self.arena
+                    .arena()
+                    .copy_dtoh_async(&mut lp_bytes, lp_s, stream)?;
+                self.arena
+                    .arena()
+                    .copy_dtoh_async(&mut ent_bytes, ent_s, stream)?;
+            }
+            stream.synchronize()?;
+            let lps: Vec<f32> = lp_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            let ents: Vec<f32> = ent_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            (lps, ents)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        // Untiled Phase_LM grad consumption strictly AFTER all token chunks finish using pre-update w_lm!
+        if !defer_tied_dw && v_tile_opt.is_none() {
+            if use_host_accum {
+                let w_lm = self.w_lm;
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        w_lm.param_id,
+                        0,
+                        w_lm.numel,
+                        dw_lm_buf,
+                        self.tmp.d_x,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 let w_lm = self.w_lm;
                 let next_pid = Some(self.gamma_final.param_id);
                 self.step_param_q4(
@@ -7915,7 +8956,21 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::NormsSwiglu)?;
         }
         if !defer_tied_dw {
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                let gf = self.gamma_final;
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        gf.param_id,
+                        0,
+                        gf.numel,
+                        d_gamma_final_buf,
+                        self.tmp.d_branch,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 let gf = self.gamma_final;
                 let next_pid = Some(self.layers[self.cfg.n_layers - 1].w_down.param_id);
                 self.step_param_f32(ctx, gf, d_gamma_final_buf, opt, next_pid)?;
@@ -8031,7 +9086,20 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        lp.w_down.param_id,
+                        0,
+                        lp.w_down.numel,
+                        dw_down_buf,
+                        self.tmp.d_branch,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 self.step_param_q4(
                     ctx,
                     lp.w_down,
@@ -8106,7 +9174,21 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                // `d_gate_up` is now dead after `gemm_q4_nn`!
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        lp.w_gate_up.param_id,
+                        0,
+                        lp.w_gate_up.numel,
+                        dw_gate_up_buf,
+                        self.tmp.d_gate_up,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 self.step_param_q4(
                     ctx,
                     lp.w_gate_up,
@@ -8159,7 +9241,20 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        lp.gamma2.param_id,
+                        0,
+                        lp.gamma2.numel,
+                        dg2_buf,
+                        self.tmp.d_gate_up,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 self.step_param_f32(ctx, lp.gamma2, dg2_buf, opt, Some(lp.w_o.param_id))?;
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::Optimizer)?;
@@ -8201,7 +9296,20 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        lp.w_o.param_id,
+                        0,
+                        lp.w_o.numel,
+                        dw_o_buf,
+                        self.tmp.d_gate_up,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 self.step_param_q4(
                     ctx,
                     lp.w_o,
@@ -8247,7 +9355,12 @@ impl Transformer4BitEngine {
                 rope_theta: self.cfg.rope_theta,
                 pos_offset: 0,
             };
-            self.flash_bwd.launch_with_strides(
+            let fa_bwd = if self.cfg.is_nope_layer(l) {
+                self.flash_bwd_nope.as_ref().unwrap_or(&self.flash_bwd)
+            } else {
+                &self.flash_bwd
+            };
+            fa_bwd.launch_with_strides(
                 self.arena.arena(),
                 stream,
                 &bwd_args,
@@ -8326,7 +9439,20 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::BwdDx)?;
             }
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        lp.w_qkv.param_id,
+                        0,
+                        lp.w_qkv.numel,
+                        dw_qkv_buf,
+                        self.tmp.d_gate_up,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 self.step_param_q4(
                     ctx,
                     lp.w_qkv,
@@ -8379,7 +9505,20 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        lp.gamma1.param_id,
+                        0,
+                        lp.gamma1.numel,
+                        dg1_buf,
+                        self.tmp.d_gate_up,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 let next_pid = if l > 0 {
                     Some(self.layers[l - 1].w_down.param_id)
                 } else if defer_tied_dw {
@@ -8396,16 +9535,8 @@ impl Transformer4BitEngine {
 
         // ---- Phase_Emb (Phase_Layer is now dead) ----
         if defer_tied_dw {
-            self.arena.arena().memset_zero_async(dw_lm_buf, stream)?;
-            self.emb_bwd.launch(
-                self.arena.arena(),
-                stream,
-                self.tmp.d_x,
-                tok_slice,
-                dw_lm_buf,
-                t_u32,
-                d_u32,
-            )?;
+            // Single-step tied streaming mode: recompute final RMSNorm + LM-head d_logits once,
+            // combine with emb_bwd, and step w_lm cleanly.
             if let Some(ref k) = self.rmsnorm_fwd_f16 {
                 k.launch(
                     self.arena.arena(),
@@ -8446,76 +9577,310 @@ impl Transformer4BitEngine {
                 .tmp
                 .loss_dummy
                 .expect("loss_dummy allocated for tied streaming");
-            let mut cs = 0usize;
-            while cs < t {
-                let cur_t = (t - cs).min(chunk_t);
-                let x_chunk = self.tmp.x_norm.subslice(cs * d * 4, cur_t * d * 4)?;
-                let tgt_chunk = tgt_slice.subslice(cs * 4, cur_t * 4)?;
-                let logits_chunk = self.tmp.logits.subslice(0, cur_t * v * 4)?;
+            // Re-upload weighted token weights into dead `tmp.d_branch` if weighted mode is active.
+            let phase_emb_rl = if let Some(weights) = weighted_weights {
+                let w_s = self.tmp.d_branch.subslice(0, t * 4)?;
+                let lp_s = self.tmp.d_branch.subslice(rl_stride, t * 4)?;
+                let ent_s = self.tmp.d_branch.subslice(2 * rl_stride, t * 4)?;
+                unsafe {
+                    self.arena
+                        .arena()
+                        .copy_htod_async(w_s, f32_as_bytes(weights), stream)?;
+                }
+                Some((w_s, lp_s, ent_s))
+            } else {
+                None
+            };
+
+            if let Some(v_tile) = v_tile_opt {
+                // Validated `t <= chunk_t`: compute full `[T, V]` d_logits ONCE before updating tiles!
+                let logits_full = self.tmp.logits.subslice(0, t * v * 4)?;
                 let a = self.arena.arena();
                 self.gemm_q4_nt.launch(
                     a,
                     stream,
                     &GemmQ4LaunchArgs::gemm_2d(
-                        x_chunk,
+                        self.tmp.x_norm,
                         self.w_lm.w,
-                        logits_chunk,
+                        logits_full,
                         None,
-                        cur_t as u32,
+                        t_u32,
                         v as u32,
-                        d as u32,
+                        d_u32,
                     ),
                 )?;
-                self.sparse_ce.launch(
-                    a,
-                    stream,
-                    logits_chunk,
-                    tgt_chunk,
-                    loss_dummy,
-                    cur_t as u32,
-                    v as u32,
-                    inv_total,
-                )?;
+                if let Some((w_s, lp_s, ent_s)) = phase_emb_rl {
+                    self.sparse_weighted_ce
+                        .as_ref()
+                        .expect("sparse_weighted_ce compiled")
+                        .launch(
+                            a,
+                            stream,
+                            logits_full,
+                            tgt_slice,
+                            w_s,
+                            lp_s,
+                            ent_s,
+                            loss_dummy,
+                            t_u32,
+                            v as u32,
+                            true,
+                        )?;
+                } else {
+                    self.sparse_ce.launch(
+                        a,
+                        stream,
+                        logits_full,
+                        tgt_slice,
+                        loss_dummy,
+                        t_u32,
+                        v as u32,
+                        inv_total,
+                    )?;
+                }
                 if let Some(p) = prof.as_deref_mut() {
                     p.mark(ProfBucket::LmHeadCe)?;
                 }
-                self.gemm_f32_tn_accum
-                    .as_ref()
-                    .expect("gemm_f32_tn_accum compiled for tied streaming")
-                    .launch(
+
+                let copy_k = self
+                    .strided_copy_2d
+                    .clone()
+                    .expect("strided_copy_2d compiled for lm_head_vocab_tile");
+                let d_logits_tile_full = self
+                    .tmp
+                    .d_logits_tile
+                    .expect("d_logits_tile allocated for lm_head_vocab_tile");
+                let w_lm = self.w_lm;
+                let mut v_start = 0usize;
+                while v_start < v {
+                    let cur_v = (v - v_start).min(v_tile);
+                    let tile_dw = dw_lm_buf.subslice(0, cur_v * d * 4)?;
+                    let tile_logits = d_logits_tile_full.subslice(0, t * cur_v * 4)?;
+                    let a = self.arena.arena();
+                    a.memset_zero_async(tile_dw, stream)?;
+                    self.emb_bwd.launch_vocab_range(
                         a,
                         stream,
-                        &GemmF32LaunchArgs::gemm_2d(
-                            logits_chunk,
-                            x_chunk,
-                            dw_lm_buf,
-                            None,
-                            v as u32,
-                            d as u32,
-                            cur_t as u32,
-                        ),
+                        self.tmp.d_x,
+                        tok_slice,
+                        tile_dw,
+                        t_u32,
+                        d_u32,
+                        v_start as u32,
+                        cur_v as u32,
                     )?;
-                if let Some(p) = prof.as_deref_mut() {
-                    p.mark(ProfBucket::BwdDw)?;
+                    copy_k.launch(
+                        a,
+                        stream,
+                        logits_full,
+                        tile_logits,
+                        t_u32,
+                        v as u32,
+                        cur_v as u32,
+                        v_start as u32,
+                    )?;
+                    self.gemm_f32_tn_accum
+                        .as_ref()
+                        .expect("gemm_f32_tn_accum compiled for tied streaming")
+                        .launch(
+                            a,
+                            stream,
+                            &GemmF32LaunchArgs::gemm_2d(
+                                tile_logits,
+                                self.tmp.x_norm,
+                                tile_dw,
+                                None,
+                                cur_v as u32,
+                                d_u32,
+                                t_u32,
+                            ),
+                        )?;
+                    if let Some(opt) = inline_opt {
+                        self.step_param_q4_tile(
+                            ctx,
+                            w_lm,
+                            tile_dw,
+                            v_start * d,
+                            cur_v * d,
+                            opt,
+                            (4 * self.cfg.n_layers + 1) as u32,
+                        )?;
+                    }
+                    v_start += cur_v;
                 }
-                cs += cur_t;
-            }
-            if let Some(opt) = inline_opt {
-                let w_lm = self.w_lm;
-                self.step_param_q4(
-                    ctx,
-                    w_lm,
-                    dw_lm_buf,
-                    opt,
-                    (4 * self.cfg.n_layers + 1) as u32,
-                    None,
-                )?;
                 if let Some(p) = prof {
                     p.mark(ProfBucket::Optimizer)?;
                 }
+            } else {
+                self.arena.arena().memset_zero_async(dw_lm_buf, stream)?;
+                self.emb_bwd.launch(
+                    self.arena.arena(),
+                    stream,
+                    self.tmp.d_x,
+                    tok_slice,
+                    dw_lm_buf,
+                    t_u32,
+                    d_u32,
+                )?;
+                let mut cs = 0usize;
+                while cs < t {
+                    let cur_t = (t - cs).min(chunk_t);
+                    let x_chunk = self.tmp.x_norm.subslice(cs * d * 4, cur_t * d * 4)?;
+                    let tgt_chunk = tgt_slice.subslice(cs * 4, cur_t * 4)?;
+                    let logits_chunk = self.tmp.logits.subslice(0, cur_t * v * 4)?;
+                    let a = self.arena.arena();
+                    self.gemm_q4_nt.launch(
+                        a,
+                        stream,
+                        &GemmQ4LaunchArgs::gemm_2d(
+                            x_chunk,
+                            self.w_lm.w,
+                            logits_chunk,
+                            None,
+                            cur_t as u32,
+                            v as u32,
+                            d as u32,
+                        ),
+                    )?;
+                    if let Some((w_s, lp_s, ent_s)) = phase_emb_rl {
+                        let w_chunk = w_s.subslice(cs * 4, cur_t * 4)?;
+                        let lp_chunk = lp_s.subslice(cs * 4, cur_t * 4)?;
+                        let ent_chunk = ent_s.subslice(cs * 4, cur_t * 4)?;
+                        self.sparse_weighted_ce
+                            .as_ref()
+                            .expect("sparse_weighted_ce compiled")
+                            .launch(
+                                a,
+                                stream,
+                                logits_chunk,
+                                tgt_chunk,
+                                w_chunk,
+                                lp_chunk,
+                                ent_chunk,
+                                loss_dummy,
+                                cur_t as u32,
+                                v as u32,
+                                true,
+                            )?;
+                    } else {
+                        self.sparse_ce.launch(
+                            a,
+                            stream,
+                            logits_chunk,
+                            tgt_chunk,
+                            loss_dummy,
+                            cur_t as u32,
+                            v as u32,
+                            inv_total,
+                        )?;
+                    }
+                    if let Some(p) = prof.as_deref_mut() {
+                        p.mark(ProfBucket::LmHeadCe)?;
+                    }
+                    self.gemm_f32_tn_accum
+                        .as_ref()
+                        .expect("gemm_f32_tn_accum compiled for tied streaming")
+                        .launch(
+                            a,
+                            stream,
+                            &GemmF32LaunchArgs::gemm_2d(
+                                logits_chunk,
+                                x_chunk,
+                                dw_lm_buf,
+                                None,
+                                v as u32,
+                                d_u32,
+                                cur_t as u32,
+                            ),
+                        )?;
+                    if let Some(p) = prof.as_deref_mut() {
+                        p.mark(ProfBucket::BwdDw)?;
+                    }
+                    cs += cur_t;
+                }
+                if let Some(opt) = inline_opt {
+                    let w_lm = self.w_lm;
+                    self.step_param_q4(
+                        ctx,
+                        w_lm,
+                        dw_lm_buf,
+                        opt,
+                        (4 * self.cfg.n_layers + 1) as u32,
+                        None,
+                    )?;
+                    if let Some(p) = prof {
+                        p.mark(ProfBucket::Optimizer)?;
+                    }
+                }
+            }
+        } else if let Some(v_tile) = v_tile_opt {
+            // Tiled Phase_Emb (either HostAccum tied/untied, or InlineOpt untied).
+            let g_emb_base = if self.cfg.tie_embeddings {
+                dw_lm_buf
+            } else {
+                self.tmp
+                    .g_emb
+                    .unwrap_or_else(|| self.w_emb.grad.expect("R1 w_emb grad"))
+            };
+            let w_emb = self.w_emb;
+            let mut v_start = 0usize;
+            while v_start < v {
+                let cur_v = (v - v_start).min(v_tile);
+                let tile_g = g_emb_base.subslice(0, cur_v * d * 4)?;
+                self.arena.arena().memset_zero_async(tile_g, stream)?;
+                self.emb_bwd.launch_vocab_range(
+                    self.arena.arena(),
+                    stream,
+                    self.tmp.d_x,
+                    tok_slice,
+                    tile_g,
+                    t_u32,
+                    d_u32,
+                    v_start as u32,
+                    cur_v as u32,
+                )?;
+                if use_host_accum {
+                    self.host_grad_accum
+                        .as_mut()
+                        .expect("host_grad_accum")
+                        .accumulate_gpu_f32_slice(
+                            self.arena.arena(),
+                            stream,
+                            w_emb.param_id,
+                            v_start * d,
+                            cur_v * d,
+                            tile_g,
+                            self.tmp.d_branch,
+                        )?;
+                } else if let Some(opt) = inline_opt {
+                    self.step_param_q4_tile(
+                        ctx,
+                        w_emb,
+                        tile_g,
+                        v_start * d,
+                        cur_v * d,
+                        opt,
+                        0,
+                    )?;
+                }
+                v_start += cur_v;
+            }
+            if let Some(p) = prof {
+                p.mark(ProfBucket::Optimizer)?;
             }
         } else {
-            let g_emb_buf = if let Some(ge) = self.tmp.g_emb {
+            let g_emb_buf = if use_host_accum {
+                let buf = if self.cfg.tie_embeddings {
+                    dw_lm_buf
+                } else {
+                    self.tmp
+                        .g_emb
+                        .unwrap_or_else(|| self.w_emb.grad.expect("R1 w_emb grad"))
+                };
+                // Always zero before emb_bwd so dW_lm (already streamed in Phase_LM) is not double-counted.
+                self.arena.arena().memset_zero_async(buf, stream)?;
+                buf
+            } else if let Some(ge) = self.tmp.g_emb {
                 self.arena.arena().memset_zero_async(ge, stream)?;
                 ge
             } else {
@@ -8533,7 +9898,21 @@ impl Transformer4BitEngine {
             if let Some(p) = prof.as_deref_mut() {
                 p.mark(ProfBucket::NormsSwiglu)?;
             }
-            if let Some(opt) = inline_opt {
+            if use_host_accum {
+                let w_emb = self.w_emb;
+                self.host_grad_accum
+                    .as_mut()
+                    .expect("host_grad_accum")
+                    .accumulate_gpu_f32_slice(
+                        self.arena.arena(),
+                        stream,
+                        w_emb.param_id,
+                        0,
+                        w_emb.numel,
+                        g_emb_buf,
+                        self.tmp.d_branch,
+                    )?;
+            } else if let Some(opt) = inline_opt {
                 let w_emb = self.w_emb;
                 if self.cfg.q4_embeddings {
                     self.step_param_q4(ctx, w_emb, g_emb_buf, opt, 0, None)?;
@@ -8546,7 +9925,7 @@ impl Transformer4BitEngine {
             }
         }
 
-        Ok(())
+        Ok((out_logprobs, out_entropies))
     }
 
     fn optimizer_step_async(&mut self, ctx: &DeviceContext, opt: AdamWParams) -> Result<()> {
@@ -8700,6 +10079,1423 @@ impl Transformer4BitEngine {
         let loss = f32::from_le_bytes(loss_bytes);
         prof.finish(loss)
     }
+
+    /// Executes one complete training step with masked targets (`IGNORE_TARGET_ID`) and arbitrary
+    /// per-token loss/policy-gradient weights `token_weights[t]` (supporting Masked SFT, Dr. GRPO,
+    /// DAPO, CISPO, and SimPO).
+    pub fn train_step_weighted(
+        &mut self,
+        ctx: &DeviceContext,
+        token_ids: &[u32],
+        target_ids: &[u32],
+        token_weights: &[f32],
+        opt: AdamWParams,
+    ) -> Result<WeightedStepResult> {
+        let valid_tokens = self.validate_tokens_masked(token_ids, target_ids)?;
+        if token_weights.len() != self.cfg.num_tokens() {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "expected {} token_weights, got {}",
+                self.cfg.num_tokens(),
+                token_weights.len()
+            )));
+        }
+        if let Some(&bad) = token_weights.iter().find(|&&w| !w.is_finite()) {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "token_weights contains non-finite value {bad}"
+            )));
+        }
+        opt.validate()?;
+
+        let (logprobs, entropies) = if self.cfg.streaming_optimizer {
+            self.forward_backward_internal(
+                ctx,
+                token_ids,
+                target_ids,
+                Some(token_weights),
+                GradSink::InlineOpt(opt),
+                None,
+            )?
+        } else {
+            let res = self.forward_backward_internal(
+                ctx,
+                token_ids,
+                target_ids,
+                Some(token_weights),
+                GradSink::None,
+                None,
+            )?;
+            self.optimizer_step_async(ctx, opt)?;
+            res
+        };
+
+        let stream = ctx.compute_stream();
+        let mut loss_bytes = [0u8; 4];
+        unsafe {
+            self.arena
+                .arena()
+                .copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
+        }
+        stream.synchronize()?;
+        self.flush_offload_writebacks()?;
+        Ok(WeightedStepResult {
+            loss: f32::from_le_bytes(loss_bytes),
+            logprobs,
+            entropies,
+            valid_tokens,
+        })
+    }
+
+    /// Runs forward + backward for one microbatch and accumulates all parameter gradients into
+    /// the host-resident [`HostFp16GradAccum`] without mutating weights or optimizer states.
+    ///
+    /// - Targets equal to [`IGNORE_TARGET_ID`] (`u32::MAX`) are masked (`d_logits = 0`).
+    /// - When `token_weights` is `None`, uniform weights `1.0 / valid_tokens` are applied to all
+    ///   non-ignored targets (exact masked SFT / CPT mean cross-entropy).
+    /// - When `token_weights` is `Some(w)`, exact per-token weights `w[t]` are applied (for
+    ///   Dr. GRPO / DAPO / CISPO / RLVR policy gradients).
+    pub fn accumulate_microbatch(
+        &mut self,
+        ctx: &DeviceContext,
+        token_ids: &[u32],
+        target_ids: &[u32],
+        token_weights: Option<&[f32]>,
+    ) -> Result<WeightedStepResult> {
+        if self.host_grad_accum.is_none() {
+            return Err(CodegenError::InvalidLaunch(
+                "host gradient accumulator not initialized; call init_host_grad_accum() first"
+                    .into(),
+            ));
+        }
+        let valid_tokens = self.validate_tokens_masked(token_ids, target_ids)?;
+        let owned_weights: Vec<f32>;
+        let weights_slice: &[f32] = match token_weights {
+            Some(w) => {
+                if w.len() != self.cfg.num_tokens() {
+                    return Err(CodegenError::InvalidLaunch(format!(
+                        "expected {} token_weights, got {}",
+                        self.cfg.num_tokens(),
+                        w.len()
+                    )));
+                }
+                if let Some(&bad) = w.iter().find(|&&x| !x.is_finite()) {
+                    return Err(CodegenError::InvalidLaunch(format!(
+                        "token_weights contains non-finite value {bad}"
+                    )));
+                }
+                w
+            }
+            None => {
+                let inv_valid = if valid_tokens > 0 {
+                    1.0f32 / (valid_tokens as f32)
+                } else {
+                    0.0f32
+                };
+                owned_weights = vec![inv_valid; self.cfg.num_tokens()];
+                &owned_weights
+            }
+        };
+
+        let (logprobs, entropies) = self.forward_backward_internal(
+            ctx,
+            token_ids,
+            target_ids,
+            Some(weights_slice),
+            GradSink::HostAccum,
+            None,
+        )?;
+
+        let stream = ctx.compute_stream();
+        let mut loss_bytes = [0u8; 4];
+        unsafe {
+            self.arena
+                .arena()
+                .copy_dtoh_async(&mut loss_bytes, self.tmp.loss_scalar, stream)?;
+        }
+        stream.synchronize()?;
+        if let Some(ref mut accum) = self.host_grad_accum {
+            accum.increment_microbatches();
+        }
+        Ok(WeightedStepResult {
+            loss: f32::from_le_bytes(loss_bytes),
+            logprobs,
+            entropies,
+            valid_tokens,
+        })
+    }
+
+    /// Computes exact FP64 global L2 gradient norm across all accumulated host FP16 gradients,
+    /// applies optional global norm clipping (`max_grad_norm`), streams scaled gradients H2D,
+    /// steps all parameters with `opt`, and zeroes the host gradient accumulator.
+    pub fn apply_accumulated_grads(
+        &mut self,
+        ctx: &DeviceContext,
+        opt: AdamWParams,
+        grad_scale: f32,
+        max_grad_norm: Option<f32>,
+    ) -> Result<ApplyGradsResult> {
+        opt.validate()?;
+        if !grad_scale.is_finite() {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "grad_scale must be finite, got {grad_scale}"
+            )));
+        }
+        if let Some(max_norm) = max_grad_norm {
+            if !max_norm.is_finite() || max_norm <= 0.0 {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "max_grad_norm must be finite and > 0, got {max_norm}"
+                )));
+            }
+        }
+        let mut accum = self.host_grad_accum.take().ok_or_else(|| {
+            CodegenError::InvalidLaunch(
+                "host gradient accumulator not initialized; call init_host_grad_accum() first"
+                    .into(),
+            )
+        })?;
+
+        let res = (|| -> Result<ApplyGradsResult> {
+            let raw_grad_norm = accum.global_l2_norm();
+            let microbatches = accum.microbatch_count();
+            let scaled_grad_norm = raw_grad_norm * (grad_scale.abs() as f64);
+            let (clip_factor, clipped) = match max_grad_norm {
+                Some(max_norm) if scaled_grad_norm > (max_norm as f64) => {
+                    ((max_norm as f64) / scaled_grad_norm, true)
+                }
+                _ => (1.0f64, false),
+            };
+            let effective_scale = (grad_scale as f64 * clip_factor) as f32;
+
+            let stream = ctx.compute_stream();
+            let f16_scratch = self.tmp.d_branch;
+            let n_layers = self.cfg.n_layers;
+            let d = self.cfg.d_model;
+            let v = self.cfg.vocab_size;
+            let v_tile_opt = self.cfg.effective_lm_head_vocab_tile();
+
+            let first_pid = if !self.cfg.tie_embeddings {
+                self.w_emb.param_id
+            } else {
+                self.layers[0].gamma1.param_id
+            };
+            self.prefetch_param_if_offloaded(ctx, first_pid)?;
+
+            // 1. Untied w_emb
+            if !self.cfg.tie_embeddings {
+                let w_emb = self.w_emb;
+                let next_pid = Some(self.layers[0].gamma1.param_id);
+                if let Some(v_tile) = v_tile_opt {
+                    let dst_base = self
+                        .tmp
+                        .g_emb
+                        .unwrap_or_else(|| w_emb.grad.expect("R1 w_emb grad"));
+                    let mut v_start = 0usize;
+                    while v_start < v {
+                        let cur_v = (v - v_start).min(v_tile);
+                        let dst_tile = dst_base.subslice(0, cur_v * d * 4)?;
+                        accum.upload_scaled_to_gpu_f32(
+                            self.arena.arena(),
+                            stream,
+                            w_emb.param_id,
+                            v_start * d,
+                            cur_v * d,
+                            effective_scale,
+                            dst_tile,
+                            f16_scratch,
+                        )?;
+                        self.step_param_q4_tile(
+                            ctx,
+                            w_emb,
+                            dst_tile,
+                            v_start * d,
+                            cur_v * d,
+                            opt,
+                            0,
+                        )?;
+                        v_start += cur_v;
+                    }
+                } else {
+                    let dst = self
+                        .tmp
+                        .g_emb
+                        .unwrap_or_else(|| w_emb.grad.expect("R1 w_emb grad"));
+                    accum.upload_scaled_to_gpu_f32(
+                        self.arena.arena(),
+                        stream,
+                        w_emb.param_id,
+                        0,
+                        w_emb.numel,
+                        effective_scale,
+                        dst,
+                        f16_scratch,
+                    )?;
+                    if self.cfg.q4_embeddings {
+                        self.step_param_q4(ctx, w_emb, dst, opt, 0, next_pid)?;
+                    } else {
+                        self.step_param_f32(ctx, w_emb, dst, opt, next_pid)?;
+                    }
+                }
+            }
+
+            // 2. Layers 0..n_layers
+            let dw_scratch_opt = self.tmp.dw_scratch;
+            let dg_scratch_opt = self.tmp.dgamma_scratch;
+            for l in 0..n_layers {
+                let lp = self.layers[l];
+                let next_after_layer = if l + 1 < n_layers {
+                    Some(self.layers[l + 1].gamma1.param_id)
+                } else {
+                    Some(self.gamma_final.param_id)
+                };
+
+                // gamma1
+                let dg1 = dg_scratch_opt.unwrap_or_else(|| lp.gamma1.grad.expect("R1 gamma1 grad"));
+                accum.upload_scaled_to_gpu_f32(
+                    self.arena.arena(),
+                    stream,
+                    lp.gamma1.param_id,
+                    0,
+                    lp.gamma1.numel,
+                    effective_scale,
+                    dg1,
+                    f16_scratch,
+                )?;
+                self.step_param_f32(ctx, lp.gamma1, dg1, opt, Some(lp.w_qkv.param_id))?;
+
+                // w_qkv
+                let dw_qkv = match dw_scratch_opt {
+                    Some(s) => s.subslice(0, lp.w_qkv.numel * 4)?,
+                    None => lp.w_qkv.grad.expect("R1 w_qkv grad"),
+                };
+                accum.upload_scaled_to_gpu_f32(
+                    self.arena.arena(),
+                    stream,
+                    lp.w_qkv.param_id,
+                    0,
+                    lp.w_qkv.numel,
+                    effective_scale,
+                    dw_qkv,
+                    f16_scratch,
+                )?;
+                self.step_param_q4(
+                    ctx,
+                    lp.w_qkv,
+                    dw_qkv,
+                    opt,
+                    (4 * l + 1) as u32,
+                    Some(lp.w_o.param_id),
+                )?;
+
+                // w_o
+                let dw_o = match dw_scratch_opt {
+                    Some(s) => s.subslice(0, lp.w_o.numel * 4)?,
+                    None => lp.w_o.grad.expect("R1 w_o grad"),
+                };
+                accum.upload_scaled_to_gpu_f32(
+                    self.arena.arena(),
+                    stream,
+                    lp.w_o.param_id,
+                    0,
+                    lp.w_o.numel,
+                    effective_scale,
+                    dw_o,
+                    f16_scratch,
+                )?;
+                self.step_param_q4(
+                    ctx,
+                    lp.w_o,
+                    dw_o,
+                    opt,
+                    (4 * l + 2) as u32,
+                    Some(lp.gamma2.param_id),
+                )?;
+
+                // gamma2
+                let dg2 = dg_scratch_opt.unwrap_or_else(|| lp.gamma2.grad.expect("R1 gamma2 grad"));
+                accum.upload_scaled_to_gpu_f32(
+                    self.arena.arena(),
+                    stream,
+                    lp.gamma2.param_id,
+                    0,
+                    lp.gamma2.numel,
+                    effective_scale,
+                    dg2,
+                    f16_scratch,
+                )?;
+                self.step_param_f32(ctx, lp.gamma2, dg2, opt, Some(lp.w_gate_up.param_id))?;
+
+                // w_gate_up
+                let dw_gu = match dw_scratch_opt {
+                    Some(s) => s.subslice(0, lp.w_gate_up.numel * 4)?,
+                    None => lp.w_gate_up.grad.expect("R1 w_gate_up grad"),
+                };
+                accum.upload_scaled_to_gpu_f32(
+                    self.arena.arena(),
+                    stream,
+                    lp.w_gate_up.param_id,
+                    0,
+                    lp.w_gate_up.numel,
+                    effective_scale,
+                    dw_gu,
+                    f16_scratch,
+                )?;
+                self.step_param_q4(
+                    ctx,
+                    lp.w_gate_up,
+                    dw_gu,
+                    opt,
+                    (4 * l + 3) as u32,
+                    Some(lp.w_down.param_id),
+                )?;
+
+                // w_down
+                let dw_dn = match dw_scratch_opt {
+                    Some(s) => s.subslice(0, lp.w_down.numel * 4)?,
+                    None => lp.w_down.grad.expect("R1 w_down grad"),
+                };
+                accum.upload_scaled_to_gpu_f32(
+                    self.arena.arena(),
+                    stream,
+                    lp.w_down.param_id,
+                    0,
+                    lp.w_down.numel,
+                    effective_scale,
+                    dw_dn,
+                    f16_scratch,
+                )?;
+                self.step_param_q4(
+                    ctx,
+                    lp.w_down,
+                    dw_dn,
+                    opt,
+                    (4 * l + 4) as u32,
+                    next_after_layer,
+                )?;
+            }
+
+            // 3. gamma_final
+            let gf = self.gamma_final;
+            let w_lm = self.w_lm;
+            let dgf = dg_scratch_opt.unwrap_or_else(|| gf.grad.expect("R1 gamma_final grad"));
+            accum.upload_scaled_to_gpu_f32(
+                self.arena.arena(),
+                stream,
+                gf.param_id,
+                0,
+                gf.numel,
+                effective_scale,
+                dgf,
+                f16_scratch,
+            )?;
+            self.step_param_f32(ctx, gf, dgf, opt, Some(w_lm.param_id))?;
+
+            // 4. w_lm (full or row-tiled)
+            if let Some(v_tile) = v_tile_opt {
+                let dst_base = self
+                    .tmp
+                    .dw_lm
+                    .unwrap_or_else(|| w_lm.grad.expect("R1 w_lm grad"));
+                let mut v_start = 0usize;
+                while v_start < v {
+                    let cur_v = (v - v_start).min(v_tile);
+                    let dst_tile = dst_base.subslice(0, cur_v * d * 4)?;
+                    accum.upload_scaled_to_gpu_f32(
+                        self.arena.arena(),
+                        stream,
+                        w_lm.param_id,
+                        v_start * d,
+                        cur_v * d,
+                        effective_scale,
+                        dst_tile,
+                        f16_scratch,
+                    )?;
+                    self.step_param_q4_tile(
+                        ctx,
+                        w_lm,
+                        dst_tile,
+                        v_start * d,
+                        cur_v * d,
+                        opt,
+                        (4 * n_layers + 1) as u32,
+                    )?;
+                    v_start += cur_v;
+                }
+            } else {
+                let dst = self
+                    .tmp
+                    .dw_lm
+                    .unwrap_or_else(|| w_lm.grad.expect("R1 w_lm grad"));
+                accum.upload_scaled_to_gpu_f32(
+                    self.arena.arena(),
+                    stream,
+                    w_lm.param_id,
+                    0,
+                    w_lm.numel,
+                    effective_scale,
+                    dst,
+                    f16_scratch,
+                )?;
+                self.step_param_q4(
+                    ctx,
+                    w_lm,
+                    dst,
+                    opt,
+                    (4 * n_layers + 1) as u32,
+                    None,
+                )?;
+            }
+
+            stream.synchronize()?;
+            self.flush_offload_writebacks()?;
+            accum.zero_grads();
+
+            Ok(ApplyGradsResult {
+                raw_grad_norm,
+                scaled_grad_norm,
+                effective_scale,
+                clipped,
+                microbatches,
+            })
+        })();
+
+        self.host_grad_accum = Some(accum);
+        res
+    }
+
+    /// Runs live on-policy batched autoregressive generation directly against this engine's
+    /// in-VRAM Q4 weights using an ephemeral FP16 KV-cache arena (freed immediately on return).
+    ///
+    /// - Supports arbitrary `prompts.len() <= cfg.num_tokens()` (e.g., `G = 4..16` parallel
+    ///   rollouts even when the training engine was initialized with `batch_size = 1`).
+    /// - Supports prompts of varying lengths and lengths exceeding `cfg.seq_len` (prefilling
+    ///   `[0..min(P, seq_len))` via FlashAttention-2 and any overflow tokens via KV-cache decode).
+    /// - Returns generated token IDs alongside exact raw-logit (`T = 1.0`) per-token log-probs.
+    pub fn generate_batch(
+        &mut self,
+        ctx: &DeviceContext,
+        prompts: &[&[u32]],
+        gen_cfg: &GenerateConfig,
+    ) -> Result<GenerateBatchResult> {
+        let b_gen = prompts.len();
+        if b_gen == 0 {
+            return Ok(GenerateBatchResult {
+                sequences: Vec::new(),
+                token_logprobs: Vec::new(),
+                stopped_by_eos: Vec::new(),
+                kv_cache_bytes: 0,
+            });
+        }
+        let t_cap = self.cfg.num_tokens();
+        if b_gen > t_cap {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "generate_batch prompts.len() ({b_gen}) exceeds engine num_tokens capacity ({t_cap})"
+            )));
+        }
+        let v = self.cfg.vocab_size;
+        let mut max_prompt_len = 0usize;
+        for (idx, p) in prompts.iter().enumerate() {
+            if p.is_empty() {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "generate_batch prompt[{idx}] must be non-empty"
+                )));
+            }
+            if let Some(&bad) = p.iter().find(|&&id| (id as usize) >= v) {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "generate_batch prompt[{idx}] contains token_id {bad} >= vocab_size {v}"
+                )));
+            }
+            max_prompt_len = max_prompt_len.max(p.len());
+        }
+        if gen_cfg.max_new_tokens == 0 {
+            return Ok(GenerateBatchResult {
+                sequences: vec![Vec::new(); b_gen],
+                token_logprobs: vec![Vec::new(); b_gen],
+                stopped_by_eos: vec![false; b_gen],
+                kv_cache_bytes: 0,
+            });
+        }
+        if !gen_cfg.temperature.is_finite() || gen_cfg.temperature < 0.0 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "generate_batch temperature must be finite and >= 0, got {}",
+                gen_cfg.temperature
+            )));
+        }
+        if !gen_cfg.top_p.is_finite() || gen_cfg.top_p <= 0.0 || gen_cfg.top_p > 1.0 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "generate_batch top_p must be in (0.0, 1.0], got {}",
+                gen_cfg.top_p
+            )));
+        }
+        if !gen_cfg.repetition_penalty.is_finite() || gen_cfg.repetition_penalty <= 0.0 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "generate_batch repetition_penalty must be finite and > 0, got {}",
+                gen_cfg.repetition_penalty
+            )));
+        }
+
+        let needed_seq = max_prompt_len
+            .checked_add(gen_cfg.max_new_tokens)
+            .ok_or_else(|| CodegenError::InvalidLaunch("generate_batch max_kv_len overflow".into()))?;
+        let max_kv_len = if gen_cfg.max_kv_len == 0 {
+            needed_seq
+        } else {
+            if gen_cfg.max_kv_len < needed_seq {
+                return Err(CodegenError::InvalidLaunch(format!(
+                    "generate_batch max_kv_len ({}) < max_prompt_len ({max_prompt_len}) + max_new_tokens ({})",
+                    gen_cfg.max_kv_len, gen_cfg.max_new_tokens
+                )));
+            }
+            gen_cfg.max_kv_len
+        };
+
+        self.ensure_decode_kernels(ctx)?;
+
+        let n_layers = self.cfg.n_layers;
+        let d = self.cfg.d_model;
+        let d_qkv = self.cfg.d_qkv();
+        let f = self.cfg.d_ffn;
+        let two_f = 2 * f;
+        let n_heads = self.cfg.n_heads;
+        let n_kv_heads = self.cfg.n_kv_heads;
+        let head_dim = self.cfg.head_dim;
+
+        // Allocate ephemeral FP16 KV-cache arena (dropped automatically when generate_batch returns).
+        let per_seq_kv_bytes = max_kv_len
+            .checked_mul(n_kv_heads)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(|x| x.checked_mul(2))
+            .ok_or_else(|| CodegenError::InvalidLaunch("KV cache per-seq byte overflow".into()))?;
+        let layer_kv_bytes = b_gen
+            .checked_mul(per_seq_kv_bytes)
+            .ok_or_else(|| CodegenError::InvalidLaunch("KV cache layer byte overflow".into()))?;
+        let aligned_layer_kv = align_up_256(layer_kv_bytes);
+        let total_kv_bytes = n_layers
+            .checked_mul(2)
+            .and_then(|x| x.checked_mul(aligned_layer_kv))
+            .ok_or_else(|| CodegenError::InvalidLaunch("KV cache total byte overflow".into()))?;
+        let _expected_min_kv = kv_cache_bytes(n_layers, b_gen, max_kv_len, n_kv_heads, head_dim);
+        debug_assert!(total_kv_bytes >= _expected_min_kv);
+
+        let mut kv_arena = VramArena::new(ctx, total_kv_bytes)?;
+        let mut k_caches = Vec::with_capacity(n_layers);
+        let mut v_caches = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            k_caches.push(kv_arena.alloc_aligned(layer_kv_bytes)?);
+            v_caches.push(kv_arena.alloc_aligned(layer_kv_bytes)?);
+        }
+
+        let stream = ctx.compute_stream();
+        let a = self.arena.arena();
+        let slot_idx = 0usize;
+        let tok_slice_full = self.arena.layout().slot_subslice(
+            slot_idx,
+            self.slot_offsets.token_ids.0,
+            self.slot_offsets.token_ids.1,
+        )?;
+        let pos_slice_full = self.arena.layout().slot_subslice(
+            slot_idx,
+            self.slot_offsets.target_ids.0,
+            self.slot_offsets.target_ids.1,
+        )?;
+        let kv_lens_slice_full = self.arena.layout().slot_subslice(
+            slot_idx,
+            self.slot_offsets.inv_rms_final.0,
+            self.slot_offsets.inv_rms_final.1,
+        )?;
+
+        let rope_kv = self.rope_kv_append.as_ref().expect("rope_kv_append compiled");
+        let dec_attn = self.decode_attn.as_ref().expect("decode_attn compiled");
+
+        let mut sequences: Vec<Vec<u32>> = (0..b_gen)
+            .map(|_| Vec::with_capacity(gen_cfg.max_new_tokens))
+            .collect();
+        let mut token_logprobs: Vec<Vec<f32>> = (0..b_gen)
+            .map(|_| Vec::with_capacity(gen_cfg.max_new_tokens))
+            .collect();
+        let mut stopped_by_eos = vec![false; b_gen];
+        let mut cur_pos: Vec<u32> = prompts.iter().map(|p| p.len() as u32).collect();
+        let mut rng = SplitMix64::new(gen_cfg.seed ^ 0xA076_1D64_78BD_642F);
+
+        let mut logits_host = vec![0.0f32; v];
+        let mut logits_bytes_one = vec![0u8; v * 4];
+
+        // ---- Phase 1: Prefill each prompt (FlashAttn for [0..p0), decode step for overflow) ----
+        for (b, prompt) in prompts.iter().enumerate() {
+            let p0 = prompt.len().min(self.cfg.seq_len);
+            let p0_u32 = p0 as u32;
+            let tok_s = tok_slice_full.subslice(0, p0 * 4)?;
+            unsafe {
+                a.copy_htod_async(tok_s, u32_as_bytes(&prompt[..p0]), stream)?;
+            }
+
+            let dx_p0 = self.tmp.d_x.subslice(0, p0 * d * 4)?;
+            let xn_p0 = self.tmp.x_norm.subslice(0, p0 * d * 4)?;
+            let db_p0 = self.tmp.d_branch.subslice(0, p0 * d * 4)?;
+            let dqkv_p0 = self.tmp.dqkv.subslice(0, p0 * d_qkv * 4)?;
+            let oproj_p0 = self.tmp.dqkv.subslice(0, p0 * d * 4)?;
+            let gu_p0 = self.tmp.d_gate_up.subslice(0, p0 * two_f * 4)?;
+            let swi_p0 = self.tmp.swiglu.subslice(0, p0 * f * 4)?;
+            let inv_tmp_p0 = self.tmp.d_vec.subslice(0, p0 * 4)?;
+            let lse_p0 = self.tmp.d_vec.subslice(0, n_heads * p0 * 4)?;
+
+            if let Some(ref k) = self.emb_fwd_q4 {
+                k.launch(a, stream, self.w_emb.w, tok_s, dx_p0, p0_u32, v as u32, d as u32)?;
+            } else {
+                self.emb_fwd
+                    .launch(a, stream, self.w_emb.w, tok_s, dx_p0, p0_u32, d as u32)?;
+            }
+            self.rmsnorm_fwd.launch(
+                a,
+                stream,
+                dx_p0,
+                self.layers[0].gamma1.w,
+                xn_p0,
+                inv_tmp_p0,
+                p0_u32,
+                d as u32,
+                self.cfg.rms_eps,
+            )?;
+
+            for l in 0..n_layers {
+                let lp = self.layers[l];
+                let apply_rope_u32 = u32::from(!self.cfg.is_nope_layer(l));
+                let seq_k = k_caches[l].subslice(b * per_seq_kv_bytes, per_seq_kv_bytes)?;
+                let seq_v = v_caches[l].subslice(b * per_seq_kv_bytes, per_seq_kv_bytes)?;
+
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        xn_p0,
+                        lp.w_qkv.w,
+                        dqkv_p0,
+                        None,
+                        p0_u32,
+                        d_qkv as u32,
+                        d as u32,
+                    ),
+                )?;
+
+                if p0 == 1 {
+                    let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
+                        dqkv_p0,
+                        xn_p0,
+                        seq_k,
+                        seq_v,
+                        1,
+                        1,
+                        0,
+                        max_kv_len as u32,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        head_dim as u32,
+                    );
+                    kv_args.rope_theta = self.cfg.rope_theta;
+                    kv_args.apply_rope = apply_rope_u32;
+                    rope_kv.launch_split_arenas(a, &kv_arena, stream, &kv_args)?;
+
+                    let da_args = DecodeAttnGqaF16KvLaunchArgs::new(
+                        xn_p0,
+                        seq_k,
+                        seq_v,
+                        db_p0,
+                        1,
+                        max_kv_len as u32,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        head_dim as u32,
+                        1,
+                    );
+                    dec_attn.launch_split_arenas(a, &kv_arena, stream, &da_args)?;
+                } else {
+                    let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
+                        dqkv_p0,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        head_dim as u32,
+                    )?;
+                    let mut fwd_args = FlashAttnFwdLaunchArgs::new(
+                        q_v,
+                        k_v,
+                        v_v,
+                        db_p0,
+                        lse_p0,
+                        1,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        p0_u32,
+                        head_dim as u32,
+                    );
+                    fwd_args.rope_theta = self.cfg.rope_theta;
+                    let fa_fwd = if self.cfg.is_nope_layer(l) {
+                        self.flash_fwd_nope.as_ref().unwrap_or(&self.flash_fwd)
+                    } else {
+                        &self.flash_fwd
+                    };
+                    fa_fwd.launch_with_strides(a, stream, &fwd_args, Some(qkv_strides))?;
+
+                    // Populate F16 KV cache for positions [0..p0) of sequence `b`.
+                    let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
+                        dqkv_p0,
+                        xn_p0,
+                        seq_k,
+                        seq_v,
+                        1,
+                        p0_u32,
+                        0,
+                        max_kv_len as u32,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        head_dim as u32,
+                    );
+                    kv_args.rope_theta = self.cfg.rope_theta;
+                    kv_args.apply_rope = apply_rope_u32;
+                    rope_kv.launch_split_arenas(a, &kv_arena, stream, &kv_args)?;
+                }
+
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        db_p0,
+                        lp.w_o.w,
+                        oproj_p0,
+                        None,
+                        p0_u32,
+                        d as u32,
+                        d as u32,
+                    ),
+                )?;
+                self.residual_rmsnorm_fwd.launch(
+                    a,
+                    stream,
+                    dx_p0,
+                    oproj_p0,
+                    lp.gamma2.w,
+                    db_p0,
+                    xn_p0,
+                    inv_tmp_p0,
+                    p0_u32,
+                    d as u32,
+                    self.cfg.rms_eps,
+                )?;
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        xn_p0,
+                        lp.w_gate_up.w,
+                        gu_p0,
+                        None,
+                        p0_u32,
+                        two_f as u32,
+                        d as u32,
+                    ),
+                )?;
+                self.swiglu_fwd
+                    .launch(a, stream, gu_p0, swi_p0, p0_u32, f as u32)?;
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        swi_p0,
+                        lp.w_down.w,
+                        oproj_p0,
+                        None,
+                        p0_u32,
+                        d as u32,
+                        f as u32,
+                    ),
+                )?;
+                let next_gamma = if l + 1 < n_layers {
+                    self.layers[l + 1].gamma1.w
+                } else {
+                    self.gamma_final.w
+                };
+                self.residual_rmsnorm_fwd.launch(
+                    a,
+                    stream,
+                    db_p0,
+                    oproj_p0,
+                    next_gamma,
+                    dx_p0,
+                    xn_p0,
+                    inv_tmp_p0,
+                    p0_u32,
+                    d as u32,
+                    self.cfg.rms_eps,
+                )?;
+            }
+
+            // Overflow prefill tokens [p0..prompt.len()) via single-token decode steps.
+            let last_hidden = if prompt.len() > p0 {
+                let tok_1 = tok_slice_full.subslice(0, 4)?;
+                let dx_1 = self.tmp.d_x.subslice(0, d * 4)?;
+                let xn_1 = self.tmp.x_norm.subslice(0, d * 4)?;
+                let db_1 = self.tmp.d_branch.subslice(0, d * 4)?;
+                let dqkv_1 = self.tmp.dqkv.subslice(0, d_qkv * 4)?;
+                let oproj_1 = self.tmp.dqkv.subslice(0, d * 4)?;
+                let gu_1 = self.tmp.d_gate_up.subslice(0, two_f * 4)?;
+                let swi_1 = self.tmp.swiglu.subslice(0, f * 4)?;
+                let inv_1 = self.tmp.d_vec.subslice(0, 4)?;
+
+                for (pos, &tok) in prompt.iter().enumerate().skip(p0) {
+                    let pos_u32 = pos as u32;
+                    let tok_arr = [tok];
+                    unsafe {
+                        a.copy_htod_async(tok_1, u32_as_bytes(&tok_arr), stream)?;
+                    }
+                    if let Some(ref k) = self.emb_fwd_q4 {
+                        k.launch(a, stream, self.w_emb.w, tok_1, dx_1, 1, v as u32, d as u32)?;
+                    } else {
+                        self.emb_fwd
+                            .launch(a, stream, self.w_emb.w, tok_1, dx_1, 1, d as u32)?;
+                    }
+                    self.rmsnorm_fwd.launch(
+                        a,
+                        stream,
+                        dx_1,
+                        self.layers[0].gamma1.w,
+                        xn_1,
+                        inv_1,
+                        1,
+                        d as u32,
+                        self.cfg.rms_eps,
+                    )?;
+                    for l in 0..n_layers {
+                        let lp = self.layers[l];
+                        let apply_rope_u32 = u32::from(!self.cfg.is_nope_layer(l));
+                        let seq_k = k_caches[l].subslice(b * per_seq_kv_bytes, per_seq_kv_bytes)?;
+                        let seq_v = v_caches[l].subslice(b * per_seq_kv_bytes, per_seq_kv_bytes)?;
+
+                        self.gemm_q4_nt.launch(
+                            a,
+                            stream,
+                            &GemmQ4LaunchArgs::gemm_2d(
+                                xn_1,
+                                lp.w_qkv.w,
+                                dqkv_1,
+                                None,
+                                1,
+                                d_qkv as u32,
+                                d as u32,
+                            ),
+                        )?;
+                        let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
+                            dqkv_1,
+                            xn_1,
+                            seq_k,
+                            seq_v,
+                            1,
+                            1,
+                            pos_u32,
+                            max_kv_len as u32,
+                            n_heads as u32,
+                            n_kv_heads as u32,
+                            head_dim as u32,
+                        );
+                        kv_args.rope_theta = self.cfg.rope_theta;
+                        kv_args.apply_rope = apply_rope_u32;
+                        rope_kv.launch_split_arenas(a, &kv_arena, stream, &kv_args)?;
+
+                        let da_args = DecodeAttnGqaF16KvLaunchArgs::new(
+                            xn_1,
+                            seq_k,
+                            seq_v,
+                            db_1,
+                            1,
+                            max_kv_len as u32,
+                            n_heads as u32,
+                            n_kv_heads as u32,
+                            head_dim as u32,
+                            pos_u32 + 1,
+                        );
+                        dec_attn.launch_split_arenas(a, &kv_arena, stream, &da_args)?;
+
+                        self.gemm_q4_nt.launch(
+                            a,
+                            stream,
+                            &GemmQ4LaunchArgs::gemm_2d(
+                                db_1, lp.w_o.w, oproj_1, None, 1, d as u32, d as u32,
+                            ),
+                        )?;
+                        self.residual_rmsnorm_fwd.launch(
+                            a,
+                            stream,
+                            dx_1,
+                            oproj_1,
+                            lp.gamma2.w,
+                            db_1,
+                            xn_1,
+                            inv_1,
+                            1,
+                            d as u32,
+                            self.cfg.rms_eps,
+                        )?;
+                        self.gemm_q4_nt.launch(
+                            a,
+                            stream,
+                            &GemmQ4LaunchArgs::gemm_2d(
+                                xn_1,
+                                lp.w_gate_up.w,
+                                gu_1,
+                                None,
+                                1,
+                                two_f as u32,
+                                d as u32,
+                            ),
+                        )?;
+                        self.swiglu_fwd.launch(a, stream, gu_1, swi_1, 1, f as u32)?;
+                        self.gemm_q4_nt.launch(
+                            a,
+                            stream,
+                            &GemmQ4LaunchArgs::gemm_2d(
+                                swi_1, lp.w_down.w, oproj_1, None, 1, d as u32, f as u32,
+                            ),
+                        )?;
+                        let next_gamma = if l + 1 < n_layers {
+                            self.layers[l + 1].gamma1.w
+                        } else {
+                            self.gamma_final.w
+                        };
+                        self.residual_rmsnorm_fwd.launch(
+                            a,
+                            stream,
+                            db_1,
+                            oproj_1,
+                            next_gamma,
+                            dx_1,
+                            xn_1,
+                            inv_1,
+                            1,
+                            d as u32,
+                            self.cfg.rms_eps,
+                        )?;
+                    }
+                }
+                xn_1
+            } else {
+                self.tmp.x_norm.subslice((p0 - 1) * d * 4, d * 4)?
+            };
+
+            // Project last prompt token to logits [1, V] and sample generated token 0.
+            let logits_1 = self.tmp.logits.subslice(0, v * 4)?;
+            self.gemm_q4_nt.launch(
+                a,
+                stream,
+                &GemmQ4LaunchArgs::gemm_2d(last_hidden, self.w_lm.w, logits_1, None, 1, v as u32, d as u32),
+            )?;
+            unsafe {
+                a.copy_dtoh_async(&mut logits_bytes_one, logits_1, stream)?;
+            }
+            stream.synchronize()?;
+            for (dst, chunk) in logits_host
+                .iter_mut()
+                .zip(logits_bytes_one.as_chunks::<4>().0.iter())
+            {
+                *dst = f32::from_le_bytes(*chunk);
+            }
+
+            let (tok, lp) = sample_next_token(&logits_host, prompt, &sequences[b], gen_cfg, &mut rng);
+            sequences[b].push(tok);
+            token_logprobs[b].push(lp);
+            if gen_cfg.stop_token_ids.contains(&tok) {
+                stopped_by_eos[b] = true;
+            }
+        }
+
+        // ---- Phase 2: Batched Decode Loop (all B_gen sequences simultaneously!) ----
+        let b_u32 = b_gen as u32;
+        let tok_b = tok_slice_full.subslice(0, b_gen * 4)?;
+        let pos_b = pos_slice_full.subslice(0, b_gen * 4)?;
+        let kvl_b = kv_lens_slice_full.subslice(0, b_gen * 4)?;
+        let dx_b = self.tmp.d_x.subslice(0, b_gen * d * 4)?;
+        let xn_b = self.tmp.x_norm.subslice(0, b_gen * d * 4)?;
+        let db_b = self.tmp.d_branch.subslice(0, b_gen * d * 4)?;
+        let dqkv_b = self.tmp.dqkv.subslice(0, b_gen * d_qkv * 4)?;
+        let oproj_b = self.tmp.dqkv.subslice(0, b_gen * d * 4)?;
+        let gu_b = self.tmp.d_gate_up.subslice(0, b_gen * two_f * 4)?;
+        let swi_b = self.tmp.swiglu.subslice(0, b_gen * f * 4)?;
+        let inv_b = self.tmp.d_vec.subslice(0, b_gen * 4)?;
+
+        let mut step_tokens = vec![0u32; b_gen];
+        let mut step_pos = vec![0u32; b_gen];
+        let mut step_kvl = vec![1u32; b_gen];
+        let chunk_b = self.effective_lm_head_chunk_tokens.min(b_gen).max(1);
+        let mut logits_batch_bytes = vec![0u8; chunk_b * v * 4];
+
+        for _step in 1..gen_cfg.max_new_tokens {
+            if stopped_by_eos.iter().all(|&s| s) {
+                break;
+            }
+            for b in 0..b_gen {
+                if stopped_by_eos[b] {
+                    step_tokens[b] = 0;
+                    step_pos[b] = 0;
+                    step_kvl[b] = 1;
+                } else {
+                    step_tokens[b] = *sequences[b].last().unwrap();
+                    step_pos[b] = cur_pos[b];
+                    step_kvl[b] = cur_pos[b] + 1;
+                }
+            }
+            unsafe {
+                a.copy_htod_async(tok_b, u32_as_bytes(&step_tokens), stream)?;
+                a.copy_htod_async(pos_b, u32_as_bytes(&step_pos), stream)?;
+                a.copy_htod_async(kvl_b, u32_as_bytes(&step_kvl), stream)?;
+            }
+
+            if let Some(ref k) = self.emb_fwd_q4 {
+                k.launch(a, stream, self.w_emb.w, tok_b, dx_b, b_u32, v as u32, d as u32)?;
+            } else {
+                self.emb_fwd
+                    .launch(a, stream, self.w_emb.w, tok_b, dx_b, b_u32, d as u32)?;
+            }
+            self.rmsnorm_fwd.launch(
+                a,
+                stream,
+                dx_b,
+                self.layers[0].gamma1.w,
+                xn_b,
+                inv_b,
+                b_u32,
+                d as u32,
+                self.cfg.rms_eps,
+            )?;
+
+            for l in 0..n_layers {
+                let lp = self.layers[l];
+                let apply_rope_u32 = u32::from(!self.cfg.is_nope_layer(l));
+
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        xn_b,
+                        lp.w_qkv.w,
+                        dqkv_b,
+                        None,
+                        b_u32,
+                        d_qkv as u32,
+                        d as u32,
+                    ),
+                )?;
+
+                let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
+                    dqkv_b,
+                    xn_b,
+                    k_caches[l],
+                    v_caches[l],
+                    b_u32,
+                    1,
+                    0,
+                    max_kv_len as u32,
+                    n_heads as u32,
+                    n_kv_heads as u32,
+                    head_dim as u32,
+                );
+                kv_args.per_batch_pos = Some(pos_b);
+                kv_args.rope_theta = self.cfg.rope_theta;
+                kv_args.apply_rope = apply_rope_u32;
+                rope_kv.launch_split_arenas(a, &kv_arena, stream, &kv_args)?;
+
+                let mut da_args = DecodeAttnGqaF16KvLaunchArgs::new(
+                    xn_b,
+                    k_caches[l],
+                    v_caches[l],
+                    db_b,
+                    b_u32,
+                    max_kv_len as u32,
+                    n_heads as u32,
+                    n_kv_heads as u32,
+                    head_dim as u32,
+                    1,
+                );
+                da_args.kv_lens = Some(kvl_b);
+                dec_attn.launch_split_arenas(a, &kv_arena, stream, &da_args)?;
+
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        db_b, lp.w_o.w, oproj_b, None, b_u32, d as u32, d as u32,
+                    ),
+                )?;
+                self.residual_rmsnorm_fwd.launch(
+                    a,
+                    stream,
+                    dx_b,
+                    oproj_b,
+                    lp.gamma2.w,
+                    db_b,
+                    xn_b,
+                    inv_b,
+                    b_u32,
+                    d as u32,
+                    self.cfg.rms_eps,
+                )?;
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        xn_b,
+                        lp.w_gate_up.w,
+                        gu_b,
+                        None,
+                        b_u32,
+                        two_f as u32,
+                        d as u32,
+                    ),
+                )?;
+                self.swiglu_fwd
+                    .launch(a, stream, gu_b, swi_b, b_u32, f as u32)?;
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        swi_b, lp.w_down.w, oproj_b, None, b_u32, d as u32, f as u32,
+                    ),
+                )?;
+                let next_gamma = if l + 1 < n_layers {
+                    self.layers[l + 1].gamma1.w
+                } else {
+                    self.gamma_final.w
+                };
+                self.residual_rmsnorm_fwd.launch(
+                    a,
+                    stream,
+                    db_b,
+                    oproj_b,
+                    next_gamma,
+                    dx_b,
+                    xn_b,
+                    inv_b,
+                    b_u32,
+                    d as u32,
+                    self.cfg.rms_eps,
+                )?;
+            }
+
+            // Chunked LM head across `b_gen` sequences + host sampling.
+            let mut bs = 0usize;
+            while bs < b_gen {
+                let cur_b = (b_gen - bs).min(chunk_b);
+                let x_chunk = xn_b.subslice(bs * d * 4, cur_b * d * 4)?;
+                let logits_chunk = self.tmp.logits.subslice(0, cur_b * v * 4)?;
+                self.gemm_q4_nt.launch(
+                    a,
+                    stream,
+                    &GemmQ4LaunchArgs::gemm_2d(
+                        x_chunk,
+                        self.w_lm.w,
+                        logits_chunk,
+                        None,
+                        cur_b as u32,
+                        v as u32,
+                        d as u32,
+                    ),
+                )?;
+                let byte_len = cur_b * v * 4;
+                unsafe {
+                    a.copy_dtoh_async(&mut logits_batch_bytes[..byte_len], logits_chunk, stream)?;
+                }
+                stream.synchronize()?;
+
+                for local_b in 0..cur_b {
+                    let b = bs + local_b;
+                    if stopped_by_eos[b] {
+                        continue;
+                    }
+                    let row_off = local_b * v * 4;
+                    let row_bytes = &logits_batch_bytes[row_off..row_off + v * 4];
+                    for (dst, chunk) in logits_host
+                        .iter_mut()
+                        .zip(row_bytes.as_chunks::<4>().0.iter())
+                    {
+                        *dst = f32::from_le_bytes(*chunk);
+                    }
+                    let (tok, lp) = sample_next_token(
+                        &logits_host,
+                        prompts[b],
+                        &sequences[b],
+                        gen_cfg,
+                        &mut rng,
+                    );
+                    cur_pos[b] += 1;
+                    sequences[b].push(tok);
+                    token_logprobs[b].push(lp);
+                    if gen_cfg.stop_token_ids.contains(&tok) {
+                        stopped_by_eos[b] = true;
+                    }
+                }
+                bs += cur_b;
+            }
+        }
+
+        // Ensure all GPU work referencing `kv_arena` completes before dropping `kv_arena`.
+        stream.synchronize()?;
+        drop(kv_arena);
+
+        Ok(GenerateBatchResult {
+            sequences,
+            token_logprobs,
+            stopped_by_eos,
+            kv_cache_bytes: total_kv_bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GradSink {
+    None,
+    InlineOpt(AdamWParams),
+    HostAccum,
+}
+
+/// Samples the next token from `raw_logits` using repetition penalty, temperature, top-k, and
+/// top-p filtering, returning `(token_id, exact_raw_log_softmax_prob)`.
+fn sample_next_token(
+    raw_logits: &[f32],
+    prompt: &[u32],
+    generated: &[u32],
+    cfg: &GenerateConfig,
+    rng: &mut SplitMix64,
+) -> (u32, f32) {
+    let v = raw_logits.len();
+    debug_assert!(v > 0);
+
+    // 1. Exact raw-logit log-normalizer (T = 1.0) in FP64 so returned logprobs match eval_token_logprobs.
+    let mut raw_max = f64::NEG_INFINITY;
+    for &z in raw_logits {
+        let z64 = z as f64;
+        if z64 > raw_max {
+            raw_max = z64;
+        }
+    }
+    let mut raw_sum_exp = 0.0f64;
+    for &z in raw_logits {
+        raw_sum_exp += ((z as f64) - raw_max).exp();
+    }
+    let raw_log_norm = raw_max + raw_sum_exp.ln();
+
+    // 2. Apply optional repetition penalty onto a working buffer only if needed.
+    let mut penalized: Vec<f32>;
+    let work_logits: &[f32] = if (cfg.repetition_penalty - 1.0).abs() > 1e-6 {
+        penalized = raw_logits.to_vec();
+        let pen = cfg.repetition_penalty;
+        // Deduplicate seen tokens by sorting a tiny temporary vector.
+        let mut seen: Vec<u32> = Vec::with_capacity(prompt.len() + generated.len());
+        seen.extend_from_slice(prompt);
+        seen.extend_from_slice(generated);
+        seen.sort_unstable();
+        seen.dedup();
+        for tok in seen {
+            if let Some(slot) = penalized.get_mut(tok as usize) {
+                if *slot > 0.0 {
+                    *slot /= pen;
+                } else {
+                    *slot *= pen;
+                }
+            }
+        }
+        &penalized
+    } else {
+        raw_logits
+    };
+
+    // 3. Greedy path (`temperature == 0.0`)
+    if cfg.temperature <= 0.0 {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &z) in work_logits.iter().enumerate() {
+            if z > best_val {
+                best_val = z;
+                best_idx = i;
+            }
+        }
+        let lp = (raw_logits[best_idx] as f64 - raw_log_norm) as f32;
+        return (best_idx as u32, lp);
+    }
+
+    // 4. Temperature + Top-K + Top-P sampling
+    let inv_t = 1.0f64 / (cfg.temperature as f64);
+    let mut max_scaled = f64::NEG_INFINITY;
+    for &z in work_logits {
+        let s = (z as f64) * inv_t;
+        if s > max_scaled {
+            max_scaled = s;
+        }
+    }
+
+    let mut cands: Vec<(u32, f64)> = if cfg.top_k > 0 && cfg.top_k < v {
+        // Fast O(V) top-k selection using threshold pre-filter when safe or direct select_nth.
+        let mut all: Vec<(u32, f64)> = work_logits
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| (i as u32, (z as f64) * inv_t))
+            .collect();
+        let k = cfg.top_k;
+        all.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        all.truncate(k);
+        all
+    } else {
+        // Filter out negligible tail (< exp(-20) = 2e-9 relative mass) before sorting for top-p.
+        let thresh = max_scaled - 20.0;
+        let mut kept: Vec<(u32, f64)> = work_logits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &z)| {
+                let s = (z as f64) * inv_t;
+                if s >= thresh {
+                    Some((i as u32, s))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if kept.is_empty() {
+            kept.push((0, max_scaled));
+        }
+        kept
+    };
+
+    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let top_s = cands[0].1;
+    let mut probs: Vec<(u32, f64)> = Vec::with_capacity(cands.len());
+    let mut sum_p = 0.0f64;
+    for &(id, s) in &cands {
+        let p = (s - top_s).exp();
+        sum_p += p;
+        probs.push((id, p));
+    }
+
+    if cfg.top_p < 1.0 {
+        let cutoff = (cfg.top_p as f64) * sum_p;
+        let mut cum = 0.0f64;
+        let mut keep_n = 0usize;
+        for &(_, p) in &probs {
+            cum += p;
+            keep_n += 1;
+            if cum >= cutoff {
+                break;
+            }
+        }
+        probs.truncate(keep_n.max(1));
+        sum_p = probs.iter().map(|&(_, p)| p).sum();
+    }
+
+    let u = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let target = u * sum_p;
+    let mut acc = 0.0f64;
+    let mut chosen = probs.last().unwrap().0;
+    for &(id, p) in &probs {
+        acc += p;
+        if acc >= target {
+            chosen = id;
+            break;
+        }
+    }
+    let lp = (raw_logits[chosen as usize] as f64 - raw_log_norm) as f32;
+    (chosen, lp)
 }
 
 // ============================================================================
@@ -8790,6 +11586,8 @@ mod tests {
             q4_embeddings: false,
             tie_embeddings: false,
             max_host_ram_bytes: None,
+            no_rope_layer_interval: None,
+            lm_head_vocab_tile: 0,
             lm_head_chunk_tokens: 32,
             num_slots: 1,
             arch: TargetArch::Sm61,
@@ -10875,6 +13673,8 @@ mod tests {
                 q4_embeddings: tie,
                 tie_embeddings: tie,
                 max_host_ram_bytes: None,
+                no_rope_layer_interval: None,
+                lm_head_vocab_tile: 0,
                 lm_head_chunk_tokens: 512,
                 num_slots: 1,
                 arch: TargetArch::Sm61,
@@ -10951,6 +13751,8 @@ mod tests {
             q4_embeddings: false,
             tie_embeddings: false,
             max_host_ram_bytes: None,
+            no_rope_layer_interval: None,
+            lm_head_vocab_tile: 0,
             lm_head_chunk_tokens: 64,
             num_slots: 1,
             arch: TargetArch::Sm61,
