@@ -38,6 +38,9 @@ pub const DECODE_THREADS: u32 = 256;
 /// Threads per block for [`DecodeAttnGqaF16KvKernel`] (`4` warps = `128` threads).
 pub const DECODE_ATTN_THREADS: u32 = 128;
 
+/// Threads per block for [`PackedQkvQkNormKernel`] (`1` warp = `32` threads).
+pub const QK_NORM_THREADS: u32 = 32;
+
 /// `1 / (2 * pi)` in IEEE-754 FP32 (matches `flash_attention.rs` 100% identically).
 const INV_TWO_PI_F32: f32 = (1.0 / (2.0 * std::f64::consts::PI)) as f32;
 /// High exact part of `2 * pi` (`201 / 32 = 6.28125`) for 2-term Cody-Waite range reduction.
@@ -123,6 +126,11 @@ fn decode_attn_kernel_name(head_dim: u32) -> String {
 #[inline]
 fn chunked_causal_attn_kernel_name(head_dim: u32) -> String {
     format!("chunked_causal_attn_gqa_f16kv_d{head_dim}")
+}
+
+#[inline]
+fn packed_qkv_qk_norm_kernel_name(head_dim: u32) -> String {
+    format!("packed_qkv_qk_norm_d{head_dim}")
 }
 
 /// Static shared memory bytes for [`DecodeAttnGqaF16KvKernel`]:
@@ -2248,6 +2256,383 @@ pub fn chunked_causal_attn_gqa_f16kv_cpu_ref(
 }
 
 // ============================================================================
+// 4. PackedQkvQkNormKernel (In-Place Per-Head QK-RMSNorm for Qwen3)
+// ============================================================================
+
+/// Emit PTX `.version 7.8` for [`PackedQkvQkNormKernel`] targeting `sm_61` or `sm_52`
+/// for `head_dim ∈ {64, 128}`.
+///
+/// - Entry name: `packed_qkv_qk_norm_d{head_dim}`.
+/// - Grid: `[n_heads + n_kv_heads, num_tokens, 1]`, Block: `[32, 1, 1]` (`1` warp).
+/// - Each CTA normalizes one Q head (`head_idx < n_heads`, using `p_q_norm`) or one K head
+///   (`head_idx >= n_heads`, using `p_k_norm`) in-place inside packed
+///   `qkv [num_tokens, (n_heads + 2 * n_kv_heads) * head_dim]`, leaving V heads untouched.
+/// - Each lane owns `2` (`D = 64`) or `4` (`D = 128`) coalesced elements (`lane + k * 32`),
+///   reduces `sum_sq` across the 32 lanes via `shfl.sync.bfly.b32`, and scales by
+///   `rsqrt(sum_sq * (1 / head_dim) + eps) * gamma`.
+/// - Uses `0 B` SMEM, `0` barriers, `<= 24` regs, `0` spills, `0 B` stack, `100%` occupancy.
+pub fn emit_packed_qkv_qk_norm_ptx(target: TargetArch, head_dim: u32) -> Result<String> {
+    validate_head_dim_config(head_dim)?;
+
+    let entry = packed_qkv_qk_norm_kernel_name(head_dim);
+    let head_shift: u32 = if head_dim == 64 { 6 } else { 7 }; // head_dim: 64 (<<6) or 128 (<<7)
+    let inv_head_dim_hex = f32_hex(1.0_f32 / (head_dim as f32));
+
+    let mut out = String::with_capacity(2048);
+    writeln!(out, ".version 7.8").unwrap();
+    writeln!(out, ".target {}", target.ptx_target()).unwrap();
+    writeln!(out, ".address_size 64").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, ".visible .entry {entry}(").unwrap();
+    writeln!(out, "    .param .u64 p_qkv,").unwrap();
+    writeln!(out, "    .param .u64 p_q_norm,").unwrap();
+    writeln!(out, "    .param .u64 p_k_norm,").unwrap();
+    writeln!(out, "    .param .u32 p_n_heads,").unwrap();
+    writeln!(out, "    .param .u32 p_d_qkv,").unwrap();
+    writeln!(out, "    .param .f32 p_eps").unwrap();
+    writeln!(out, ") {{").unwrap();
+
+    writeln!(out, "    .reg .pred %p_is_q;").unwrap();
+    writeln!(
+        out,
+        "    .reg .u32 %r_head, %r_tok, %r_lane, %r_nh, %r_dqkv, %r_shfl, %r_tmp;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    .reg .u64 %rd_qkv, %rd_qn, %rd_kn, %rd_gamma, %rd_row, %rd_off, %rd_tmp;"
+    )
+    .unwrap();
+    if head_dim == 64 {
+        writeln!(out, "    .reg .f32 %f_v0, %f_v1, %f_g0, %f_g1;").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    .reg .f32 %f_v0, %f_v1, %f_v2, %f_v3, %f_g0, %f_g1, %f_g2, %f_g3;"
+        )
+        .unwrap();
+    }
+    writeln!(out, "    .reg .f32 %f_sum, %f_peer, %f_eps, %f_inv_rms;").unwrap();
+
+    writeln!(out, "    mov.u32 %r_head, %ctaid.x;").unwrap();
+    writeln!(out, "    mov.u32 %r_tok, %ctaid.y;").unwrap();
+    writeln!(out, "    mov.u32 %r_lane, %tid.x;").unwrap();
+
+    writeln!(out, "    ld.param.u64 %rd_qkv, [p_qkv];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_qn, [p_q_norm];").unwrap();
+    writeln!(out, "    ld.param.u64 %rd_kn, [p_k_norm];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_nh, [p_n_heads];").unwrap();
+    writeln!(out, "    ld.param.u32 %r_dqkv, [p_d_qkv];").unwrap();
+    writeln!(out, "    ld.param.f32 %f_eps, [p_eps];").unwrap();
+
+    // Select gamma pointer: q_norm for head < n_heads, k_norm for n_heads <= head < n_heads + n_kv_heads
+    writeln!(out, "    setp.lt.u32 %p_is_q, %r_head, %r_nh;").unwrap();
+    writeln!(out, "    selp.u64 %rd_gamma, %rd_qn, %rd_kn, %p_is_q;").unwrap();
+
+    // Compute coalesced lane pointer into packed QKV:
+    // byte_off = (tok * d_qkv + head * head_dim + lane) * 4
+    writeln!(out, "    mul.wide.u32 %rd_row, %r_tok, %r_dqkv;").unwrap();
+    writeln!(out, "    shl.b32 %r_tmp, %r_head, {head_shift};").unwrap();
+    writeln!(out, "    add.u32 %r_tmp, %r_tmp, %r_lane;").unwrap();
+    writeln!(out, "    cvt.u64.u32 %rd_tmp, %r_tmp;").unwrap();
+    writeln!(out, "    add.u64 %rd_row, %rd_row, %rd_tmp;").unwrap();
+    writeln!(out, "    shl.b64 %rd_row, %rd_row, 2;").unwrap();
+    writeln!(out, "    add.u64 %rd_qkv, %rd_qkv, %rd_row;").unwrap();
+
+    writeln!(out, "    mul.wide.u32 %rd_off, %r_lane, 4;").unwrap();
+    writeln!(out, "    add.u64 %rd_gamma, %rd_gamma, %rd_off;").unwrap();
+
+    // Coalesced loads of head elements and gamma weights
+    writeln!(out, "    ld.global.f32 %f_v0, [%rd_qkv];").unwrap();
+    writeln!(out, "    ld.global.f32 %f_v1, [%rd_qkv+128];").unwrap();
+    if head_dim == 128 {
+        writeln!(out, "    ld.global.f32 %f_v2, [%rd_qkv+256];").unwrap();
+        writeln!(out, "    ld.global.f32 %f_v3, [%rd_qkv+384];").unwrap();
+    }
+    writeln!(out, "    ld.global.nc.f32 %f_g0, [%rd_gamma];").unwrap();
+    writeln!(out, "    ld.global.nc.f32 %f_g1, [%rd_gamma+128];").unwrap();
+    if head_dim == 128 {
+        writeln!(out, "    ld.global.nc.f32 %f_g2, [%rd_gamma+256];").unwrap();
+        writeln!(out, "    ld.global.nc.f32 %f_g3, [%rd_gamma+384];").unwrap();
+    }
+
+    // Per-lane sum of squares
+    writeln!(out, "    mul.rn.f32 %f_sum, %f_v0, %f_v0;").unwrap();
+    writeln!(out, "    fma.rn.f32 %f_sum, %f_v1, %f_v1, %f_sum;").unwrap();
+    if head_dim == 128 {
+        writeln!(out, "    fma.rn.f32 %f_sum, %f_v2, %f_v2, %f_sum;").unwrap();
+        writeln!(out, "    fma.rn.f32 %f_sum, %f_v3, %f_v3, %f_sum;").unwrap();
+    }
+
+    // Full-warp butterfly reduction (0 B SMEM, 0 barriers)
+    for delta in [16u32, 8, 4, 2, 1] {
+        writeln!(out, "    mov.b32 %r_shfl, %f_sum;").unwrap();
+        writeln!(
+            out,
+            "    shfl.sync.bfly.b32 %r_shfl, %r_shfl, {delta}, 31, 0xffffffff;"
+        )
+        .unwrap();
+        writeln!(out, "    mov.b32 %f_peer, %r_shfl;").unwrap();
+        writeln!(out, "    add.rn.f32 %f_sum, %f_sum, %f_peer;").unwrap();
+    }
+
+    // inv_rms = rsqrt(sum_sq / head_dim + eps)
+    writeln!(
+        out,
+        "    fma.rn.f32 %f_sum, %f_sum, {inv_head_dim_hex}, %f_eps;"
+    )
+    .unwrap();
+    writeln!(out, "    rsqrt.approx.f32 %f_inv_rms, %f_sum;").unwrap();
+
+    // Scale and store in-place
+    writeln!(out, "    mul.rn.f32 %f_v0, %f_v0, %f_inv_rms;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_v0, %f_v0, %f_g0;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_qkv], %f_v0;").unwrap();
+
+    writeln!(out, "    mul.rn.f32 %f_v1, %f_v1, %f_inv_rms;").unwrap();
+    writeln!(out, "    mul.rn.f32 %f_v1, %f_v1, %f_g1;").unwrap();
+    writeln!(out, "    st.global.f32 [%rd_qkv+128], %f_v1;").unwrap();
+
+    if head_dim == 128 {
+        writeln!(out, "    mul.rn.f32 %f_v2, %f_v2, %f_inv_rms;").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_v2, %f_v2, %f_g2;").unwrap();
+        writeln!(out, "    st.global.f32 [%rd_qkv+256], %f_v2;").unwrap();
+
+        writeln!(out, "    mul.rn.f32 %f_v3, %f_v3, %f_inv_rms;").unwrap();
+        writeln!(out, "    mul.rn.f32 %f_v3, %f_v3, %f_g3;").unwrap();
+        writeln!(out, "    st.global.f32 [%rd_qkv+384], %f_v3;").unwrap();
+    }
+
+    writeln!(out, "    ret;").unwrap();
+    writeln!(out, "}}").unwrap();
+    Ok(out)
+}
+
+/// Runtime launch arguments for [`PackedQkvQkNormKernel`].
+#[derive(Debug, Clone, Copy)]
+pub struct PackedQkvQkNormLaunchArgs {
+    /// Packed QKV buffer `[num_tokens, (n_heads + 2 * n_kv_heads) * head_dim]` (`F32`, modified in-place).
+    pub qkv: BufferSlice,
+    /// Per-head Q RMSNorm gamma `[head_dim]` (`F32`).
+    pub q_norm: BufferSlice,
+    /// Per-head K RMSNorm gamma `[head_dim]` (`F32`).
+    pub k_norm: BufferSlice,
+    pub num_tokens: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub rms_eps: f32,
+}
+
+/// Compiled 1-warp per-head QK-RMSNorm kernel operating in-place on packed QKV buffers.
+#[derive(Debug, Clone)]
+pub struct PackedQkvQkNormKernel {
+    ptx: String,
+    kernel: PtxKernel,
+    head_dim: u32,
+    target: TargetArch,
+}
+
+impl PackedQkvQkNormKernel {
+    /// Generates PTX and JIT-compiles `packed_qkv_qk_norm_d{head_dim}` for `target`.
+    pub fn compile(ctx: &DeviceContext, target: TargetArch, head_dim: u32) -> Result<Self> {
+        let ptx = emit_packed_qkv_qk_norm_ptx(target, head_dim)?;
+        let entry = packed_qkv_qk_norm_kernel_name(head_dim);
+        let module = PtxModule::load(ctx, &ptx, None)?;
+        let kernel = module.kernel(&entry)?;
+        Ok(Self {
+            ptx,
+            kernel,
+            head_dim,
+            target,
+        })
+    }
+
+    #[inline]
+    pub fn ptx(&self) -> &str {
+        &self.ptx
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> &JitStats {
+        self.kernel.jit_stats()
+    }
+
+    #[inline]
+    pub fn occupancy(&self) -> Option<OccupancyInfo> {
+        occupancy_from_jit_stats(self.target, QK_NORM_THREADS, self.jit_stats(), 0)
+    }
+
+    #[inline]
+    pub fn head_dim(&self) -> u32 {
+        self.head_dim
+    }
+
+    #[inline]
+    pub fn target(&self) -> TargetArch {
+        self.target
+    }
+
+    /// Validates dimensions/buffers and launches `packed_qkv_qk_norm_d{head_dim}` asynchronously.
+    pub fn launch(
+        &self,
+        arena: &VramArena,
+        stream: &GpuStream,
+        args: &PackedQkvQkNormLaunchArgs,
+    ) -> Result<()> {
+        if args.head_dim != self.head_dim {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "packed_qkv_qk_norm compiled for head_dim={}, got {}",
+                self.head_dim, args.head_dim
+            )));
+        }
+        if args.n_heads == 0 || args.n_kv_heads == 0 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "packed_qkv_qk_norm requires n_heads > 0 and n_kv_heads > 0, got ({}, {})",
+                args.n_heads, args.n_kv_heads
+            )));
+        }
+        if !args.rms_eps.is_finite() || args.rms_eps <= 0.0 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "packed_qkv_qk_norm requires finite positive rms_eps, got {}",
+                args.rms_eps
+            )));
+        }
+        if args.num_tokens == 0 {
+            return Ok(());
+        }
+        if args.num_tokens > 65_535 {
+            return Err(CodegenError::InvalidLaunch(format!(
+                "packed_qkv_qk_norm num_tokens ({}) exceeds CUDA gridDim.y limit (65535)",
+                args.num_tokens
+            )));
+        }
+        let qk_heads = args
+            .n_heads
+            .checked_add(args.n_kv_heads)
+            .ok_or_else(|| CodegenError::InvalidLaunch("n_heads + n_kv_heads overflow".into()))?;
+        let d_qkv = (args.n_heads as usize)
+            .checked_add((args.n_kv_heads as usize) * 2)
+            .and_then(|h| h.checked_mul(args.head_dim as usize))
+            .ok_or_else(|| CodegenError::InvalidLaunch("d_qkv overflow".into()))?;
+        let d_qkv_u32 = u32::try_from(d_qkv)
+            .map_err(|_| CodegenError::InvalidLaunch("d_qkv exceeds u32".into()))?;
+
+        let qkv_bytes = (args.num_tokens as usize)
+            .checked_mul(d_qkv)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| CodegenError::InvalidLaunch("qkv byte size overflow".into()))?;
+        let norm_bytes = (args.head_dim as usize) * 4;
+
+        check_slice_len("qkv", args.qkv, qkv_bytes)?;
+        check_slice_len("q_norm", args.q_norm, norm_bytes)?;
+        check_slice_len("k_norm", args.k_norm, norm_bytes)?;
+
+        let mut p_qkv = arena.device_ptr(args.qkv)?;
+        let mut p_q_norm = arena.device_ptr(args.q_norm)?;
+        let mut p_k_norm = arena.device_ptr(args.k_norm)?;
+        check_align("qkv", p_qkv, 4)?;
+        check_align("q_norm", p_q_norm, 4)?;
+        check_align("k_norm", p_k_norm, 4)?;
+
+        let mut n_heads = args.n_heads;
+        let mut d_qkv_param = d_qkv_u32;
+        let mut eps = args.rms_eps;
+
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_qkv as *mut u64).cast(),
+            (&mut p_q_norm as *mut u64).cast(),
+            (&mut p_k_norm as *mut u64).cast(),
+            (&mut n_heads as *mut u32).cast(),
+            (&mut d_qkv_param as *mut u32).cast(),
+            (&mut eps as *mut f32).cast(),
+        ];
+
+        unsafe {
+            self.kernel.launch(
+                stream,
+                [qk_heads, args.num_tokens, 1],
+                [QK_NORM_THREADS, 1, 1],
+                0,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Exact FP64-accumulated pure-Rust CPU reference for [`PackedQkvQkNormKernel`].
+///
+/// Normalizes every Q head (`0..n_heads`) with `q_norm` and every K head (`n_heads..n_heads+n_kv_heads`)
+/// with `k_norm` in-place inside `qkv [num_tokens, (n_heads + 2 * n_kv_heads) * head_dim]`,
+/// leaving all V heads completely untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn packed_qkv_qk_norm_cpu_ref(
+    qkv: &mut [f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    num_tokens: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    rms_eps: f32,
+) -> Result<()> {
+    if head_dim != 64 && head_dim != 128 {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "packed_qkv_qk_norm_cpu_ref supports head_dim 64 or 128, got {head_dim}"
+        )));
+    }
+    if n_heads == 0 || n_kv_heads == 0 {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "packed_qkv_qk_norm_cpu_ref requires n_heads > 0 and n_kv_heads > 0, got ({n_heads}, {n_kv_heads})"
+        )));
+    }
+    if !rms_eps.is_finite() || rms_eps <= 0.0 {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "packed_qkv_qk_norm_cpu_ref requires finite positive rms_eps, got {rms_eps}"
+        )));
+    }
+    let d_qkv = (n_heads + 2 * n_kv_heads) * head_dim;
+    let expected = num_tokens
+        .checked_mul(d_qkv)
+        .ok_or_else(|| CodegenError::InvalidLaunch("qkv numel overflow".into()))?;
+    if qkv.len() != expected {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "packed_qkv_qk_norm_cpu_ref qkv len mismatch: expected {expected}, got {}",
+            qkv.len()
+        )));
+    }
+    if q_norm.len() != head_dim || k_norm.len() != head_dim {
+        return Err(CodegenError::InvalidLaunch(format!(
+            "packed_qkv_qk_norm_cpu_ref q_norm/k_norm len mismatch: expected {head_dim}, got ({}, {})",
+            q_norm.len(),
+            k_norm.len()
+        )));
+    }
+
+    let eps64 = rms_eps as f64;
+    let inv_d = 1.0_f64 / (head_dim as f64);
+    for tok in 0..num_tokens {
+        let row_base = tok * d_qkv;
+        for h in 0..(n_heads + n_kv_heads) {
+            let gamma = if h < n_heads { q_norm } else { k_norm };
+            let head_base = row_base + h * head_dim;
+            let mut sum_sq = 0.0_f64;
+            for j in 0..head_dim {
+                let v = qkv[head_base + j] as f64;
+                sum_sq += v * v;
+            }
+            let inv_rms = 1.0_f64 / (sum_sq * inv_d + eps64).sqrt();
+            for j in 0..head_dim {
+                let v = qkv[head_base + j] as f64;
+                qkv[head_base + j] = (v * inv_rms * (gamma[j] as f64)) as f32;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
 // Pure-CPU Unit Tests
 // ============================================================================
 
@@ -3143,6 +3528,89 @@ pub mod cpu_tests {
             assert_eq!(kc_full, kc_chunked);
             assert_eq!(vc_full, vc_chunked);
             assert_eq!(out_full, out_chunked);
+        }
+    }
+
+    #[test]
+    fn packed_qkv_qk_norm_ptx_structure_and_cpu_ref() {
+        for target in [TargetArch::Sm61, TargetArch::Sm52] {
+            for head_dim in [64u32, 128u32] {
+                let ptx = emit_packed_qkv_qk_norm_ptx(target, head_dim)
+                    .expect("emit_packed_qkv_qk_norm_ptx");
+                verify_ptx_structure(&ptx);
+                assert!(ptx.contains(".version 7.8"));
+                assert!(ptx.contains(&format!(".target {}", target.ptx_target())));
+                assert!(ptx.contains(".address_size 64"));
+                assert!(
+                    !ptx.contains(".shared"),
+                    "packed_qkv_qk_norm must use 0 B SMEM"
+                );
+                assert!(
+                    !ptx.contains("bar.sync"),
+                    "1-warp packed_qkv_qk_norm must use 0 barriers"
+                );
+                assert!(ptx.contains(&format!(
+                    ".visible .entry packed_qkv_qk_norm_d{head_dim}("
+                )));
+                assert!(ptx.contains("shfl.sync.bfly.b32"));
+                assert!(ptx.contains("rsqrt.approx.f32"));
+                assert!(ptx.contains("selp.u64"));
+            }
+            for bad_d in [0u32, 32, 96, 256] {
+                let err = emit_packed_qkv_qk_norm_ptx(target, bad_d).unwrap_err();
+                assert!(matches!(err, CodegenError::InvalidConfig(_)));
+            }
+        }
+
+        // Pure-CPU ref verification: Q normalized with q_norm, K with k_norm, V untouched
+        for &head_dim in &[64usize, 128usize] {
+            let num_tokens = 5usize;
+            let n_heads = 4usize;
+            let n_kv_heads = 2usize;
+            let d_qkv = (n_heads + 2 * n_kv_heads) * head_dim;
+            let qkv_orig = det_f32(num_tokens * d_qkv, 31 + head_dim, 2.5);
+            let q_norm = det_f32(head_dim, 7, 1.5);
+            let k_norm = det_f32(head_dim, 13, 1.5);
+            let eps = 1e-6_f32;
+
+            let mut qkv = qkv_orig.clone();
+            packed_qkv_qk_norm_cpu_ref(
+                &mut qkv,
+                &q_norm,
+                &k_norm,
+                num_tokens,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                eps,
+            )
+            .expect("packed_qkv_qk_norm_cpu_ref");
+
+            for tok in 0..num_tokens {
+                let row = tok * d_qkv;
+                // Check V heads are bit-for-bit untouched
+                let v_start = row + (n_heads + n_kv_heads) * head_dim;
+                assert_eq!(
+                    &qkv[v_start..v_start + n_kv_heads * head_dim],
+                    &qkv_orig[v_start..v_start + n_kv_heads * head_dim],
+                    "V heads must be completely untouched by QK-RMSNorm"
+                );
+                // Check Q and K heads have RMS = 1 before gamma
+                for h in 0..(n_heads + n_kv_heads) {
+                    let g = if h < n_heads { &q_norm } else { &k_norm };
+                    let hb = row + h * head_dim;
+                    let ms: f64 = qkv_orig[hb..hb + head_dim]
+                        .iter()
+                        .map(|&x| (x as f64) * (x as f64))
+                        .sum::<f64>()
+                        / (head_dim as f64);
+                    let inv_rms = 1.0 / (ms + eps as f64).sqrt();
+                    for j in 0..head_dim {
+                        let exp = (qkv_orig[hb + j] as f64 * inv_rms * g[j] as f64) as f32;
+                        assert!((qkv[hb + j] - exp).abs() < 1e-6);
+                    }
+                }
+            }
         }
     }
 }

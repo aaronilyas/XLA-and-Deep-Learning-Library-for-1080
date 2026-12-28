@@ -57,6 +57,7 @@ fn tiny_smollm3_cfg(
         arch: TargetArch::Sm61,
         inference_only: false,
         skip_weight_init: false,
+        qk_norm: false,
     }
 }
 
@@ -383,6 +384,7 @@ fn test_decode_kv_cache_parity_rope_and_nope() {
         arch: TargetArch::Sm61,
         inference_only: false,
         skip_weight_init: false,
+        qk_norm: false,
     };
     let mut engine = Transformer4BitEngine::new(&ctx, cfg).unwrap();
 

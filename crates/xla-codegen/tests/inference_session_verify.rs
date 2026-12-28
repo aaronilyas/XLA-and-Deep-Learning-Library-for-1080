@@ -43,6 +43,7 @@ fn tiny_nope_gqa_cfg(seq_len: usize, f16_residual: bool, f16_gate_up: bool) -> T
         arch: TargetArch::Sm61,
         inference_only: false,
         skip_weight_init: false,
+        qk_norm: false,
     }
 }
 
@@ -530,6 +531,489 @@ fn test_decode_session_parity_lcp_chunked_and_pinned_compaction() {
 
     // 5. Verify all lazily compiled kernels (rope_kv, decode_attn, chunked_attn) have 0 spills!
     for ks in engine.jit_kernel_stats() {
+        assert_eq!(ks.jit_stats.spill_stores_bytes, Some(0), "spill_stores {}", ks.name);
+        assert_eq!(ks.jit_stats.spill_loads_bytes, Some(0), "spill_loads {}", ks.name);
+        assert_eq!(ks.jit_stats.stack_frame_bytes, Some(0), "stack {}", ks.name);
+    }
+}
+
+#[test]
+fn test_packed_qkv_qk_norm_jit_zero_spills_and_gpu_parity() {
+    use xla_codegen::{
+        packed_qkv_qk_norm_cpu_ref, PackedQkvQkNormKernel, PackedQkvQkNormLaunchArgs,
+    };
+
+    let ctx = DeviceContext::new(0).expect("CUDA device 0");
+    let stream = ctx.compute_stream();
+
+    // 1. Audit zero spills and zero stack on sm_61 & sm_52 for D=64 and D=128
+    for target in [TargetArch::Sm61, TargetArch::Sm52] {
+        for head_dim in [64u32, 128u32] {
+            let k = PackedQkvQkNormKernel::compile(&ctx, target, head_dim)
+                .unwrap_or_else(|e| panic!("compile qk_norm {target} D={head_dim}: {e}"));
+            let st = k.jit_stats();
+            assert_eq!(
+                st.spill_stores_bytes,
+                Some(0),
+                "qk_norm {target} D={head_dim} spill stores"
+            );
+            assert_eq!(
+                st.spill_loads_bytes,
+                Some(0),
+                "qk_norm {target} D={head_dim} spill loads"
+            );
+            assert_eq!(
+                st.stack_frame_bytes,
+                Some(0),
+                "qk_norm {target} D={head_dim} stack frame"
+            );
+        }
+    }
+
+    // 2. GPU vs pure-CPU reference parity for D=64 and D=128 (Q normalized, K normalized, V untouched)
+    let mut arena = VramArena::new(&ctx, 8 * 1024 * 1024).unwrap();
+    for &head_dim in &[64usize, 128usize] {
+        let k = PackedQkvQkNormKernel::compile(&ctx, TargetArch::Sm61, head_dim as u32).unwrap();
+        let num_tokens = 7usize;
+        let n_heads = 6usize;
+        let n_kv_heads = 2usize;
+        let d_qkv = (n_heads + 2 * n_kv_heads) * head_dim;
+        let eps = 1e-6_f32;
+
+        let qkv_init = det_f32(num_tokens * d_qkv, 101 + head_dim, 2.5);
+        let q_norm = det_f32(head_dim, 17, 1.8);
+        let k_norm = det_f32(head_dim, 29, 1.8);
+
+        let mut cpu_qkv = qkv_init.clone();
+        packed_qkv_qk_norm_cpu_ref(
+            &mut cpu_qkv,
+            &q_norm,
+            &k_norm,
+            num_tokens,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            eps,
+        )
+        .unwrap();
+
+        arena.reset();
+        let s_qkv = arena.alloc_aligned(qkv_init.len() * 4).unwrap();
+        let s_qn = arena.alloc_aligned(q_norm.len() * 4).unwrap();
+        let s_kn = arena.alloc_aligned(k_norm.len() * 4).unwrap();
+        let qkv_b = f32_to_le_bytes(&qkv_init);
+        let qn_b = f32_to_le_bytes(&q_norm);
+        let kn_b = f32_to_le_bytes(&k_norm);
+        unsafe {
+            arena.copy_htod_async(s_qkv, &qkv_b, stream).unwrap();
+            arena.copy_htod_async(s_qn, &qn_b, stream).unwrap();
+            arena.copy_htod_async(s_kn, &kn_b, stream).unwrap();
+        }
+        k.launch(
+            &arena,
+            stream,
+            &PackedQkvQkNormLaunchArgs {
+                qkv: s_qkv,
+                q_norm: s_qn,
+                k_norm: s_kn,
+                num_tokens: num_tokens as u32,
+                n_heads: n_heads as u32,
+                n_kv_heads: n_kv_heads as u32,
+                head_dim: head_dim as u32,
+                rms_eps: eps,
+            },
+        )
+        .unwrap();
+
+        let mut out_bytes = vec![0u8; qkv_init.len() * 4];
+        unsafe {
+            arena.copy_dtoh_async(&mut out_bytes, s_qkv, stream).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let gpu_qkv: Vec<f32> = out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+
+        let mut max_err = 0.0f32;
+        for (&g, &c) in gpu_qkv.iter().zip(cpu_qkv.iter()) {
+            assert!(g.is_finite(), "non-finite qk_norm output D={head_dim}");
+            max_err = max_err.max((g - c).abs());
+        }
+        assert!(
+            max_err < 1e-5,
+            "packed_qkv_qk_norm D={head_dim} max_err={max_err:.3e}"
+        );
+        // Verify V heads are bit-for-bit identical to input
+        for tok in 0..num_tokens {
+            let v_start = tok * d_qkv + (n_heads + n_kv_heads) * head_dim;
+            let v_end = v_start + n_kv_heads * head_dim;
+            assert_eq!(&gpu_qkv[v_start..v_end], &qkv_init[v_start..v_end]);
+        }
+    }
+}
+
+#[test]
+fn test_qwen3_decoupled_dq_qk_norm_decode_session_and_q6k_gguf_import() {
+    use xla_codegen::{
+        dequantize_ggml_tensor_to_f32, dequantize_q4_host, permute_rope_hf_to_interleaved,
+        GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGUF_DEFAULT_ALIGNMENT,
+        GGUF_MAGIC, GGUF_VERSION,
+    };
+
+    let ctx = DeviceContext::new(0).expect("CUDA device 0");
+    let stream = ctx.compute_stream();
+
+    // Qwen3-style decoupled d_q != d_model:
+    // d_model = 128, n_heads = 4, n_kv_heads = 2, head_dim = 64 -> d_q = 256, d_kv = 128, d_qkv = 512
+    let cfg = Transformer4BitConfig {
+        vocab_size: 128,
+        n_layers: 2,
+        d_model: 128,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 64,
+        d_ffn: 256,
+        q4_group_size: 32,
+        batch_size: 1,
+        seq_len: 16,
+        rope_theta: 1_000_000.0,
+        rms_eps: 1e-6,
+        checkpoint_layers: true,
+        remat_policy: Some(RematPolicy::Full),
+        streaming_optimizer: true,
+        f16_gate_up: false,
+        f16_residual: false,
+        optimizer_kind: OptimizerKind::AdamW4Bit,
+        q4_embeddings: true,
+        tie_embeddings: true,
+        max_host_ram_bytes: None,
+        no_rope_layer_interval: None,
+        lm_head_vocab_tile: 0,
+        lm_head_chunk_tokens: 16,
+        num_slots: 1,
+        arch: TargetArch::Sm61,
+        inference_only: true,
+        skip_weight_init: false,
+        qk_norm: true,
+    };
+    assert_eq!(cfg.d_q(), 256);
+    assert_eq!(cfg.d_kv(), 128);
+    assert_eq!(cfg.d_qkv(), 512);
+
+    let planned = plan_transformer_memory(&cfg).unwrap();
+    let mut engine = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+    assert_eq!(planned, engine.memory_stats());
+
+    // 1. Verify weight descriptors expose q_norm, k_norm, and [d_model, d_q] w_o
+    assert_eq!(
+        engine.weight_descriptor("layers.0.q_norm").unwrap().shape,
+        vec![64]
+    );
+    assert_eq!(
+        engine.weight_descriptor("layers.0.k_norm").unwrap().shape,
+        vec![64]
+    );
+    assert_eq!(
+        engine.weight_descriptor("layers.0.w_o").unwrap().shape,
+        vec![128, 256]
+    );
+    assert_eq!(
+        engine.weight_descriptor("layers.0.w_qkv").unwrap().shape,
+        vec![512, 128]
+    );
+
+    // 2. DecodeSession greedy & chunked prefill parity vs generate_batch
+    let prompt = vec![2u32, 9, 41, 73, 15, 62, 111, 4, 28];
+    let gen_cfg = GenerateConfig {
+        max_new_tokens: 5,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: Vec::new(),
+        seed: 7,
+        max_kv_len: 32,
+    };
+    let batch_res = engine.generate_batch(&ctx, &[&prompt], &gen_cfg).unwrap();
+
+    let mut session = DecodeSession::new(&ctx, &engine, 32).unwrap();
+    let _ = session.prefill(&mut engine, &ctx, &prompt, Some(4)).unwrap();
+    let greedy = SampleConfig::greedy();
+    let mut sess_toks = Vec::new();
+    for _ in 0..5 {
+        let out = session.step(&mut engine, &ctx, &greedy).unwrap();
+        assert!(out.logprob.is_finite() && out.entropy.is_finite());
+        sess_toks.push(out.token_id);
+    }
+    assert_eq!(
+        sess_toks, batch_res.sequences[0],
+        "Qwen3 decoupled d_q + qk_norm DecodeSession must match generate_batch"
+    );
+
+    // 3. save_weights / load_weights roundtrip with qk_norm=true
+    let ckpt_path = std::env::temp_dir().join(format!(
+        "xla_qwen3_qknorm_{}.xla1080c",
+        std::process::id()
+    ));
+    let _ = engine.save_weights(&ckpt_path, stream).unwrap();
+    let mut eng_reloaded =
+        Transformer4BitEngine::new(&ctx, cfg.with_skip_weight_init(true)).unwrap();
+    let _ = eng_reloaded
+        .load_checkpoint_with_options(&ckpt_path, LoadCheckpointOptions::weights_only(), stream)
+        .unwrap();
+    assert_eq!(
+        eng_reloaded.export_raw_weights(stream).unwrap(),
+        engine.export_raw_weights(stream).unwrap()
+    );
+    let _ = std::fs::remove_file(&ckpt_path);
+
+    // 4. Synthetic Qwen3 GGUF import exercising Q6_K (attn_output, ffn_down), Q8_0 (q/k/v/gate/up),
+    //    BF16 (token_embd), F32 (norms + q_norm/k_norm), tied embeddings, and NEOX RoPE permutation!
+    let gguf_path = std::env::temp_dir().join(format!(
+        "xla_qwen3_q6k_import_{}.gguf",
+        std::process::id()
+    ));
+    let make_q6k_payload = |numel: usize, seed: usize| -> Vec<u8> {
+        let n_blk = numel / 256;
+        let mut raw = vec![0u8; n_blk * 210];
+        for b in 0..n_blk {
+            let off = b * 210;
+            for i in 0..128 {
+                raw[off + i] = ((i * 19 + b * 7 + seed) & 0xFF) as u8;
+            }
+            for i in 0..64 {
+                raw[off + 128 + i] = ((i * 31 + b * 13 + seed) & 0xFF) as u8;
+            }
+            for i in 0..16 {
+                raw[off + 192 + i] = (((i as i8) * 3 - 20) as i8) as u8;
+            }
+            // f16(0.00390625 = 2^-8) = 0x1C00
+            raw[off + 208..off + 210].copy_from_slice(&0x1C00u16.to_le_bytes());
+        }
+        raw
+    };
+    let make_q8_0_payload = |numel: usize, seed: usize| -> Vec<u8> {
+        let n_blk = numel / 32;
+        let mut raw = vec![0u8; n_blk * 34];
+        for b in 0..n_blk {
+            let off = b * 34;
+            // f16(0.0078125 = 2^-7) = 0x2000
+            raw[off..off + 2].copy_from_slice(&0x2000u16.to_le_bytes());
+            for j in 0..32 {
+                let q = (((j + b * 5 + seed) % 63) as i8) - 31;
+                raw[off + 2 + j] = q as u8;
+            }
+        }
+        raw
+    };
+    let make_bf16_payload = |numel: usize, seed: usize| -> Vec<u8> {
+        let vals = det_f32(numel, seed, 0.25);
+        let mut raw = Vec::with_capacity(numel * 2);
+        for v in vals {
+            let hi = (v.to_bits() >> 16) as u16;
+            raw.extend_from_slice(&hi.to_le_bytes());
+        }
+        raw
+    };
+
+    let write_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let align_up = |v: u64, a: u64| (v + a - 1) & !(a - 1);
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    tensors.push((
+        "token_embd.weight".into(),
+        vec![128, 128],
+        GGML_TYPE_BF16,
+        make_bf16_payload(128 * 128, 1),
+    ));
+    let mut expected_l0_qn_neox = Vec::new();
+    let mut expected_l0_wo_q6k = Vec::new();
+    for l in 0..2usize {
+        tensors.push((
+            format!("blk.{l}.attn_norm.weight"),
+            vec![128],
+            GGML_TYPE_F32,
+            f32_to_le_bytes(&vec![1.0f32; 128]),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_q.weight"),
+            vec![128, 256],
+            GGML_TYPE_Q8_0,
+            make_q8_0_payload(256 * 128, 10 + l),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_k.weight"),
+            vec![128, 128],
+            GGML_TYPE_Q8_0,
+            make_q8_0_payload(128 * 128, 20 + l),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_v.weight"),
+            vec![128, 128],
+            GGML_TYPE_Q8_0,
+            make_q8_0_payload(128 * 128, 30 + l),
+        ));
+        let qn_vals = det_f32(64, 40 + l, 1.5);
+        if l == 0 {
+            expected_l0_qn_neox = qn_vals.clone();
+        }
+        tensors.push((
+            format!("blk.{l}.attn_q_norm.weight"),
+            vec![64],
+            GGML_TYPE_F32,
+            f32_to_le_bytes(&qn_vals),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_k_norm.weight"),
+            vec![64],
+            GGML_TYPE_F32,
+            f32_to_le_bytes(&det_f32(64, 50 + l, 1.5)),
+        ));
+        let wo_raw = make_q6k_payload(128 * 256, 60 + l);
+        if l == 0 {
+            expected_l0_wo_q6k = wo_raw.clone();
+        }
+        tensors.push((
+            format!("blk.{l}.attn_output.weight"),
+            vec![256, 128],
+            GGML_TYPE_Q6_K,
+            wo_raw,
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_norm.weight"),
+            vec![128],
+            GGML_TYPE_F32,
+            f32_to_le_bytes(&vec![1.0f32; 128]),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_gate.weight"),
+            vec![128, 256],
+            GGML_TYPE_Q8_0,
+            make_q8_0_payload(256 * 128, 70 + l),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_up.weight"),
+            vec![128, 256],
+            GGML_TYPE_Q8_0,
+            make_q8_0_payload(256 * 128, 80 + l),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_down.weight"),
+            vec![256, 128],
+            GGML_TYPE_Q6_K,
+            make_q6k_payload(128 * 256, 90 + l),
+        ));
+    }
+    tensors.push((
+        "output_norm.weight".into(),
+        vec![128],
+        GGML_TYPE_F32,
+        f32_to_le_bytes(&vec![1.0f32; 128]),
+    ));
+
+    let kvs: Vec<(&str, u32, Vec<u8>)> = vec![
+        ("general.architecture", 8, {
+            let mut b = Vec::new();
+            write_str(&mut b, "qwen3");
+            b
+        }),
+        ("qwen3.embedding_length", 4, 128u32.to_le_bytes().to_vec()),
+        ("qwen3.block_count", 4, 2u32.to_le_bytes().to_vec()),
+        ("qwen3.feed_forward_length", 4, 256u32.to_le_bytes().to_vec()),
+        ("qwen3.attention.head_count", 4, 4u32.to_le_bytes().to_vec()),
+        ("qwen3.attention.head_count_kv", 4, 2u32.to_le_bytes().to_vec()),
+        ("qwen3.attention.key_length", 4, 64u32.to_le_bytes().to_vec()),
+        ("qwen3.attention.value_length", 4, 64u32.to_le_bytes().to_vec()),
+        ("qwen3.vocab_size", 4, 128u32.to_le_bytes().to_vec()),
+    ];
+
+    let align = GGUF_DEFAULT_ALIGNMENT as u64;
+    let mut rel_off = 0u64;
+    let mut offsets = Vec::with_capacity(tensors.len());
+    for (_, _, _, payload) in &tensors {
+        rel_off = align_up(rel_off, align);
+        offsets.push(rel_off);
+        rel_off += payload.len() as u64;
+    }
+
+    let mut file_bytes = Vec::new();
+    file_bytes.extend_from_slice(&GGUF_MAGIC);
+    file_bytes.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    file_bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (k, tag, val_bytes) in &kvs {
+        write_str(&mut file_bytes, k);
+        file_bytes.extend_from_slice(&tag.to_le_bytes());
+        file_bytes.extend_from_slice(val_bytes);
+    }
+    for ((name, ne, gtype, _), &off) in tensors.iter().zip(offsets.iter()) {
+        write_str(&mut file_bytes, name);
+        file_bytes.extend_from_slice(&(ne.len() as u32).to_le_bytes());
+        for &dim in ne {
+            file_bytes.extend_from_slice(&dim.to_le_bytes());
+        }
+        file_bytes.extend_from_slice(&gtype.to_le_bytes());
+        file_bytes.extend_from_slice(&off.to_le_bytes());
+    }
+    let data_start = align_up(file_bytes.len() as u64, align) as usize;
+    file_bytes.resize(data_start, 0);
+    for ((_, _, _, payload), &off) in tensors.iter().zip(offsets.iter()) {
+        let abs = data_start + off as usize;
+        if file_bytes.len() < abs {
+            file_bytes.resize(abs, 0);
+        }
+        file_bytes.extend_from_slice(payload);
+    }
+    std::fs::write(&gguf_path, &file_bytes).unwrap();
+
+    let mut imported_eng =
+        Transformer4BitEngine::new(&ctx, cfg.with_skip_weight_init(true)).unwrap();
+    let info = imported_eng.import_gguf(&gguf_path, stream).unwrap();
+    let _ = std::fs::remove_file(&gguf_path);
+    assert_eq!(info.tensors.len(), tensors.len());
+
+    // Verify q_norm was permuted from NEOX half-split to interleaved
+    let got_qn_bytes = imported_eng
+        .download_weight_bytes("layers.0.q_norm", stream)
+        .unwrap();
+    let got_qn: Vec<f32> = got_qn_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect();
+    let exp_qn = permute_rope_hf_to_interleaved(&expected_l0_qn_neox, 1, 64, 1).unwrap();
+    assert_eq!(got_qn, exp_qn, "q_norm NEOX->interleaved permutation mismatch");
+
+    // Verify Q6_K attn_output dequantized & requantized to Q4 matches direct dequant closely
+    let got_wo_q4 = imported_eng
+        .download_weight_bytes("layers.0.w_o", stream)
+        .unwrap();
+    let got_wo_f32 = dequantize_q4_host(&got_wo_q4, 128 * 256, 32).unwrap();
+    let exp_wo_f32 =
+        dequantize_ggml_tensor_to_f32(GGML_TYPE_Q6_K, &expected_l0_wo_q6k, 128 * 256).unwrap();
+    let mut max_q4_err = 0.0f32;
+    for (&a, &b) in got_wo_f32.iter().zip(exp_wo_f32.iter()) {
+        assert!(a.is_finite());
+        max_q4_err = max_q4_err.max((a - b).abs());
+    }
+    assert!(max_q4_err < 0.25, "Q6_K -> Q4 w_o error too high: {max_q4_err}");
+
+    // Verify imported Qwen3 engine runs DecodeSession cleanly with finite logits
+    let mut imp_sess = DecodeSession::new(&ctx, &imported_eng, 32).unwrap();
+    let _ = imp_sess
+        .prefill(&mut imported_eng, &ctx, &prompt, Some(4))
+        .unwrap();
+    let step0 = imp_sess.step(&mut imported_eng, &ctx, &greedy).unwrap();
+    assert!(step0.logprob.is_finite() && step0.entropy.is_finite());
+
+    for ks in imported_eng.jit_kernel_stats() {
         assert_eq!(ks.jit_stats.spill_stores_bytes, Some(0), "spill_stores {}", ks.name);
         assert_eq!(ks.jit_stats.spill_loads_bytes, Some(0), "spill_loads {}", ks.name);
         assert_eq!(ks.jit_stats.stack_frame_bytes, Some(0), "stack {}", ks.name);

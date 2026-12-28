@@ -44,10 +44,11 @@ pub use checkpoint::{
 pub use decode_kv::{
     chunked_causal_attn_gqa_f16kv_cpu_ref, decode_attn_gqa_f16kv_cpu_ref, decode_attn_smem_bytes,
     emit_chunked_causal_attn_gqa_f16kv_ptx, emit_decode_attn_gqa_f16kv_ptx,
-    emit_rope_split_kv_append_f16_ptx, kv_cache_bytes, rope_split_kv_append_f16_cpu_ref,
-    ChunkedCausalAttnGqaF16KvKernel, ChunkedCausalAttnGqaF16KvLaunchArgs,
-    DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs, RopeSplitKvAppendF16Kernel,
-    RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS,
+    emit_packed_qkv_qk_norm_ptx, emit_rope_split_kv_append_f16_ptx, kv_cache_bytes,
+    packed_qkv_qk_norm_cpu_ref, rope_split_kv_append_f16_cpu_ref, ChunkedCausalAttnGqaF16KvKernel,
+    ChunkedCausalAttnGqaF16KvLaunchArgs, DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs,
+    PackedQkvQkNormKernel, PackedQkvQkNormLaunchArgs, RopeSplitKvAppendF16Kernel,
+    RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS, QK_NORM_THREADS,
 };
 pub use decode_session::{
     sample_from_logits, DecodeSession, DecodeStepOutput, PrefillStats, SampleConfig,
@@ -84,11 +85,14 @@ pub use gemm_q4_f32::{
     emit_gemm_q4_f32_ptx, GemmQ4Config, GemmQ4Kernel, GemmQ4LaunchArgs, GemmQ4Variant,
 };
 pub use gguf::{
-    dequantize_gguf_q4_0_to_f32, quantize_f32_to_gguf_q4_0, read_gguf_info,
-    repack_gguf_q4_0_to_q4, repack_q4_to_gguf_q4_0, GgufExportDType, GgufExportOptions,
-    GgufFileInfo, GgufMetadataValue, GgufTensorInfo, GgufTokenizerMeta, GGML_TYPE_F16,
-    GGML_TYPE_F32, GGML_TYPE_Q4_0, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_Q4_0_BLOCK_BYTES,
-    GGUF_Q4_0_BLOCK_SIZE, GGUF_QUANTIZATION_VERSION, GGUF_VERSION,
+    dequantize_ggml_tensor_to_f32, dequantize_gguf_q4_0_to_f32, ggml_type_block_info,
+    ggml_type_storage_bytes, quantize_f32_to_gguf_q4_0, read_gguf_info, repack_gguf_q4_0_to_q4,
+    repack_q4_to_gguf_q4_0, GgufExportDType, GgufExportOptions, GgufFileInfo, GgufMetadataValue,
+    GgufTensorInfo, GgufTokenizerMeta, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32,
+    GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_K,
+    GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_Q4_0_BLOCK_BYTES, GGUF_Q4_0_BLOCK_SIZE,
+    GGUF_QUANTIZATION_VERSION, GGUF_VERSION,
 };
 pub use grad_accum::{
     accumulate_f16_bits_slice, emit_f16_to_f32_scale_ptx, emit_f32_to_f16_ptx, f16_bits_to_f32,

@@ -968,11 +968,13 @@ struct ExpectedHfTensor {
 
 fn expected_hf_llama_tensors(cfg: &Transformer4BitConfig) -> Vec<ExpectedHfTensor> {
     let d = cfg.d_model;
+    let d_q = cfg.d_q();
     let d_kv = cfg.d_kv();
+    let hd = cfg.head_dim;
     let f = cfg.d_ffn;
     let v = cfg.vocab_size;
 
-    let mut out = Vec::with_capacity(3 + 9 * cfg.n_layers);
+    let mut out = Vec::with_capacity(3 + (if cfg.qk_norm { 11 } else { 9 }) * cfg.n_layers);
     out.push(ExpectedHfTensor {
         name: "model.embed_tokens.weight".into(),
         shape: vec![v, d],
@@ -986,7 +988,7 @@ fn expected_hf_llama_tensors(cfg: &Transformer4BitConfig) -> Vec<ExpectedHfTenso
         });
         out.push(ExpectedHfTensor {
             name: format!("model.layers.{i}.self_attn.q_proj.weight"),
-            shape: vec![d, d],
+            shape: vec![d_q, d],
             is_norm: false,
         });
         out.push(ExpectedHfTensor {
@@ -999,9 +1001,21 @@ fn expected_hf_llama_tensors(cfg: &Transformer4BitConfig) -> Vec<ExpectedHfTenso
             shape: vec![d_kv, d],
             is_norm: false,
         });
+        if cfg.qk_norm {
+            out.push(ExpectedHfTensor {
+                name: format!("model.layers.{i}.self_attn.q_norm.weight"),
+                shape: vec![hd],
+                is_norm: true,
+            });
+            out.push(ExpectedHfTensor {
+                name: format!("model.layers.{i}.self_attn.k_norm.weight"),
+                shape: vec![hd],
+                is_norm: true,
+            });
+        }
         out.push(ExpectedHfTensor {
             name: format!("model.layers.{i}.self_attn.o_proj.weight"),
-            shape: vec![d, d],
+            shape: vec![d, d_q],
             is_norm: false,
         });
         out.push(ExpectedHfTensor {
@@ -1357,6 +1371,7 @@ impl Transformer4BitEngine {
             let mut gpu_buf = vec![0u8; max_gpu_weight_bytes];
 
             let d = cfg.d_model;
+            let d_q = cfg.d_q();
             let d_kv = cfg.d_kv();
             let d_qkv = cfg.d_qkv();
             let f = cfg.d_ffn;
@@ -1421,7 +1436,7 @@ impl Transformer4BitEngine {
                     let raw = &mut gpu_buf[..desc.byte_size];
                     self.download_weight_into(&name, raw, stream)?;
 
-                    let q_numel = d * d;
+                    let q_numel = d_q * d;
                     let kv_numel = d_kv * d;
                     let total_qkv = d_qkv * d;
 
@@ -1470,13 +1485,36 @@ impl Transformer4BitEngine {
                     )?;
                 }
 
+                // Optional Qwen3 q_norm / k_norm
+                if cfg.qk_norm {
+                    for (local_field, hf_field) in [
+                        ("q_norm", "self_attn.q_norm.weight"),
+                        ("k_norm", "self_attn.k_norm.weight"),
+                    ] {
+                        let name = format!("layers.{i}.{local_field}");
+                        let desc = self.weight_descriptor(&name).unwrap();
+                        let raw = &mut gpu_buf[..desc.byte_size];
+                        self.download_weight_into(&name, raw, stream)?;
+                        let mut vals = f32_slice_from_le_bytes(raw)?;
+                        if opts.permute_rope_for_hf {
+                            vals = permute_rope_interleaved_to_hf(&vals, 1, cfg.head_dim, 1)?;
+                        }
+                        let payload = encode_f32_for_safetensors(&vals, norm_dt)?;
+                        write_tensor(
+                            &mut writer,
+                            &format!("model.layers.{i}.{hf_field}"),
+                            &payload,
+                        )?;
+                    }
+                }
+
                 // o_proj
                 {
                     let name = format!("layers.{i}.w_o");
                     let desc = self.weight_descriptor(&name).unwrap();
                     let raw = &mut gpu_buf[..desc.byte_size];
                     self.download_weight_into(&name, raw, stream)?;
-                    let vals = dequantize_q4_host(raw, d * d, gs)?;
+                    let vals = dequantize_q4_host(raw, d * d_q, gs)?;
                     let payload = encode_f32_for_safetensors(&vals, weight_dt)?;
                     write_tensor(
                         &mut writer,
@@ -1654,6 +1692,7 @@ impl Transformer4BitEngine {
 
         // 3. Streaming upload pass
         let d = cfg.d_model;
+        let d_q = cfg.d_q();
         let d_kv = cfg.d_kv();
         let f = cfg.d_ffn;
         let gs = cfg.q4_group_size;
@@ -1712,12 +1751,33 @@ impl Transformer4BitEngine {
                     &format!("model.layers.{i}.self_attn.v_proj.weight"),
                 )?;
 
-                let mut fused_f32 = Vec::with_capacity((d + 2 * d_kv) * d);
+                let mut fused_f32 = Vec::with_capacity((d_q + 2 * d_kv) * d);
                 fused_f32.extend_from_slice(&q);
                 fused_f32.extend_from_slice(&k);
                 fused_f32.extend_from_slice(&v);
                 let qkv_q4 = quantize_q4_host(&fused_f32, gs)?;
                 self.upload_weight_bytes(&format!("layers.{i}.w_qkv"), &qkv_q4, stream)?;
+            }
+
+            if cfg.qk_norm {
+                for (local_field, hf_field) in [
+                    ("q_norm", "self_attn.q_norm.weight"),
+                    ("k_norm", "self_attn.k_norm.weight"),
+                ] {
+                    let mut vals = read_safetensors_tensor_f32(
+                        &mut file,
+                        &header,
+                        &format!("model.layers.{i}.{hf_field}"),
+                    )?;
+                    if permute_rope_from_hf {
+                        vals = permute_rope_hf_to_interleaved(&vals, 1, cfg.head_dim, 1)?;
+                    }
+                    self.upload_weight_bytes(
+                        &format!("layers.{i}.{local_field}"),
+                        &f32_slice_to_le_bytes(&vals),
+                        stream,
+                    )?;
+                }
             }
 
             // o_proj -> w_o (Q4Block)
@@ -1877,6 +1937,7 @@ impl Transformer4BitEngine {
         };
 
         let d = cfg.d_model;
+        let d_q = cfg.d_q();
         let d_kv = cfg.d_kv();
         let f_dim = cfg.d_ffn;
         let gs = cfg.q4_group_size;
@@ -1914,12 +1975,28 @@ impl Transformer4BitEngine {
                     k = permute_rope_hf_to_interleaved(&k, cfg.n_kv_heads, cfg.head_dim, d)?;
                 }
                 let v = read_tensor(&format!("model.layers.{i}.self_attn.v_proj.weight"))?;
-                let mut fused_f32 = Vec::with_capacity((d + 2 * d_kv) * d);
+                let mut fused_f32 = Vec::with_capacity((d_q + 2 * d_kv) * d);
                 fused_f32.extend_from_slice(&q);
                 fused_f32.extend_from_slice(&k);
                 fused_f32.extend_from_slice(&v);
                 let qkv_q4 = quantize_q4_host(&fused_f32, gs)?;
                 self.upload_weight_bytes(&format!("layers.{i}.w_qkv"), &qkv_q4, stream)?;
+            }
+            if cfg.qk_norm {
+                for (local_field, hf_field) in [
+                    ("q_norm", "self_attn.q_norm.weight"),
+                    ("k_norm", "self_attn.k_norm.weight"),
+                ] {
+                    let mut vals = read_tensor(&format!("model.layers.{i}.{hf_field}"))?;
+                    if permute_rope_from_hf {
+                        vals = permute_rope_hf_to_interleaved(&vals, 1, cfg.head_dim, 1)?;
+                    }
+                    self.upload_weight_bytes(
+                        &format!("layers.{i}.{local_field}"),
+                        &f32_slice_to_le_bytes(&vals),
+                        stream,
+                    )?;
+                }
             }
             {
                 let wo = read_tensor(&format!("model.layers.{i}.self_attn.o_proj.weight"))?;

@@ -85,6 +85,7 @@ fn mha_cfg(arch: TargetArch, q4_group_size: usize) -> Transformer4BitConfig {
         arch,
         inference_only: false,
         skip_weight_init: false,
+        qk_norm: false,
     }
 }
 
@@ -118,6 +119,7 @@ fn gqa_cfg(arch: TargetArch) -> Transformer4BitConfig {
         arch,
         inference_only: false,
         skip_weight_init: false,
+        qk_norm: false,
     }
 }
 

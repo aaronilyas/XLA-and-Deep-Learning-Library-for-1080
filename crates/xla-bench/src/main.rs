@@ -3858,6 +3858,7 @@ fn make_highcap_cfg(
         arch,
         inference_only: false,
         skip_weight_init: false,
+        qk_norm: false,
     }
 }
 

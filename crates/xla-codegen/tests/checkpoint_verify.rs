@@ -78,6 +78,7 @@ fn small_cfg(arch: TargetArch) -> Transformer4BitConfig {
         arch,
         inference_only: false,
         skip_weight_init: false,
+        qk_norm: false,
     }
 }
 

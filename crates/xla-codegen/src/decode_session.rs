@@ -349,6 +349,7 @@ pub struct DecodeSession {
     head_dim: usize,
     vocab_size: usize,
     d_model: usize,
+    qk_norm: bool,
 }
 
 impl DecodeSession {
@@ -406,6 +407,7 @@ impl DecodeSession {
             head_dim: cfg.head_dim,
             vocab_size: cfg.vocab_size,
             d_model: cfg.d_model,
+            qk_norm: cfg.qk_norm,
         })
     }
 
@@ -417,21 +419,24 @@ impl DecodeSession {
             || cfg.head_dim != self.head_dim
             || cfg.vocab_size != self.vocab_size
             || cfg.d_model != self.d_model
+            || cfg.qk_norm != self.qk_norm
         {
             return Err(CodegenError::InvalidConfig(format!(
-                "DecodeSession architecture mismatch: session has (L={}, H={}, H_kv={}, D_h={}, V={}, D={}), engine has (L={}, H={}, H_kv={}, D_h={}, V={}, D={})",
+                "DecodeSession architecture mismatch: session has (L={}, H={}, H_kv={}, D_h={}, V={}, D={}, qk_norm={}), engine has (L={}, H={}, H_kv={}, D_h={}, V={}, D={}, qk_norm={})",
                 self.n_layers,
                 self.n_heads,
                 self.n_kv_heads,
                 self.head_dim,
                 self.vocab_size,
                 self.d_model,
+                self.qk_norm,
                 cfg.n_layers,
                 cfg.n_heads,
                 cfg.n_kv_heads,
                 cfg.head_dim,
                 cfg.vocab_size,
                 cfg.d_model,
+                cfg.qk_norm,
             )));
         }
         Ok(())

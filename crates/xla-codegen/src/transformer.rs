@@ -35,8 +35,9 @@ use xla_runtime::{
 use crate::arch::{occupancy_from_jit_stats, OccupancyInfo, TargetArch};
 use crate::decode_kv::{
     kv_cache_bytes, ChunkedCausalAttnGqaF16KvKernel, ChunkedCausalAttnGqaF16KvLaunchArgs,
-    DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs, RopeSplitKvAppendF16Kernel,
-    RopeSplitKvAppendLaunchArgs, DECODE_ATTN_THREADS, DECODE_THREADS,
+    DecodeAttnGqaF16KvKernel, DecodeAttnGqaF16KvLaunchArgs, PackedQkvQkNormKernel,
+    PackedQkvQkNormLaunchArgs, RopeSplitKvAppendF16Kernel, RopeSplitKvAppendLaunchArgs,
+    DECODE_ATTN_THREADS, DECODE_THREADS, QK_NORM_THREADS,
 };
 use crate::embedding_q4::{EmbeddingFwdQ4F16Kernel, EmbeddingFwdQ4Kernel, EMBEDDING_Q4_THREADS};
 use crate::epilogue::EpilogueKind;
@@ -4988,6 +4989,10 @@ pub struct Transformer4BitConfig {
     /// (for fast engine reconstruction immediately followed by [`Transformer4BitEngine::import_raw_weights`]
     /// or [`Transformer4BitEngine::load_weights`]).
     pub skip_weight_init: bool,
+    /// When `true`, enables per-head QK-RMSNorm (`q_norm` and `k_norm` of shape `[head_dim]` F32)
+    /// applied to Q and K projections immediately after `w_qkv` and before RoPE / attention
+    /// (e.g., Qwen3 architecture).
+    pub qk_norm: bool,
 }
 
 impl Transformer4BitConfig {
@@ -5028,6 +5033,7 @@ impl Transformer4BitConfig {
             arch,
             inference_only: false,
             skip_weight_init: false,
+            qk_norm: false,
         }
     }
 
@@ -5066,6 +5072,7 @@ impl Transformer4BitConfig {
             arch,
             inference_only: false,
             skip_weight_init: false,
+            qk_norm: false,
         }
     }
 
@@ -5168,6 +5175,13 @@ impl Transformer4BitConfig {
         self
     }
 
+    /// Enables or disables per-head QK-RMSNorm (Qwen3-style `q_norm` / `k_norm`).
+    #[inline]
+    pub const fn with_qk_norm(mut self, enabled: bool) -> Self {
+        self.qk_norm = enabled;
+        self
+    }
+
     /// Returns `true` if layer `layer_idx` skips RoPE (NoPE layer).
     #[inline]
     pub const fn is_nope_layer(&self, layer_idx: usize) -> bool {
@@ -5244,12 +5258,6 @@ impl Transformer4BitConfig {
                 self.head_dim
             )));
         }
-        if self.d_model != self.n_heads * self.head_dim {
-            return Err(CodegenError::InvalidConfig(format!(
-                "d_model ({}) must equal n_heads ({}) * head_dim ({})",
-                self.d_model, self.n_heads, self.head_dim
-            )));
-        }
         if !self.n_heads.is_multiple_of(self.n_kv_heads) {
             return Err(CodegenError::InvalidConfig(format!(
                 "n_heads ({}) must be divisible by n_kv_heads ({})",
@@ -5259,6 +5267,20 @@ impl Transformer4BitConfig {
         if self.q4_group_size < 2 || !self.q4_group_size.is_multiple_of(2) {
             return Err(CodegenError::InvalidConfig(format!(
                 "q4_group_size ({}) must be >= 2 and even",
+                self.q4_group_size
+            )));
+        }
+        if !self.d_model.is_multiple_of(self.q4_group_size)
+            || !self.d_q().is_multiple_of(self.q4_group_size)
+            || !self.d_kv().is_multiple_of(self.q4_group_size)
+            || !self.d_ffn.is_multiple_of(self.q4_group_size)
+        {
+            return Err(CodegenError::InvalidConfig(format!(
+                "d_model ({}), d_q ({}), d_kv ({}), and d_ffn ({}) must all be divisible by q4_group_size ({})",
+                self.d_model,
+                self.d_q(),
+                self.d_kv(),
+                self.d_ffn,
                 self.q4_group_size
             )));
         }
@@ -5326,6 +5348,12 @@ impl Transformer4BitConfig {
         Ok(())
     }
 
+    /// Query projection width `n_heads * head_dim` (may differ from `d_model`, e.g., Qwen3-4B).
+    #[inline]
+    pub const fn d_q(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
     #[inline]
     pub const fn d_kv(&self) -> usize {
         self.n_kv_heads * self.head_dim
@@ -5334,7 +5362,7 @@ impl Transformer4BitConfig {
     /// Fused QKV output feature width `D_q + 2 * D_kv`.
     #[inline]
     pub const fn d_qkv(&self) -> usize {
-        self.d_model + 2 * self.d_kv()
+        self.d_q() + 2 * self.d_kv()
     }
 
     #[inline]
@@ -5344,12 +5372,18 @@ impl Transformer4BitConfig {
 
     /// Returns `(total_params, q4_params, f32_params)`.
     pub fn param_count(&self) -> (usize, usize, usize) {
+        let d_q = self.d_q();
         let d_kv = self.d_kv();
-        let per_layer_q4 = 2 * self.d_model * self.d_model
+        let per_layer_q4 = 2 * d_q * self.d_model
             + 2 * d_kv * self.d_model
             + 3 * self.d_ffn * self.d_model;
         let emb_params = self.vocab_size * self.d_model;
-        let norm_params = (2 * self.n_layers + 1) * self.d_model;
+        let qk_norm_params = if self.qk_norm {
+            self.n_layers * 2 * self.head_dim
+        } else {
+            0
+        };
+        let norm_params = (2 * self.n_layers + 1) * self.d_model + qk_norm_params;
         let (q4_params, f32_params) = if self.tie_embeddings {
             // Single shared Q4 [V, D] matrix for both w_emb and w_lm.
             (self.n_layers * per_layer_q4 + emb_params, norm_params)
@@ -5370,8 +5404,9 @@ impl Transformer4BitConfig {
     /// `6 * T * linear_params` for all linear projections (`fwd + dX + dW`) plus causal
     /// FlashAttention FLOPs `n_layers * B * H_q * N^2 * D * (2 fwd + 5 bwd)`.
     pub fn estimated_flops_per_step(&self) -> f64 {
+        let d_q = self.d_q();
         let d_kv = self.d_kv();
-        let per_layer_q4 = 2 * self.d_model * self.d_model
+        let per_layer_q4 = 2 * d_q * self.d_model
             + 2 * d_kv * self.d_model
             + 3 * self.d_ffn * self.d_model;
         let linear_params = self.n_layers * per_layer_q4 + self.vocab_size * self.d_model;
@@ -5578,6 +5613,11 @@ pub(crate) struct LayerParams {
     pub(crate) gamma1: ParamBuffers,
     /// Fused QKV weight `[D_q + 2*D_kv, D]` (rows: `[W_q; W_k; W_v]`).
     pub(crate) w_qkv: ParamBuffers,
+    /// Optional per-head Q RMSNorm weight `[head_dim]` F32 (`Some` when `qk_norm == true`).
+    pub(crate) q_norm: Option<ParamBuffers>,
+    /// Optional per-head K RMSNorm weight `[head_dim]` F32 (`Some` when `qk_norm == true`).
+    pub(crate) k_norm: Option<ParamBuffers>,
+    /// Output projection weight `[D, D_q]`.
     pub(crate) w_o: ParamBuffers,
     pub(crate) gamma2: ParamBuffers,
     /// Fused Gate+Up weight `[2*F, D]` (rows: `[W_gate; W_up]`).
@@ -5637,6 +5677,7 @@ impl LayerWorkOffsets {
     fn plan(p: &mut BumpPlanner, cfg: &Transformer4BitConfig, save_cheap_acts: bool) -> Self {
         let t = cfg.num_tokens();
         let td = t * cfg.d_model * 4;
+        let td_q = t * cfg.d_q() * 4;
         let resid_elem_bytes = if cfg.f16_residual { 2 } else { 4 };
         let td_resid = t * cfg.d_model * resid_elem_bytes;
         let tqkv = t * cfg.d_qkv() * 4;
@@ -5657,7 +5698,7 @@ impl LayerWorkOffsets {
                 None
             },
             qkv: p.alloc(tqkv),
-            attn_o: p.alloc(td),
+            attn_o: p.alloc(td_q),
             attn_lse: p.alloc(lse_b),
             x_mid: p.alloc(td_resid),
             inv_rms2: p.alloc(t_f32),
@@ -5765,6 +5806,8 @@ impl ActivationPlan {
     ) -> Self {
         let t = cfg.num_tokens();
         let d = cfg.d_model;
+        let d_q = cfg.d_q();
+        let d_max = d.max(d_q);
         let d_qkv = cfg.d_qkv();
         let f = cfg.d_ffn;
         let two_f = 2 * f;
@@ -5797,9 +5840,9 @@ impl ActivationPlan {
             // Compact Region 3: ONLY forward/eval/decode buffers (zero backward/optimizer scratch!)
             let mut r3_base = BumpPlanner::new();
             let loss_scalar_r = r3_base.alloc(4);
-            let x_norm_r = r3_base.alloc(t * d * 4);
-            let d_x_r = r3_base.alloc(t * d * 4);
-            let d_branch_r = r3_base.alloc(t * d * 4);
+            let x_norm_r = r3_base.alloc(t * d_max * 4);
+            let d_x_r = r3_base.alloc(t * d_max * 4);
+            let d_branch_r = r3_base.alloc(t * d_max * 4);
             let phase_base = r3_base.total_aligned();
 
             let mut p_lm = BumpPlanner { cursor: phase_base };
@@ -5808,7 +5851,7 @@ impl ActivationPlan {
             let phase_lm_end = p_lm.total_aligned();
 
             let mut p_layer = BumpPlanner { cursor: phase_base };
-            let dqkv_r = p_layer.alloc(t * d_qkv * 4);
+            let dqkv_r = p_layer.alloc(t * d_qkv.max(d) * 4);
             let d_vec_r = p_layer.alloc(flash_attn_workspace_bytes(
                 cfg.batch_size as u32,
                 cfg.n_heads as u32,
@@ -5889,12 +5932,12 @@ impl ActivationPlan {
             } else {
                 (None, None)
             };
-        let x_norm_r = r3_base.alloc(t * d * 4);
-        let d_x_r = r3_base.alloc(t * d * 4);
-        let d_branch_r = r3_base.alloc(t * d * 4);
+        let x_norm_r = r3_base.alloc(t * d_max * 4);
+        let d_x_r = r3_base.alloc(t * d_max * 4);
+        let d_branch_r = r3_base.alloc(t * d_max * 4);
         let adafactor_scratch_r = if cfg.optimizer_kind.is_adafactor() {
             let max_rows = v.max(two_f).max(d_qkv).max(d);
-            let max_cols = d.max(f);
+            let max_cols = d.max(d_q).max(f);
             Some(r3_base.alloc(adafactor_scratch_bytes(max_rows, max_cols)))
         } else {
             None
@@ -5903,7 +5946,7 @@ impl ActivationPlan {
             let max_param_numel = (v * d)
                 .max(two_f * d)
                 .max(d_qkv * d)
-                .max(d * d)
+                .max(d * d_q)
                 .max(d * f)
                 .max(d);
             let bytes = offload_vram_staging_bytes(cfg.optimizer_kind, max_param_numel)
@@ -5934,7 +5977,7 @@ impl ActivationPlan {
         // Phase_Layer: active during Forward layers (swiglu/ckpt_work), Final RMSNorm bwd
         // (dgamma_scratch, strictly after Phase_LM finishes), and Layer Backward l = L-1..=0.
         let mut p_layer = BumpPlanner { cursor: phase_base };
-        let dqkv_r = p_layer.alloc(t * d_qkv * 4);
+        let dqkv_r = p_layer.alloc(t * d_qkv.max(d) * 4);
         let d_vec_r = p_layer.alloc(flash_attn_workspace_bytes(
             cfg.batch_size as u32,
             cfg.n_heads as u32,
@@ -5948,7 +5991,7 @@ impl ActivationPlan {
             None
         };
         let (dw_scratch_r, dgamma_scratch_r) = if cfg.streaming_optimizer {
-            let dw_numel = (d_qkv * d).max(d * d).max(two_f * d).max(d * f);
+            let dw_numel = (d_qkv * d).max(d * d_q).max(two_f * d).max(d * f);
             (
                 Some(p_layer.alloc(dw_numel * 4)),
                 Some(p_layer.alloc(d * 4)),
@@ -6291,7 +6334,9 @@ fn opt_host_state_bytes(kind: OptimizerKind, numel: usize) -> usize {
 pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<TransformerMemoryStats> {
     cfg.validate()?;
     let d = cfg.d_model;
+    let d_q = cfg.d_q();
     let d_qkv = cfg.d_qkv();
+    let hd = cfg.head_dim;
     let f = cfg.d_ffn;
     let two_f = 2 * f;
     let v = cfg.vocab_size;
@@ -6313,7 +6358,11 @@ pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<Transforme
     for _ in 0..cfg.n_layers {
         let _ = r1_w.alloc(f32_bytes(d));
         let _ = r1_w.alloc(q4_bytes(d_qkv * d)?);
-        let _ = r1_w.alloc(q4_bytes(d * d)?);
+        if cfg.qk_norm {
+            let _ = r1_w.alloc(f32_bytes(hd));
+            let _ = r1_w.alloc(f32_bytes(hd));
+        }
+        let _ = r1_w.alloc(q4_bytes(d * d_q)?);
         let _ = r1_w.alloc(f32_bytes(d));
         let _ = r1_w.alloc(q4_bytes(two_f * d)?);
         let _ = r1_w.alloc(q4_bytes(d * f)?);
@@ -6361,7 +6410,11 @@ pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<Transforme
         for _ in 0..cfg.n_layers {
             let _ = r1_g.alloc(f32_bytes(d));
             let _ = r1_g.alloc(f32_bytes(d_qkv * d));
-            let _ = r1_g.alloc(f32_bytes(d * d));
+            if cfg.qk_norm {
+                let _ = r1_g.alloc(f32_bytes(hd));
+                let _ = r1_g.alloc(f32_bytes(hd));
+            }
+            let _ = r1_g.alloc(f32_bytes(d * d_q));
             let _ = r1_g.alloc(f32_bytes(d));
             let _ = r1_g.alloc(f32_bytes(two_f * d));
             let _ = r1_g.alloc(f32_bytes(d * f));
@@ -6395,7 +6448,11 @@ pub fn plan_transformer_memory(cfg: &Transformer4BitConfig) -> Result<Transforme
     for _ in 0..cfg.n_layers {
         add_opt(d, 1, d, false);
         add_opt(d_qkv * d, d_qkv, d, true);
-        add_opt(d * d, d, d, true);
+        if cfg.qk_norm {
+            add_opt(hd, 1, hd, false);
+            add_opt(hd, 1, hd, false);
+        }
+        add_opt(d * d_q, d, d_q, true);
         add_opt(d, 1, d, false);
         add_opt(two_f * d, two_f, d, true);
         add_opt(d * f, d, f, true);
@@ -6517,6 +6574,7 @@ pub struct Transformer4BitEngine {
     swiglu_bwd_f16: Option<SwiGluBwdF16Kernel>,
     add_inplace: Option<AddInplaceKernel>,
     sparse_ce: Option<SparseCrossEntropyFwdBwdKernel>,
+    qk_norm_kernel: Option<PackedQkvQkNormKernel>,
     // Lazily compiled on first use so baseline engine creation pays zero extra JIT/VRAM cost.
     sparse_weighted_ce: Option<SparseWeightedCeFwdBwdKernel>,
     rope_kv_append: Option<RopeSplitKvAppendF16Kernel>,
@@ -6722,11 +6780,22 @@ impl Transformer4BitEngine {
         } else {
             Some(SparseCrossEntropyFwdBwdKernel::compile(ctx, cfg.arch)?)
         };
+        let qk_norm_kernel = if cfg.qk_norm {
+            Some(PackedQkvQkNormKernel::compile(
+                ctx,
+                cfg.arch,
+                cfg.head_dim as u32,
+            )?)
+        } else {
+            None
+        };
 
         // 2. Plan Region 1 (Weights -> Grads -> Optimizer m & v)
         let mut r1_weights = BumpPlanner::new();
         let d = cfg.d_model;
+        let d_q = cfg.d_q();
         let d_qkv = cfg.d_qkv();
+        let hd = cfg.head_dim;
         let f = cfg.d_ffn;
         let two_f = 2 * f;
         let v = cfg.vocab_size;
@@ -6745,14 +6814,15 @@ impl Transformer4BitEngine {
         };
         let mut layer_w_r = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
-            layer_w_r.push((
-                r1_weights.alloc(f32_bytes(d)),
-                r1_weights.alloc(q4_bytes(d_qkv * d)?),
-                r1_weights.alloc(q4_bytes(d * d)?),
-                r1_weights.alloc(f32_bytes(d)),
-                r1_weights.alloc(q4_bytes(two_f * d)?),
-                r1_weights.alloc(q4_bytes(d * f)?),
-            ));
+            let g1 = r1_weights.alloc(f32_bytes(d));
+            let wqkv = r1_weights.alloc(q4_bytes(d_qkv * d)?);
+            let qn = cfg.qk_norm.then(|| r1_weights.alloc(f32_bytes(hd)));
+            let kn = cfg.qk_norm.then(|| r1_weights.alloc(f32_bytes(hd)));
+            let wo = r1_weights.alloc(q4_bytes(d * d_q)?);
+            let g2 = r1_weights.alloc(f32_bytes(d));
+            let wgu = r1_weights.alloc(q4_bytes(two_f * d)?);
+            let wd = r1_weights.alloc(q4_bytes(d * f)?);
+            layer_w_r.push((g1, wqkv, qn, kn, wo, g2, wgu, wd));
         }
         let gamma_final_w_r = r1_weights.alloc(f32_bytes(d));
         let w_lm_w_r = r1_weights.alloc(q4_bytes(v * d)?);
@@ -6763,7 +6833,7 @@ impl Transformer4BitEngine {
             if cfg.streaming_optimizer || cfg.inference_only {
                 (
                     None,
-                    vec![(None, None, None, None, None, None); cfg.n_layers],
+                    vec![(None, None, None, None, None, None, None, None); cfg.n_layers],
                     None,
                     None,
                     region1_weights_bytes,
@@ -6780,14 +6850,15 @@ impl Transformer4BitEngine {
                 };
                 let mut layer_g_r = Vec::with_capacity(cfg.n_layers);
                 for _ in 0..cfg.n_layers {
-                    layer_g_r.push((
-                        Some(r1_grad.alloc(f32_bytes(d))),
-                        Some(r1_grad.alloc(f32_bytes(d_qkv * d))),
-                        Some(r1_grad.alloc(f32_bytes(d * d))),
-                        Some(r1_grad.alloc(f32_bytes(d))),
-                        Some(r1_grad.alloc(f32_bytes(two_f * d))),
-                        Some(r1_grad.alloc(f32_bytes(d * f))),
-                    ));
+                    let g1 = Some(r1_grad.alloc(f32_bytes(d)));
+                    let wqkv = Some(r1_grad.alloc(f32_bytes(d_qkv * d)));
+                    let qn = cfg.qk_norm.then(|| r1_grad.alloc(f32_bytes(hd)));
+                    let kn = cfg.qk_norm.then(|| r1_grad.alloc(f32_bytes(hd)));
+                    let wo = Some(r1_grad.alloc(f32_bytes(d * d_q)));
+                    let g2 = Some(r1_grad.alloc(f32_bytes(d)));
+                    let wgu = Some(r1_grad.alloc(f32_bytes(two_f * d)));
+                    let wd = Some(r1_grad.alloc(f32_bytes(d * f)));
+                    layer_g_r.push((g1, wqkv, qn, kn, wo, g2, wgu, wd));
                 }
                 let gamma_final_g_r = Some(r1_grad.alloc(f32_bytes(d)));
                 let w_lm_g_r = Some(r1_grad.alloc(f32_bytes(v * d)));
@@ -6828,14 +6899,19 @@ impl Transformer4BitEngine {
         };
         let mut layer_mv_r = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
-            layer_mv_r.push((
-                alloc_mv(&mut r1_opt, d, 1, d, false),
-                alloc_mv(&mut r1_opt, d_qkv * d, d_qkv, d, true),
-                alloc_mv(&mut r1_opt, d * d, d, d, true),
-                alloc_mv(&mut r1_opt, d, 1, d, false),
-                alloc_mv(&mut r1_opt, two_f * d, two_f, d, true),
-                alloc_mv(&mut r1_opt, d * f, d, f, true),
-            ));
+            let g1 = alloc_mv(&mut r1_opt, d, 1, d, false);
+            let wqkv = alloc_mv(&mut r1_opt, d_qkv * d, d_qkv, d, true);
+            let qn = cfg
+                .qk_norm
+                .then(|| alloc_mv(&mut r1_opt, hd, 1, hd, false));
+            let kn = cfg
+                .qk_norm
+                .then(|| alloc_mv(&mut r1_opt, hd, 1, hd, false));
+            let wo = alloc_mv(&mut r1_opt, d * d_q, d, d_q, true);
+            let g2 = alloc_mv(&mut r1_opt, d, 1, d, false);
+            let wgu = alloc_mv(&mut r1_opt, two_f * d, two_f, d, true);
+            let wd = alloc_mv(&mut r1_opt, d * f, d, f, true);
+            layer_mv_r.push((g1, wqkv, qn, kn, wo, g2, wgu, wd));
         }
         let mv_gamma_final_r = alloc_mv(&mut r1_opt, d, 1, d, false);
         let mv_w_lm_r = alloc_mv(&mut r1_opt, v * d, v, d, true);
@@ -6921,13 +6997,29 @@ impl Transformer4BitEngine {
             let lw = layer_w_r[l];
             let lg = layer_g_r[l];
             let lmv = layer_mv_r[l];
+            let gamma1 = mk_param(lw.0, lg.0, lmv.0, d, 1, d)?;
+            let w_qkv = mk_param(lw.1, lg.1, lmv.1, d_qkv * d, d_qkv, d)?;
+            let q_norm = match (lw.2, lmv.2) {
+                (Some(w), Some(mv)) => Some(mk_param(w, lg.2, mv, hd, 1, hd)?),
+                _ => None,
+            };
+            let k_norm = match (lw.3, lmv.3) {
+                (Some(w), Some(mv)) => Some(mk_param(w, lg.3, mv, hd, 1, hd)?),
+                _ => None,
+            };
+            let w_o = mk_param(lw.4, lg.4, lmv.4, d * d_q, d, d_q)?;
+            let gamma2 = mk_param(lw.5, lg.5, lmv.5, d, 1, d)?;
+            let w_gate_up = mk_param(lw.6, lg.6, lmv.6, two_f * d, two_f, d)?;
+            let w_down = mk_param(lw.7, lg.7, lmv.7, d * f, d, f)?;
             layers.push(LayerParams {
-                gamma1: mk_param(lw.0, lg.0, lmv.0, d, 1, d)?,
-                w_qkv: mk_param(lw.1, lg.1, lmv.1, d_qkv * d, d_qkv, d)?,
-                w_o: mk_param(lw.2, lg.2, lmv.2, d * d, d, d)?,
-                gamma2: mk_param(lw.3, lg.3, lmv.3, d, 1, d)?,
-                w_gate_up: mk_param(lw.4, lg.4, lmv.4, two_f * d, two_f, d)?,
-                w_down: mk_param(lw.5, lg.5, lmv.5, d * f, d, f)?,
+                gamma1,
+                w_qkv,
+                q_norm,
+                k_norm,
+                w_o,
+                gamma2,
+                w_gate_up,
+                w_down,
             });
         }
         let gamma_final = mk_param(gamma_final_w_r, gamma_final_g_r, mv_gamma_final_r, d, 1, d)?;
@@ -7039,6 +7131,7 @@ impl Transformer4BitEngine {
             swiglu_bwd_f16,
             add_inplace,
             sparse_ce,
+            qk_norm_kernel,
             sparse_weighted_ce: None,
             rope_kv_append: None,
             decode_attn: None,
@@ -7084,9 +7177,11 @@ impl Transformer4BitEngine {
         // Deterministic well-conditioned Transformer weight init
         let mut rng = SplitMix64::new(0x584C_4131_3038_3042);
         let d = self.cfg.d_model;
+        let d_q = self.cfg.d_q();
         let f = self.cfg.d_ffn;
         let resid_scale = 1.0 / ((2.0 * self.cfg.n_layers as f32).sqrt());
         let bound_d = (1.0 / (d as f32).sqrt()).min(0.08);
+        let bound_dq = (1.0 / (d_q as f32).sqrt()).min(0.08);
         let bound_f = (1.0 / (f as f32).sqrt()).min(0.08);
         let gs = self.cfg.q4_group_size;
 
@@ -7146,10 +7241,17 @@ impl Transformer4BitEngine {
         }
 
         let ones_d = vec![1.0f32; d];
+        let ones_hd = vec![1.0f32; self.cfg.head_dim];
         for lp in &self.layers {
             upload_f32(lp.gamma1.w, &ones_d)?;
             upload_q4_rng(&mut rng, lp.w_qkv.w, lp.w_qkv.numel, bound_d)?;
-            upload_q4_rng(&mut rng, lp.w_o.w, lp.w_o.numel, bound_d * resid_scale)?;
+            if let Some(qn) = lp.q_norm {
+                upload_f32(qn.w, &ones_hd)?;
+            }
+            if let Some(kn) = lp.k_norm {
+                upload_f32(kn.w, &ones_hd)?;
+            }
+            upload_q4_rng(&mut rng, lp.w_o.w, lp.w_o.numel, bound_dq * resid_scale)?;
             upload_f32(lp.gamma2.w, &ones_d)?;
             upload_q4_rng(&mut rng, lp.w_gate_up.w, lp.w_gate_up.numel, bound_d)?;
             upload_q4_rng(&mut rng, lp.w_down.w, lp.w_down.numel, bound_f * resid_scale)?;
@@ -7682,6 +7784,15 @@ impl Transformer4BitEngine {
                 k.smem_bytes(),
             );
         }
+        if let Some(ref k) = self.qk_norm_kernel {
+            push(
+                "packed_qkv_qk_norm",
+                k.jit_stats(),
+                k.occupancy(),
+                QK_NORM_THREADS,
+                0,
+            );
+        }
         stats
     }
 
@@ -7910,6 +8021,7 @@ impl Transformer4BitEngine {
         let a = self.arena.arena();
         let t = self.cfg.num_tokens() as u32;
         let d = self.cfg.d_model as u32;
+        let d_q = self.cfg.d_q() as u32;
         let d_qkv = self.cfg.d_qkv() as u32;
         let f = self.cfg.d_ffn as u32;
         let two_f = 2 * f;
@@ -7994,6 +8106,29 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::FwdGemm)?;
             }
 
+            // 1b. Optional Qwen3 per-head QK-RMSNorm in-place on packed QKV before RoPE / attention
+            if let Some(ref qk_k) = self.qk_norm_kernel {
+                let qn = lp.q_norm.expect("q_norm allocated when qk_norm=true").w;
+                let kn = lp.k_norm.expect("k_norm allocated when qk_norm=true").w;
+                qk_k.launch(
+                    a,
+                    stream,
+                    &PackedQkvQkNormLaunchArgs {
+                        qkv: work.qkv,
+                        q_norm: qn,
+                        k_norm: kn,
+                        num_tokens: t,
+                        n_heads: self.cfg.n_heads as u32,
+                        n_kv_heads: self.cfg.n_kv_heads as u32,
+                        head_dim: self.cfg.head_dim as u32,
+                        rms_eps: self.cfg.rms_eps,
+                    },
+                )?;
+                if let Some(p) = prof.as_deref_mut() {
+                    p.mark(ProfBucket::NormsSwiglu)?;
+                }
+            }
+
             // 2. Causal RoPE FlashAttention-2 Forward (zero-copy strided packed QKV Bnhd)
             let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
                 work.qkv,
@@ -8024,7 +8159,7 @@ impl Transformer4BitEngine {
                 p.mark(ProfBucket::FwdAttn)?;
             }
 
-            // 3. O projection (Q4 NT) -> tmp.d_branch ([T, D] FP32, never live during forward)
+            // 3. O projection (Q4 NT: [T, D_q] @ [D, D_q]^T -> [T, D] in tmp.d_branch)
             self.gemm_q4_nt.launch(
                 a,
                 stream,
@@ -8035,7 +8170,7 @@ impl Transformer4BitEngine {
                     None,
                     t,
                     d,
-                    d,
+                    d_q,
                 ),
             )?;
             if let Some(p) = prof.as_deref_mut() {
@@ -8187,6 +8322,7 @@ impl Transformer4BitEngine {
         let lp = &self.layers[layer_idx];
         let t = self.cfg.num_tokens() as u32;
         let d = self.cfg.d_model as u32;
+        let d_q = self.cfg.d_q() as u32;
         let d_qkv = self.cfg.d_qkv() as u32;
         let f = self.cfg.d_ffn as u32;
         let two_f = 2 * f;
@@ -8231,6 +8367,29 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdGemm)?;
         }
 
+        // 2b. Optional Qwen3 per-head QK-RMSNorm in-place on packed QKV
+        if let Some(ref qk_k) = self.qk_norm_kernel {
+            let qn = lp.q_norm.expect("q_norm allocated when qk_norm=true").w;
+            let kn = lp.k_norm.expect("k_norm allocated when qk_norm=true").w;
+            qk_k.launch(
+                a,
+                stream,
+                &PackedQkvQkNormLaunchArgs {
+                    qkv: work.qkv,
+                    q_norm: qn,
+                    k_norm: kn,
+                    num_tokens: t,
+                    n_heads: self.cfg.n_heads as u32,
+                    n_kv_heads: self.cfg.n_kv_heads as u32,
+                    head_dim: self.cfg.head_dim as u32,
+                    rms_eps: self.cfg.rms_eps,
+                },
+            )?;
+            if let Some(p) = prof.as_deref_mut() {
+                p.mark(ProfBucket::NormsSwiglu)?;
+            }
+        }
+
         // 3. Causal RoPE FlashAttention-2 Forward
         let (q_v, k_v, v_v, qkv_strides) = flash_attn_packed_qkv_views(
             work.qkv,
@@ -8261,7 +8420,7 @@ impl Transformer4BitEngine {
             p.mark(ProfBucket::FwdAttn)?;
         }
 
-        // 4. O projection -> tmp.d_branch ([T, D] FP32, never live at layer backward entry)
+        // 4. O projection ([T, D_q] @ [D, D_q]^T -> [T, D] in tmp.d_branch)
         self.gemm_q4_nt.launch(
             a,
             stream,
@@ -8272,7 +8431,7 @@ impl Transformer4BitEngine {
                 None,
                 t,
                 d,
-                d,
+                d_q,
             ),
         )?;
         if let Some(p) = prof.as_deref_mut() {
@@ -8907,6 +9066,12 @@ impl Transformer4BitEngine {
                 "backward/training is unavailable when inference_only=true".into(),
             ));
         }
+        if self.cfg.qk_norm {
+            return Err(CodegenError::InvalidConfig(
+                "backward/training is not yet supported when qk_norm=true; use inference_only=true or eval/decode methods"
+                    .into(),
+            ));
+        }
         let stream = ctx.compute_stream();
         let slot_idx = 0usize;
         let t = self.cfg.num_tokens();
@@ -9381,6 +9546,7 @@ impl Transformer4BitEngine {
         // Backward over layers (n_layers - 1)..=0
         let t_u32 = t as u32;
         let d_u32 = d as u32;
+        let d_q_u32 = self.cfg.d_q() as u32;
         let d_qkv_u32 = d_qkv as u32;
         let f_u32 = f as u32;
         let two_f_u32 = 2 * f_u32;
@@ -9691,7 +9857,7 @@ impl Transformer4BitEngine {
                         dw_o_buf,
                         None,
                         d_u32,
-                        d_u32,
+                        d_q_u32,
                         t_u32,
                     ),
                 )?;
@@ -9711,7 +9877,7 @@ impl Transformer4BitEngine {
                         self.tmp.d_branch,
                         None,
                         t_u32,
-                        d_u32,
+                        d_q_u32,
                         d_u32,
                     ),
                 )?;
@@ -11129,6 +11295,7 @@ impl Transformer4BitEngine {
 
         let n_layers = self.cfg.n_layers;
         let d = self.cfg.d_model;
+        let d_q = self.cfg.d_q();
         let d_qkv = self.cfg.d_qkv();
         let f = self.cfg.d_ffn;
         let two_f = 2 * f;
@@ -11207,7 +11374,9 @@ impl Transformer4BitEngine {
 
             let dx_p0 = self.tmp.d_x.subslice(0, p0 * d * 4)?;
             let xn_p0 = self.tmp.x_norm.subslice(0, p0 * d * 4)?;
+            let q_out_p0 = self.tmp.x_norm.subslice(0, p0 * d_q * 4)?;
             let db_p0 = self.tmp.d_branch.subslice(0, p0 * d * 4)?;
+            let attn_out_p0 = self.tmp.d_branch.subslice(0, p0 * d_q * 4)?;
             let dqkv_p0 = self.tmp.dqkv.subslice(0, p0 * d_qkv * 4)?;
             let oproj_p0 = self.tmp.dqkv.subslice(0, p0 * d * 4)?;
             let gu_p0 = self.tmp.d_gate_up.subslice(0, p0 * two_f * 4)?;
@@ -11253,10 +11422,29 @@ impl Transformer4BitEngine {
                     ),
                 )?;
 
+                if let Some(ref qk_k) = self.qk_norm_kernel {
+                    let qn = lp.q_norm.expect("q_norm allocated when qk_norm=true").w;
+                    let kn = lp.k_norm.expect("k_norm allocated when qk_norm=true").w;
+                    qk_k.launch(
+                        a,
+                        stream,
+                        &PackedQkvQkNormLaunchArgs {
+                            qkv: dqkv_p0,
+                            q_norm: qn,
+                            k_norm: kn,
+                            num_tokens: p0_u32,
+                            n_heads: n_heads as u32,
+                            n_kv_heads: n_kv_heads as u32,
+                            head_dim: head_dim as u32,
+                            rms_eps: self.cfg.rms_eps,
+                        },
+                    )?;
+                }
+
                 if p0 == 1 {
                     let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
                         dqkv_p0,
-                        xn_p0,
+                        q_out_p0,
                         seq_k,
                         seq_v,
                         1,
@@ -11272,10 +11460,10 @@ impl Transformer4BitEngine {
                     rope_kv.launch_split_arenas(a, &kv_arena, stream, &kv_args)?;
 
                     let da_args = DecodeAttnGqaF16KvLaunchArgs::new(
-                        xn_p0,
+                        q_out_p0,
                         seq_k,
                         seq_v,
-                        db_p0,
+                        attn_out_p0,
                         1,
                         max_kv_len as u32,
                         n_heads as u32,
@@ -11295,7 +11483,7 @@ impl Transformer4BitEngine {
                         q_v,
                         k_v,
                         v_v,
-                        db_p0,
+                        attn_out_p0,
                         lse_p0,
                         1,
                         n_heads as u32,
@@ -11314,7 +11502,7 @@ impl Transformer4BitEngine {
                     // Populate F16 KV cache for positions [0..p0) of sequence `b`.
                     let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
                         dqkv_p0,
-                        xn_p0,
+                        q_out_p0,
                         seq_k,
                         seq_v,
                         1,
@@ -11334,13 +11522,13 @@ impl Transformer4BitEngine {
                     a,
                     stream,
                     &GemmQ4LaunchArgs::gemm_2d(
-                        db_p0,
+                        attn_out_p0,
                         lp.w_o.w,
                         oproj_p0,
                         None,
                         p0_u32,
                         d as u32,
-                        d as u32,
+                        d_q as u32,
                     ),
                 )?;
                 self.residual_rmsnorm_fwd.launch(
@@ -11409,7 +11597,9 @@ impl Transformer4BitEngine {
                 let tok_1 = tok_slice_full.subslice(0, 4)?;
                 let dx_1 = self.tmp.d_x.subslice(0, d * 4)?;
                 let xn_1 = self.tmp.x_norm.subslice(0, d * 4)?;
+                let q_out_1 = self.tmp.x_norm.subslice(0, d_q * 4)?;
                 let db_1 = self.tmp.d_branch.subslice(0, d * 4)?;
+                let attn_out_1 = self.tmp.d_branch.subslice(0, d_q * 4)?;
                 let dqkv_1 = self.tmp.dqkv.subslice(0, d_qkv * 4)?;
                 let oproj_1 = self.tmp.dqkv.subslice(0, d * 4)?;
                 let gu_1 = self.tmp.d_gate_up.subslice(0, two_f * 4)?;
@@ -11458,9 +11648,27 @@ impl Transformer4BitEngine {
                                 d as u32,
                             ),
                         )?;
+                        if let Some(ref qk_k) = self.qk_norm_kernel {
+                            let qn = lp.q_norm.expect("q_norm allocated when qk_norm=true").w;
+                            let kn = lp.k_norm.expect("k_norm allocated when qk_norm=true").w;
+                            qk_k.launch(
+                                a,
+                                stream,
+                                &PackedQkvQkNormLaunchArgs {
+                                    qkv: dqkv_1,
+                                    q_norm: qn,
+                                    k_norm: kn,
+                                    num_tokens: 1,
+                                    n_heads: n_heads as u32,
+                                    n_kv_heads: n_kv_heads as u32,
+                                    head_dim: head_dim as u32,
+                                    rms_eps: self.cfg.rms_eps,
+                                },
+                            )?;
+                        }
                         let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
                             dqkv_1,
-                            xn_1,
+                            q_out_1,
                             seq_k,
                             seq_v,
                             1,
@@ -11476,10 +11684,10 @@ impl Transformer4BitEngine {
                         rope_kv.launch_split_arenas(a, &kv_arena, stream, &kv_args)?;
 
                         let da_args = DecodeAttnGqaF16KvLaunchArgs::new(
-                            xn_1,
+                            q_out_1,
                             seq_k,
                             seq_v,
-                            db_1,
+                            attn_out_1,
                             1,
                             max_kv_len as u32,
                             n_heads as u32,
@@ -11493,7 +11701,13 @@ impl Transformer4BitEngine {
                             a,
                             stream,
                             &GemmQ4LaunchArgs::gemm_2d(
-                                db_1, lp.w_o.w, oproj_1, None, 1, d as u32, d as u32,
+                                attn_out_1,
+                                lp.w_o.w,
+                                oproj_1,
+                                None,
+                                1,
+                                d as u32,
+                                d_q as u32,
                             ),
                         )?;
                         self.residual_rmsnorm_fwd.launch(
@@ -11588,7 +11802,9 @@ impl Transformer4BitEngine {
         let kvl_b = kv_lens_slice_full.subslice(0, b_gen * 4)?;
         let dx_b = self.tmp.d_x.subslice(0, b_gen * d * 4)?;
         let xn_b = self.tmp.x_norm.subslice(0, b_gen * d * 4)?;
+        let q_out_b = self.tmp.x_norm.subslice(0, b_gen * d_q * 4)?;
         let db_b = self.tmp.d_branch.subslice(0, b_gen * d * 4)?;
+        let attn_out_b = self.tmp.d_branch.subslice(0, b_gen * d_q * 4)?;
         let dqkv_b = self.tmp.dqkv.subslice(0, b_gen * d_qkv * 4)?;
         let oproj_b = self.tmp.dqkv.subslice(0, b_gen * d * 4)?;
         let gu_b = self.tmp.d_gate_up.subslice(0, b_gen * two_f * 4)?;
@@ -11658,9 +11874,28 @@ impl Transformer4BitEngine {
                     ),
                 )?;
 
+                if let Some(ref qk_k) = self.qk_norm_kernel {
+                    let qn = lp.q_norm.expect("q_norm allocated when qk_norm=true").w;
+                    let kn = lp.k_norm.expect("k_norm allocated when qk_norm=true").w;
+                    qk_k.launch(
+                        a,
+                        stream,
+                        &PackedQkvQkNormLaunchArgs {
+                            qkv: dqkv_b,
+                            q_norm: qn,
+                            k_norm: kn,
+                            num_tokens: b_u32,
+                            n_heads: n_heads as u32,
+                            n_kv_heads: n_kv_heads as u32,
+                            head_dim: head_dim as u32,
+                            rms_eps: self.cfg.rms_eps,
+                        },
+                    )?;
+                }
+
                 let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
                     dqkv_b,
-                    xn_b,
+                    q_out_b,
                     k_caches[l],
                     v_caches[l],
                     b_u32,
@@ -11677,10 +11912,10 @@ impl Transformer4BitEngine {
                 rope_kv.launch_split_arenas(a, &kv_arena, stream, &kv_args)?;
 
                 let mut da_args = DecodeAttnGqaF16KvLaunchArgs::new(
-                    xn_b,
+                    q_out_b,
                     k_caches[l],
                     v_caches[l],
-                    db_b,
+                    attn_out_b,
                     b_u32,
                     max_kv_len as u32,
                     n_heads as u32,
@@ -11695,7 +11930,13 @@ impl Transformer4BitEngine {
                     a,
                     stream,
                     &GemmQ4LaunchArgs::gemm_2d(
-                        db_b, lp.w_o.w, oproj_b, None, b_u32, d as u32, d as u32,
+                        attn_out_b,
+                        lp.w_o.w,
+                        oproj_b,
+                        None,
+                        b_u32,
+                        d as u32,
+                        d_q as u32,
                     ),
                 )?;
                 self.residual_rmsnorm_fwd.launch(
@@ -11874,6 +12115,7 @@ impl Transformer4BitEngine {
         }
 
         let d = self.cfg.d_model;
+        let d_q = self.cfg.d_q();
         let d_qkv = self.cfg.d_qkv();
         let f = self.cfg.d_ffn;
         let two_f = 2 * f;
@@ -11898,7 +12140,9 @@ impl Transformer4BitEngine {
 
         let dx = self.tmp.d_x.subslice(0, cur_t * d * 4)?;
         let xn = self.tmp.x_norm.subslice(0, cur_t * d * 4)?;
+        let q_out = self.tmp.x_norm.subslice(0, cur_t * d_q * 4)?;
         let db = self.tmp.d_branch.subslice(0, cur_t * d * 4)?;
+        let attn_out = self.tmp.d_branch.subslice(0, cur_t * d_q * 4)?;
         let dqkv = self.tmp.dqkv.subslice(0, cur_t * d_qkv * 4)?;
         let oproj = self.tmp.dqkv.subslice(0, cur_t * d * 4)?;
         let gu = self.tmp.d_gate_up.subslice(0, cur_t * two_f * 4)?;
@@ -11954,9 +12198,28 @@ impl Transformer4BitEngine {
                 ),
             )?;
 
+            if let Some(ref qk_k) = self.qk_norm_kernel {
+                let qn = lp.q_norm.expect("q_norm allocated when qk_norm=true").w;
+                let kn = lp.k_norm.expect("k_norm allocated when qk_norm=true").w;
+                qk_k.launch(
+                    a,
+                    stream,
+                    &PackedQkvQkNormLaunchArgs {
+                        qkv: dqkv,
+                        q_norm: qn,
+                        k_norm: kn,
+                        num_tokens: cur_t_u32,
+                        n_heads: n_heads as u32,
+                        n_kv_heads: n_kv_heads as u32,
+                        head_dim: head_dim as u32,
+                        rms_eps: self.cfg.rms_eps,
+                    },
+                )?;
+            }
+
             let mut kv_args = RopeSplitKvAppendLaunchArgs::new(
                 dqkv,
-                xn,
+                q_out,
                 k_caches[l],
                 v_caches[l],
                 1,
@@ -11973,10 +12236,10 @@ impl Transformer4BitEngine {
 
             if cur_t == 1 {
                 let da_args = DecodeAttnGqaF16KvLaunchArgs::new(
-                    xn,
+                    q_out,
                     k_caches[l],
                     v_caches[l],
-                    db,
+                    attn_out,
                     1,
                     max_kv_u32,
                     n_heads as u32,
@@ -11987,10 +12250,10 @@ impl Transformer4BitEngine {
                 dec_attn.launch_split_arenas(a, kv_arena, stream, &da_args)?;
             } else {
                 let ca_args = ChunkedCausalAttnGqaF16KvLaunchArgs::new(
-                    xn,
+                    q_out,
                     k_caches[l],
                     v_caches[l],
-                    db,
+                    attn_out,
                     cur_t_u32,
                     pos_u32,
                     max_kv_u32,
@@ -12006,7 +12269,15 @@ impl Transformer4BitEngine {
             self.gemm_q4_nt.launch(
                 a,
                 stream,
-                &GemmQ4LaunchArgs::gemm_2d(db, lp.w_o.w, oproj, None, cur_t_u32, d as u32, d as u32),
+                &GemmQ4LaunchArgs::gemm_2d(
+                    attn_out,
+                    lp.w_o.w,
+                    oproj,
+                    None,
+                    cur_t_u32,
+                    d as u32,
+                    d_q as u32,
+                ),
             )?;
             self.residual_rmsnorm_fwd.launch(
                 a,
@@ -12357,6 +12628,7 @@ mod tests {
             arch: TargetArch::Sm61,
             inference_only: false,
             skip_weight_init: false,
+            qk_norm: false,
         }
     }
 
@@ -14446,6 +14718,7 @@ mod tests {
                 arch: TargetArch::Sm61,
                 inference_only: false,
                 skip_weight_init: false,
+                qk_norm: false,
             }
         };
 
@@ -14537,6 +14810,56 @@ mod tests {
             "SmolLM3-3B inference_only total VRAM={} MiB should be < 2400 MiB",
             sm_i.vram.total_vram_bytes / (1024 * 1024)
         );
+
+        // 3. Qwen3-4B (decoupled d_q = 32*128 = 4096 != d_model = 2560, qk_norm = true,
+        //    tie_embeddings = true, inference_only = true) fits comfortably in < 3.0 GiB VRAM!
+        let qwen3_4b = Transformer4BitConfig {
+            vocab_size: 151_936,
+            n_layers: 36,
+            d_model: 2560,
+            n_heads: 32,
+            n_kv_heads: 8,
+            head_dim: 128,
+            d_ffn: 9728,
+            q4_group_size: 32,
+            batch_size: 1,
+            seq_len: 256,
+            rope_theta: 1_000_000.0,
+            rms_eps: 1e-6,
+            checkpoint_layers: true,
+            remat_policy: Some(RematPolicy::Full),
+            streaming_optimizer: true,
+            f16_gate_up: true,
+            f16_residual: true,
+            optimizer_kind: OptimizerKind::AdamW4Bit,
+            q4_embeddings: true,
+            tie_embeddings: true,
+            max_host_ram_bytes: None,
+            no_rope_layer_interval: None,
+            lm_head_vocab_tile: 0,
+            lm_head_chunk_tokens: 1,
+            num_slots: 1,
+            arch: TargetArch::Sm61,
+            inference_only: true,
+            skip_weight_init: false,
+            qk_norm: true,
+        };
+        assert_eq!(qwen3_4b.d_q(), 4096);
+        assert_eq!(qwen3_4b.d_kv(), 1024);
+        assert_eq!(qwen3_4b.d_qkv(), 6144);
+        let (qwen3_params, _, _) = qwen3_4b.param_count();
+        assert!(
+            qwen3_params > 4_000_000_000 && qwen3_params < 4_100_000_000,
+            "Qwen3-4B param count={qwen3_params}"
+        );
+        let q3_mem = plan_transformer_memory(&qwen3_4b).unwrap();
+        assert_eq!(q3_mem.vram.region1_grad_bytes, 0);
+        assert_eq!(q3_mem.vram.region1_opt_bytes, 0);
+        assert!(
+            q3_mem.vram.total_vram_bytes < 3000 * 1024 * 1024,
+            "Qwen3-4B inference_only total VRAM={} MiB should be < 3000 MiB",
+            q3_mem.vram.total_vram_bytes / (1024 * 1024)
+        );
     }
 
     #[test]
@@ -14571,6 +14894,7 @@ mod tests {
             arch: TargetArch::Sm61,
             inference_only: false,
             skip_weight_init: false,
+            qk_norm: false,
         };
         let (tokens, targets) = make_structured_batch(
             base_cfg.batch_size,

@@ -1046,7 +1046,9 @@ impl Transformer4BitEngine {
     fn resolve_param(&self, name: &str) -> Result<(ParamBuffers, TransformerTensorDesc)> {
         let cfg = self.cfg;
         let d = cfg.d_model;
+        let d_q = cfg.d_q();
         let d_qkv = cfg.d_qkv();
+        let hd = cfg.head_dim;
         let f = cfg.d_ffn;
         let v = cfg.vocab_size;
         let q4 = DType::Q4Block {
@@ -1095,7 +1097,23 @@ impl Transformer4BitEngine {
                                         lp.w_qkv,
                                         make_desc(lp.w_qkv, vec![d_qkv, d], q4),
                                     )),
-                                    "w_o" => Ok((lp.w_o, make_desc(lp.w_o, vec![d, d], q4))),
+                                    "q_norm" => {
+                                        let p = lp.q_norm.ok_or_else(|| {
+                                            CodegenError::InvalidLaunch(format!(
+                                                "weight tensor '{name}' is unavailable when qk_norm=false"
+                                            ))
+                                        })?;
+                                        Ok((p, make_desc(p, vec![hd], DType::F32)))
+                                    }
+                                    "k_norm" => {
+                                        let p = lp.k_norm.ok_or_else(|| {
+                                            CodegenError::InvalidLaunch(format!(
+                                                "weight tensor '{name}' is unavailable when qk_norm=false"
+                                            ))
+                                        })?;
+                                        Ok((p, make_desc(p, vec![hd], DType::F32)))
+                                    }
+                                    "w_o" => Ok((lp.w_o, make_desc(lp.w_o, vec![d, d_q], q4))),
                                     "gamma2" => Ok((
                                         lp.gamma2,
                                         make_desc(lp.gamma2, vec![d], DType::F32),
@@ -1128,14 +1146,17 @@ impl Transformer4BitEngine {
     pub fn weight_descriptors(&self) -> Vec<TransformerTensorDesc> {
         let cfg = self.cfg;
         let d = cfg.d_model;
+        let d_q = cfg.d_q();
         let d_qkv = cfg.d_qkv();
+        let hd = cfg.head_dim;
         let f = cfg.d_ffn;
         let v = cfg.vocab_size;
         let q4 = DType::Q4Block {
             group_size: cfg.q4_group_size,
         };
 
-        let mut descs = Vec::with_capacity(3 + 6 * cfg.n_layers);
+        let per_layer_count = if cfg.qk_norm { 8 } else { 6 };
+        let mut descs = Vec::with_capacity(3 + per_layer_count * cfg.n_layers);
         let push = |out: &mut Vec<TransformerTensorDesc>,
                     name: String,
                     bufs: ParamBuffers,
@@ -1170,11 +1191,29 @@ impl Transformer4BitEngine {
                 vec![d_qkv, d],
                 q4,
             );
+            if let Some(qn) = lp.q_norm {
+                push(
+                    &mut descs,
+                    format!("layers.{i}.q_norm"),
+                    qn,
+                    vec![hd],
+                    DType::F32,
+                );
+            }
+            if let Some(kn) = lp.k_norm {
+                push(
+                    &mut descs,
+                    format!("layers.{i}.k_norm"),
+                    kn,
+                    vec![hd],
+                    DType::F32,
+                );
+            }
             push(
                 &mut descs,
                 format!("layers.{i}.w_o"),
                 lp.w_o,
-                vec![d, d],
+                vec![d, d_q],
                 q4,
             );
             push(
@@ -2007,6 +2046,16 @@ impl Transformer4BitEngine {
 
         // 1. Validate architectural compatibility (execution settings are free to differ!)
         header.arch.validate_compatible(&self.cfg)?;
+        let ckpt_has_qk_norm = header
+            .tensors
+            .iter()
+            .any(|t| t.role == TransformerTensorRole::Weight && t.name.ends_with(".q_norm"));
+        if ckpt_has_qk_norm != self.cfg.qk_norm {
+            return Err(CodegenError::Checkpoint(format!(
+                "checkpoint architectural mismatch: qk_norm (checkpoint={ckpt_has_qk_norm}, engine={})",
+                self.cfg.qk_norm
+            )));
+        }
 
         // 1b. Validate optimizer state compatibility only when loading optimizer state
         let will_load_opt = options.load_optimizer_state && header.meta.include_optimizer_state;
