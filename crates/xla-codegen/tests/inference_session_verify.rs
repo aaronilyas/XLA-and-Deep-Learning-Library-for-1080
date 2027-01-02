@@ -788,7 +788,7 @@ fn test_qwen3_decoupled_dq_qk_norm_decode_session_and_q6k_gguf_import() {
                 raw[off + 128 + i] = ((i * 31 + b * 13 + seed) & 0xFF) as u8;
             }
             for i in 0..16 {
-                raw[off + 192 + i] = (((i as i8) * 3 - 20) as i8) as u8;
+                raw[off + 192 + i] = ((i as i8) * 3 - 20) as u8;
             }
             // f16(0.00390625 = 2^-8) = 0x1C00
             raw[off + 208..off + 210].copy_from_slice(&0x1C00u16.to_le_bytes());

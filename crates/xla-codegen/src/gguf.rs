@@ -1926,16 +1926,16 @@ fn dequant_block_q2_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
             is += 1;
             let dl = d * f32::from(sc & 0x0F);
             let ml = dmin * f32::from(sc >> 4);
-            for l in 0..16 {
-                dst[out_idx] = dl * f32::from((q[l] >> shift) & 3) - ml;
+            for &qv in &q[..16] {
+                dst[out_idx] = dl * f32::from((qv >> shift) & 3) - ml;
                 out_idx += 1;
             }
             let sc = scales[is];
             is += 1;
             let dl = d * f32::from(sc & 0x0F);
             let ml = dmin * f32::from(sc >> 4);
-            for l in 0..16 {
-                dst[out_idx] = dl * f32::from((q[l + 16] >> shift) & 3) - ml;
+            for &qv in &q[16..32] {
+                dst[out_idx] = dl * f32::from((qv >> shift) & 3) - ml;
                 out_idx += 1;
             }
             shift += 2;
@@ -2029,12 +2029,12 @@ fn dequant_block_q4_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
         let (sc2, m2) = get_scale_min_k4(is + 1, scales);
         let d2 = d * f32::from(sc2);
         let min2 = dmin * f32::from(m2);
-        for l in 0..32 {
-            dst[out_idx] = d1 * f32::from(q[l] & 0x0F) - min1;
+        for &qv in &q[..32] {
+            dst[out_idx] = d1 * f32::from(qv & 0x0F) - min1;
             out_idx += 1;
         }
-        for l in 0..32 {
-            dst[out_idx] = d2 * f32::from(q[l] >> 4) - min2;
+        for &qv in &q[..32] {
+            dst[out_idx] = d2 * f32::from(qv >> 4) - min2;
             out_idx += 1;
         }
         is += 2;
@@ -2103,7 +2103,7 @@ fn dequant_block_q6_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
         let sc_slice = &scales[n / 16..n / 16 + 8];
         for l in 0..32 {
             let is = l / 16;
-            let q1 = i32::from((ql_slice[l] & 0x0F) | (((qh_slice[l] >> 0) & 3) << 4)) - 32;
+            let q1 = i32::from((ql_slice[l] & 0x0F) | ((qh_slice[l] & 3) << 4)) - 32;
             let q2 = i32::from((ql_slice[l + 32] & 0x0F) | (((qh_slice[l] >> 2) & 3) << 4)) - 32;
             let q3 = i32::from((ql_slice[l] >> 4) | (((qh_slice[l] >> 4) & 3) << 4)) - 32;
             let q4 = i32::from((ql_slice[l + 32] >> 4) | (((qh_slice[l] >> 6) & 3) << 4)) - 32;
@@ -3393,8 +3393,8 @@ mod cpu_tests {
         // 1. Q6_K (210 B/block): ql[128], qh[64], scales[16] i8, d f16
         let d_q6 = 0.0625f32;
         let mut blk_q6 = vec![0u8; 210];
-        for i in 0..128 {
-            blk_q6[i] = ((i * 37 + 11) & 0xFF) as u8;
+        for (i, slot) in blk_q6[..128].iter_mut().enumerate() {
+            *slot = ((i * 37 + 11) & 0xFF) as u8;
         }
         for i in 0..64 {
             blk_q6[128 + i] = ((i * 53 + 7) & 0xFF) as u8;
@@ -3493,8 +3493,8 @@ mod cpu_tests {
 
         // 4. Q2_K (84 B/block) & Q3_K (110 B/block) smoke + finiteness + parallel parity
         let mut blk_q2k = vec![0u8; 84];
-        for i in 0..16 {
-            blk_q2k[i] = ((i * 13 + 1) & 0xFF) as u8;
+        for (i, slot) in blk_q2k[..16].iter_mut().enumerate() {
+            *slot = ((i * 13 + 1) & 0xFF) as u8;
         }
         for i in 0..64 {
             blk_q2k[16 + i] = ((i * 23 + 9) & 0xFF) as u8;
@@ -3505,8 +3505,8 @@ mod cpu_tests {
         assert!(got_q2k.iter().all(|v| v.is_finite()));
 
         let mut blk_q3k = vec![0u8; 110];
-        for i in 0..108 {
-            blk_q3k[i] = ((i * 41 + 17) & 0xFF) as u8;
+        for (i, slot) in blk_q3k[..108].iter_mut().enumerate() {
+            *slot = ((i * 41 + 17) & 0xFF) as u8;
         }
         blk_q3k[108..110].copy_from_slice(&f32_to_f16(0.125).to_le_bytes());
         let got_q3k = dequantize_ggml_tensor_to_f32(GGML_TYPE_Q3_K, &blk_q3k, 256).unwrap();

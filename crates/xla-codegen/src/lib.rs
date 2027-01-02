@@ -96,9 +96,9 @@ pub use gguf::{
 };
 pub use grad_accum::{
     accumulate_f16_bits_slice, emit_f16_to_f32_scale_ptx, emit_f32_to_f16_ptx, f16_bits_to_f32,
-    f32_to_f16_bits_clamped, global_l2_norm_f16_params, grad_accum_staging_bytes,
-    F16ToF32ScaleKernel, F32ToF16Kernel, HostFp16GradAccum, F16_MAX_FINITE,
-    GRAD_ACCUM_MAX_STAGING_BYTES, GRAD_ACCUM_THREADS,
+    f32_to_f16_bits_clamped, global_l2_norm_f16_params, grad_accum_disk_host_bytes,
+    grad_accum_host_bytes, grad_accum_staging_bytes, F16ToF32ScaleKernel, F32ToF16Kernel,
+    HostFp16GradAccum, F16_MAX_FINITE, GRAD_ACCUM_MAX_STAGING_BYTES, GRAD_ACCUM_THREADS,
 };
 pub use offload::{
     offload_host_staging_bytes, offload_param_host_bytes, offload_state_layout,

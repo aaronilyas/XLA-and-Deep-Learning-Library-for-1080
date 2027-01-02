@@ -3,10 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use xla_codegen::{
-    kv_cache_bytes, plan_transformer_memory, read_gguf_info, sparse_weighted_ce_cpu_ref,
-    AdamWParams, DecodeAttnGqaF16KvKernel, F16ToF32ScaleKernel, F32ToF16Kernel, GenerateConfig,
-    GgufExportDType, GgufExportOptions, GgufMetadataValue, GgufTokenizerMeta, OptimizerKind,
-    RematPolicy, RopeSplitKvAppendF16Kernel, SafetensorsDType, SafetensorsExportOptions,
+    grad_accum_disk_host_bytes, grad_accum_host_bytes, kv_cache_bytes, plan_transformer_memory,
+    read_gguf_info, sparse_weighted_ce_cpu_ref, AdamWParams, DecodeAttnGqaF16KvKernel,
+    F16ToF32ScaleKernel, F32ToF16Kernel, GenerateConfig, GgufExportDType, GgufExportOptions,
+    GgufMetadataValue, GgufTokenizerMeta, HostFp16GradAccum, OptimizerKind, RematPolicy,
+    RopeSplitKvAppendF16Kernel, SafetensorsDType, SafetensorsExportOptions,
     SparseWeightedCeFwdBwdKernel, TargetArch, TrainingCheckpointMeta, Transformer4BitConfig,
     Transformer4BitEngine, IGNORE_TARGET_ID,
 };
@@ -590,6 +591,341 @@ fn test_smollm3_checkpoint_v2_bf16_sharded_import_and_gguf_export() {
         get_meta("tokenizer.ggml.model"),
         Some(&GgufMetadataValue::String("gpt2".into()))
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_host_grad_accum_disk_vs_ram_bit_exact() {
+    let ctx = DeviceContext::new(0).expect("CUDA device 0");
+    let stream = ctx.compute_stream();
+    let dir = unique_tmp_dir("grad_accum_disk_parity");
+    let backing_path = dir.join("nested").join("grads.f16");
+
+    // Include empty param, odd small param, and large param (>131_072 total elems so both
+    // multi-chunk GPU streaming and multithreaded global_l2_norm are exercised).
+    let param_numels = [0usize, 13, 140_000, 97];
+    let ram_bytes = grad_accum_host_bytes(&param_numels);
+    let disk_host_bytes = grad_accum_disk_host_bytes(&param_numels);
+    let expected_disk_bytes: u64 = param_numels.iter().map(|&n| (n as u64) * 2).sum();
+
+    // Smart max_host_bytes enforcement:
+    // - Disk fails fast below `disk_host_bytes` without creating the file.
+    // - Disk passes with `max_host_bytes == Some(disk_host_bytes)`.
+    // - RAM fails fast when cap < ram_bytes.
+    assert!(HostFp16GradAccum::new_with_backing(
+        &ctx,
+        TargetArch::Sm61,
+        &param_numels,
+        Some(disk_host_bytes - 1),
+        Some(&backing_path),
+    )
+    .is_err());
+    assert!(
+        !backing_path.exists(),
+        "backing file must not be created when max_host_bytes check fails"
+    );
+    assert!(HostFp16GradAccum::new(&ctx, TargetArch::Sm61, &param_numels, Some(ram_bytes - 1))
+        .is_err());
+
+    let mut ram_acc =
+        HostFp16GradAccum::new(&ctx, TargetArch::Sm61, &param_numels, Some(ram_bytes)).unwrap();
+    let mut disk_acc = HostFp16GradAccum::new_with_backing(
+        &ctx,
+        TargetArch::Sm61,
+        &param_numels,
+        Some(disk_host_bytes),
+        Some(&backing_path),
+    )
+    .unwrap();
+
+    assert!(!ram_acc.is_disk_backed());
+    assert_eq!(ram_acc.disk_backing_bytes(), 0);
+    assert_eq!(ram_acc.backing_path(), None);
+    assert_eq!(ram_acc.total_host_bytes(), ram_bytes);
+
+    assert!(disk_acc.is_disk_backed());
+    assert_eq!(disk_acc.disk_backing_bytes(), expected_disk_bytes);
+    assert_eq!(disk_acc.backing_path(), Some(backing_path.as_path()));
+    assert_eq!(disk_acc.total_host_bytes(), disk_host_bytes);
+    assert!(backing_path.exists());
+    assert!(ram_acc.param_f16_bits(1).is_some());
+    assert!(disk_acc.param_f16_bits(1).is_none());
+
+    // Use a small f16_scratch (8192 bytes = 4096 elems) to force multi-chunk streaming inside
+    // single accumulate/upload calls.
+    let mut arena = VramArena::new(&ctx, 4 * 1024 * 1024).unwrap();
+    let grad_f32_buf = arena.alloc_aligned(140_000 * 4).unwrap();
+    let out_ram_buf = arena.alloc_aligned(140_000 * 4).unwrap();
+    let out_disk_buf = arena.alloc_aligned(140_000 * 4).unwrap();
+    let small_f16_scratch = arena.alloc_aligned(8192).unwrap();
+
+    let run_accum = |ram_a: &mut HostFp16GradAccum,
+                     disk_a: &mut HostFp16GradAccum,
+                     pid: usize,
+                     elem_off: usize,
+                     vals: &[f32]| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let src = grad_f32_buf.subslice(0, bytes.len()).unwrap();
+        unsafe {
+            arena.copy_htod_async(src, &bytes, stream).unwrap();
+        }
+        ram_a
+            .accumulate_gpu_f32_slice(
+                &arena,
+                stream,
+                pid,
+                elem_off,
+                vals.len(),
+                src,
+                small_f16_scratch,
+            )
+            .unwrap();
+        disk_a
+            .accumulate_gpu_f32_slice(
+                &arena,
+                stream,
+                pid,
+                elem_off,
+                vals.len(),
+                src,
+                small_f16_scratch,
+            )
+            .unwrap();
+    };
+
+    // Microbatch 0: edge values (-0.0, huge ±1e6 -> ±Inf in GPU f16 -> clamped to ±65504),
+    // plus overlapping sub-slices of param 2 (simulating tiled w_lm + tied w_emb scatter-add).
+    run_accum(
+        &mut ram_acc,
+        &mut disk_acc,
+        1,
+        0,
+        &[
+            -0.0, 1e6, -1e6, 0.25, -0.5, 1.0, 2.0, -3.5, 0.0, 1e-6, -1e-6, 42.0, -17.5,
+        ],
+    );
+    let mb0_p2_a: Vec<f32> = (0..80_000)
+        .map(|i| (((i * 37 + 5) % 211) as f32 - 105.0) * 0.0625)
+        .collect();
+    let mb0_p2_b: Vec<f32> = (0..70_000)
+        .map(|i| (((i * 19 + 11) % 199) as f32 - 99.0) * 0.03125)
+        .collect();
+    run_accum(&mut ram_acc, &mut disk_acc, 2, 0, &mb0_p2_a);
+    run_accum(&mut ram_acc, &mut disk_acc, 2, 70_000, &mb0_p2_b);
+    // Overlapping slice inside microbatch 0 on param 2:
+    run_accum(&mut ram_acc, &mut disk_acc, 2, 50_000, &mb0_p2_b[..30_000]);
+    ram_acc.increment_microbatches();
+    disk_acc.increment_microbatches();
+
+    // Microbatch 1: accumulate again on param 1 & param 2 (leave param 3 untouched!).
+    run_accum(&mut ram_acc, &mut disk_acc, 1, 2, &[-500.0, 0.75, 0.5, -1.0]);
+    run_accum(&mut ram_acc, &mut disk_acc, 2, 10_000, &mb0_p2_a[..65_000]);
+    ram_acc.increment_microbatches();
+    disk_acc.increment_microbatches();
+
+    // Bit-for-bit equality of raw FP16 bits, global_l2_norm, and upload_scaled_to_gpu_f32!
+    for pid in 0..param_numels.len() {
+        assert_eq!(
+            disk_acc.read_param_f16_bits(pid).unwrap(),
+            ram_acc.read_param_f16_bits(pid).unwrap(),
+            "FP16 bits mismatch for param {pid}"
+        );
+    }
+    assert_eq!(
+        disk_acc.global_l2_norm().to_bits(),
+        ram_acc.global_l2_norm().to_bits(),
+        "global_l2_norm must match bit-for-bit"
+    );
+    assert_eq!(
+        disk_acc.try_global_l2_norm().unwrap().to_bits(),
+        ram_acc.try_global_l2_norm().unwrap().to_bits()
+    );
+
+    let scale = 0.375f32;
+    for (pid, &numel) in param_numels.iter().enumerate() {
+        if numel == 0 {
+            continue;
+        }
+        let dst_r = out_ram_buf.subslice(0, numel * 4).unwrap();
+        let dst_d = out_disk_buf.subslice(0, numel * 4).unwrap();
+        ram_acc
+            .upload_scaled_to_gpu_f32(&arena, stream, pid, 0, numel, scale, dst_r, small_f16_scratch)
+            .unwrap();
+        disk_acc
+            .upload_scaled_to_gpu_f32(&arena, stream, pid, 0, numel, scale, dst_d, small_f16_scratch)
+            .unwrap();
+        let mut bytes_r = vec![0u8; numel * 4];
+        let mut bytes_d = vec![0u8; numel * 4];
+        unsafe {
+            arena.copy_dtoh_async(&mut bytes_r, dst_r, stream).unwrap();
+            arena.copy_dtoh_async(&mut bytes_d, dst_d, stream).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(
+            bytes_d, bytes_r,
+            "upload_scaled_to_gpu_f32 GPU output mismatch for param {pid}"
+        );
+    }
+
+    // zero_grads() + second step reuse (now writing previously-untouched param 3!).
+    ram_acc.try_zero_grads().unwrap();
+    disk_acc.try_zero_grads().unwrap();
+    assert_eq!(disk_acc.microbatch_count(), 0);
+    assert_eq!(disk_acc.global_l2_norm().to_bits(), 0.0_f64.to_bits());
+
+    let step2_p3: Vec<f32> = (0..97).map(|i| (i as f32 - 48.0) * 0.125).collect();
+    run_accum(&mut ram_acc, &mut disk_acc, 3, 0, &step2_p3);
+    assert_eq!(
+        disk_acc.read_param_f16_bits(3).unwrap(),
+        ram_acc.read_param_f16_bits(3).unwrap()
+    );
+    assert_eq!(
+        disk_acc.read_param_f16_bits(2).unwrap(),
+        vec![0u16; 140_000]
+    );
+    assert_eq!(
+        disk_acc.global_l2_norm().to_bits(),
+        ram_acc.global_l2_norm().to_bits()
+    );
+
+    // Drop must cleanly unlink the backing file on disk.
+    drop(disk_acc);
+    assert!(
+        !backing_path.exists(),
+        "backing file {} was not deleted on Drop",
+        backing_path.display()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_transformer_disk_backed_host_grad_accum_bit_exact() {
+    let ctx = DeviceContext::new(0).expect("CUDA device 0");
+    let stream = ctx.compute_stream();
+    let dir = unique_tmp_dir("transformer_disk_accum");
+
+    // Case A: tiled vocab + chunked tokens + tied embeddings (in-VRAM AdamW4Bit)
+    let cfg_tiled_tied = tiny_smollm3_cfg(256, 16, 8, 64);
+    // Case B: untiled vocab + chunked tokens + untied embeddings + AdamW4BitCpuOffload
+    let mut cfg_offload_untied = tiny_smollm3_cfg(256, 16, 8, 0);
+    cfg_offload_untied.tie_embeddings = false;
+    cfg_offload_untied.optimizer_kind = OptimizerKind::AdamW4BitCpuOffload;
+
+    let tokens_a: Vec<u32> = (0..16).map(|i| (i * 7 + 3) % 256).collect();
+    let targets_a: Vec<u32> = (0..16).map(|i| ((i + 1) * 7 + 3) % 256).collect();
+    let tokens_b: Vec<u32> = (0..16).map(|i| (i * 11 + 5) % 256).collect();
+    let mut targets_b: Vec<u32> = (0..16).map(|i| ((i + 1) * 11 + 5) % 256).collect();
+    for slot in targets_b.iter_mut().take(4) {
+        *slot = IGNORE_TARGET_ID;
+    }
+
+    for (tag, cfg) in [
+        ("tiled_tied", cfg_tiled_tied),
+        ("offload_untied", cfg_offload_untied),
+    ] {
+        let backing_path = dir.join(format!("grad_accum_{tag}.bin"));
+        let mut eng_ram = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+        let mut eng_disk = Transformer4BitEngine::new(&ctx, cfg).unwrap();
+
+        // Ensure identical starting weights.
+        let init_weights = eng_ram.export_raw_weights(stream).unwrap();
+        eng_disk.import_raw_weights(&init_weights, stream).unwrap();
+
+        let ram_bytes = eng_ram.init_host_grad_accum(&ctx, None).unwrap();
+        let disk_host_bytes = eng_disk
+            .init_host_grad_accum_with_backing(&ctx, None, Some(&backing_path))
+            .unwrap();
+        assert!(backing_path.exists(), "{tag}: backing file should exist");
+        assert!(
+            disk_host_bytes < ram_bytes,
+            "{tag}: expected disk host RAM ({disk_host_bytes}) < RAM mode ({ram_bytes})"
+        );
+        assert_eq!(eng_ram.host_grad_accum_disk_bytes(), 0);
+        assert!(eng_disk.host_grad_accum_disk_bytes() > 0);
+        assert_eq!(eng_disk.host_grad_accum_bytes(), disk_host_bytes);
+
+        // Run 2 full optimizer steps (each with 3 microbatches + global norm clip).
+        // Note: GPU backward kernels use cross-block FP32 `atomicAdd` (`loss`, `d_gamma`, `d_emb`,
+        // `dQ`), so two independent GPU runs can differ by ~1 ULP; exact 0-ULP bit-for-bit parity
+        // of `HostFp16GradAccum` itself is proven in `test_host_grad_accum_disk_vs_ram_bit_exact`.
+        for step in 1..=2u32 {
+            for (toks, tgts) in [
+                (&tokens_a, &targets_a),
+                (&tokens_b, &targets_b),
+                (&tokens_a, &targets_b),
+            ] {
+                let r_ram = eng_ram.accumulate_microbatch(&ctx, toks, tgts, None).unwrap();
+                let r_disk = eng_disk.accumulate_microbatch(&ctx, toks, tgts, None).unwrap();
+                assert!(
+                    (r_ram.loss - r_disk.loss).abs() < 1e-4,
+                    "{tag} step {step} loss mismatch: ram={} vs disk={}",
+                    r_ram.loss,
+                    r_disk.loss
+                );
+            }
+            assert_eq!(eng_ram.accumulated_microbatches(), 3);
+            assert_eq!(eng_disk.accumulated_microbatches(), 3);
+
+            let opt = AdamWParams {
+                lr: 2e-3,
+                beta1: 0.9,
+                beta2: 0.999,
+                eps: 1e-8,
+                weight_decay: 0.01,
+                step,
+                grad_scale: 1.0,
+                rng_seed: step.wrapping_mul(12345),
+            };
+            let a_ram = eng_ram
+                .apply_accumulated_grads(&ctx, opt, 1.0 / 3.0, Some(0.5))
+                .unwrap();
+            let a_disk = eng_disk
+                .apply_accumulated_grads(&ctx, opt, 1.0 / 3.0, Some(0.5))
+                .unwrap();
+            let norm_rel = (a_disk.raw_grad_norm - a_ram.raw_grad_norm).abs()
+                / a_ram.raw_grad_norm.abs().max(1e-12);
+            assert!(
+                norm_rel < 1e-4,
+                "{tag} step {step} raw_grad_norm mismatch: disk={} vs ram={} (rel={norm_rel})",
+                a_disk.raw_grad_norm,
+                a_ram.raw_grad_norm
+            );
+            let scaled_rel = (a_disk.scaled_grad_norm - a_ram.scaled_grad_norm).abs()
+                / a_ram.scaled_grad_norm.abs().max(1e-12);
+            assert!(
+                scaled_rel < 1e-4,
+                "{tag} step {step} scaled_grad_norm mismatch: disk={} vs ram={}",
+                a_disk.scaled_grad_norm,
+                a_ram.scaled_grad_norm
+            );
+            assert!(
+                (a_disk.effective_scale - a_ram.effective_scale).abs() < 1e-5,
+                "{tag} step {step} effective_scale mismatch: disk={} vs ram={}",
+                a_disk.effective_scale,
+                a_ram.effective_scale
+            );
+            assert_eq!(a_disk.clipped, a_ram.clipped);
+            assert_eq!(a_disk.microbatches, a_ram.microbatches);
+        }
+
+        let eval_ram = eng_ram.eval_loss_masked(&ctx, &tokens_a, &targets_b).unwrap();
+        let eval_disk = eng_disk.eval_loss_masked(&ctx, &tokens_a, &targets_b).unwrap();
+        assert!(
+            (eval_disk - eval_ram).abs() < 1e-3,
+            "{tag}: post-step eval loss diverged: disk={eval_disk} vs ram={eval_ram}"
+        );
+
+        // drop_host_grad_accum() must delete the backing file immediately.
+        eng_disk.drop_host_grad_accum();
+        assert!(!eng_disk.has_host_grad_accum());
+        assert_eq!(eng_disk.host_grad_accum_disk_bytes(), 0);
+        assert!(
+            !backing_path.exists(),
+            "{tag}: backing file {} was not deleted on drop_host_grad_accum()",
+            backing_path.display()
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

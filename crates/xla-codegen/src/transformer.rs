@@ -25,6 +25,7 @@
 
 use std::ffi::c_void;
 use std::fmt::Write;
+use std::path::Path;
 
 use xla_ir::q4_layout;
 use xla_runtime::{
@@ -7894,6 +7895,41 @@ impl Transformer4BitEngine {
         Ok(())
     }
 
+    /// Allocates the host-resident (or sparse-disk-backed when `backing_path` is `Some`) FP16
+    /// full-parameter gradient accumulator (`0 B` persistent VRAM) for multi-microbatch gradient
+    /// accumulation and exact FP64 global L2 norm clipping.
+    ///
+    /// Returns the total host RAM bytes allocated by the accumulator:
+    /// - RAM mode (`backing_path = None`): `sum(param_numel) * 2 + staging_bytes`.
+    /// - Disk mode (`backing_path = Some(path)`): `staging_bytes + chunk_scratch_bytes`
+    ///   (`<= 128 MiB`), while parameter gradients stream through the sparse file at `path`
+    ///   (automatically unlinked on [`Self::drop_host_grad_accum`] or engine drop).
+    pub fn init_host_grad_accum_with_backing(
+        &mut self,
+        ctx: &DeviceContext,
+        max_host_bytes: Option<usize>,
+        backing_path: Option<&Path>,
+    ) -> Result<usize> {
+        if self.cfg.inference_only {
+            return Err(CodegenError::InvalidConfig(
+                "init_host_grad_accum() is unavailable when inference_only=true".into(),
+            ));
+        }
+        // Release any previously attached accumulator before allocating the new one so host RAM,
+        // pinned buffers, and any prior backing file at the same path are cleaned up first.
+        self.host_grad_accum = None;
+        let accum = HostFp16GradAccum::new_with_backing(
+            ctx,
+            self.cfg.arch,
+            &self.param_numels,
+            max_host_bytes,
+            backing_path,
+        )?;
+        let bytes = accum.total_host_bytes();
+        self.host_grad_accum = Some(Box::new(accum));
+        Ok(bytes)
+    }
+
     /// Allocates the host-resident FP16 full-parameter gradient accumulator (`0 B` persistent VRAM)
     /// for multi-microbatch gradient accumulation and exact FP64 global L2 norm clipping.
     ///
@@ -7903,18 +7939,11 @@ impl Transformer4BitEngine {
         ctx: &DeviceContext,
         max_host_bytes: Option<usize>,
     ) -> Result<usize> {
-        if self.cfg.inference_only {
-            return Err(CodegenError::InvalidConfig(
-                "init_host_grad_accum() is unavailable when inference_only=true".into(),
-            ));
-        }
-        let accum = HostFp16GradAccum::new(ctx, self.cfg.arch, &self.param_numels, max_host_bytes)?;
-        let bytes = accum.total_host_bytes();
-        self.host_grad_accum = Some(Box::new(accum));
-        Ok(bytes)
+        self.init_host_grad_accum_with_backing(ctx, max_host_bytes, None)
     }
 
-    /// Releases the host-resident FP16 gradient accumulator and frees its DDR4 memory immediately.
+    /// Releases the host-resident FP16 gradient accumulator, freeing its host memory and unlinking
+    /// any disk backing file immediately.
     pub fn drop_host_grad_accum(&mut self) {
         self.host_grad_accum = None;
     }
@@ -7933,6 +7962,15 @@ impl Transformer4BitEngine {
             .map_or(0, |a| a.total_host_bytes())
     }
 
+    /// Returns disk backing file size in bytes held by the attached [`HostFp16GradAccum`],
+    /// or `0` if none or RAM-backed.
+    #[inline]
+    pub fn host_grad_accum_disk_bytes(&self) -> u64 {
+        self.host_grad_accum
+            .as_ref()
+            .map_or(0, |a| a.disk_backing_bytes())
+    }
+
     /// Number of microbatches currently accumulated in the attached [`HostFp16GradAccum`].
     #[inline]
     pub fn accumulated_microbatches(&self) -> usize {
@@ -7948,8 +7986,7 @@ impl Transformer4BitEngine {
                 "host gradient accumulator not initialized; call init_host_grad_accum() first".into(),
             )
         })?;
-        accum.zero_grads();
-        Ok(())
+        accum.try_zero_grads()
     }
 
     #[inline]
@@ -10898,7 +10935,7 @@ impl Transformer4BitEngine {
         })?;
 
         let res = (|| -> Result<ApplyGradsResult> {
-            let raw_grad_norm = accum.global_l2_norm();
+            let raw_grad_norm = accum.try_global_l2_norm()?;
             let microbatches = accum.microbatch_count();
             let scaled_grad_norm = raw_grad_norm * (grad_scale.abs() as f64);
             let (clip_factor, clipped) = match max_grad_norm {
@@ -11190,7 +11227,7 @@ impl Transformer4BitEngine {
 
             stream.synchronize()?;
             self.flush_offload_writebacks()?;
-            accum.zero_grads();
+            accum.try_zero_grads()?;
 
             Ok(ApplyGradsResult {
                 raw_grad_norm,

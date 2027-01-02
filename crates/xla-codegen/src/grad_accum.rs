@@ -6,8 +6,9 @@
 //!   microbatches. As each layer/parameter finishes backward in Region 2/3 FP32 scratch, it is
 //!   downcast to IEEE-754 binary16 on GPU via [`F32ToF16Kernel`], streamed D2H through a single
 //!   reusable page-locked [`PinnedBuffer`] (capped at [`GRAD_ACCUM_MAX_STAGING_BYTES`] = 64 MiB),
-//!   and accumulated into host DDR4 `Vec<u16>` storage in FP32 with finite clamping to
-//!   `[-65504.0, 65504.0]` so FP16 never overflows to `±Inf`.
+//!   and accumulated into either host DDR4 `Vec<u16>` storage (default RAM mode) or an optional
+//!   sparse file on disk (`backing_path`, capped at `<= 128 MiB` host RAM) in FP32 with finite
+//!   clamping to `[-65504.0, 65504.0]` so FP16 never overflows to `±Inf`.
 //! - **Exact FP64 global L2 norm**: After all microbatches complete, [`HostFp16GradAccum::global_l2_norm`]
 //!   computes `sqrt(sum_all_params (f16_to_f32(g) as f64)^2)` in blocked FP64 across every parameter.
 //! - **Scaled FP32 upload for optimizer step**: [`HostFp16GradAccum::upload_scaled_to_gpu_f32`]
@@ -20,6 +21,8 @@
 
 use std::ffi::c_void;
 use std::fmt::Write;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 
 use xla_runtime::{
     BufferSlice, DeviceContext, GpuEvent, GpuStream, JitStats, PinnedBuffer, PtxKernel, PtxModule,
@@ -160,7 +163,7 @@ pub fn grad_accum_staging_bytes(max_param_numel: usize) -> usize {
 }
 
 /// Returns the exact total host memory footprint in bytes (`sum(numel) * 2 + staging_bytes`)
-/// allocated by [`HostFp16GradAccum`] for `param_numels`.
+/// allocated by RAM-backed [`HostFp16GradAccum`] for `param_numels`.
 pub fn grad_accum_host_bytes(param_numels: &[usize]) -> usize {
     let mut params_bytes = 0usize;
     let mut max_numel = 0usize;
@@ -171,6 +174,13 @@ pub fn grad_accum_host_bytes(param_numels: &[usize]) -> usize {
         }
     }
     params_bytes.saturating_add(grad_accum_staging_bytes(max_numel))
+}
+
+/// Returns the exact total host RAM footprint in bytes (`staging_bytes + chunk_scratch_bytes`,
+/// capped at `128 MiB`) owned by disk-backed [`HostFp16GradAccum`] for `param_numels`.
+pub fn grad_accum_disk_host_bytes(param_numels: &[usize]) -> usize {
+    let max_numel = param_numels.iter().copied().max().unwrap_or(0);
+    grad_accum_staging_bytes(max_numel).saturating_mul(2)
 }
 
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
@@ -392,28 +402,46 @@ fn accumulate_f16_le_bytes_into(dst: &mut [u16], incoming_le_bytes: &[u8]) {
     }
 }
 
+const MAX_NORM_CHUNK_ELEMS: usize = 1_048_576; // 2 MiB of u16 per chunk
+
+#[inline]
+fn norm_chunk_elems(total_elems: usize, n_threads: usize) -> usize {
+    if n_threads <= 1 {
+        MAX_NORM_CHUNK_ELEMS
+    } else {
+        total_elems
+            .div_ceil(n_threads * 2)
+            .clamp(65_536, MAX_NORM_CHUNK_ELEMS)
+    }
+}
+
 /// Computes exact blocked FP64 global L2 norm `sqrt(sum_all_params (f16_bits_to_f32(g) as f64)^2)`
 /// across a collection of host FP16 gradient buffers.
 pub fn global_l2_norm_f16_params(params: &[Vec<u16>]) -> f64 {
-    let total_elems: usize = params.iter().map(Vec::len).sum();
+    let total_elems: usize = params.iter().fold(0usize, |acc, p| acc.saturating_add(p.len()));
+    if total_elems == 0 {
+        return 0.0;
+    }
     let n_threads = host_accum_threads(total_elems);
+    let chunk_elems = norm_chunk_elems(total_elems, n_threads);
     if n_threads <= 1 {
         let mut total_sq_sum = 0.0_f64;
         for param in params {
-            total_sq_sum += sum_sq_f16_slice(param);
+            for ch in param.chunks(chunk_elems) {
+                total_sq_sum += sum_sq_f16_slice(ch);
+            }
         }
         return total_sq_sum.sqrt();
     }
 
-    // Partition all parameter slices into work chunks so even a single huge tensor (e.g. w_lm)
-    // saturates all CPU cores deterministically.
-    let target_chunk = total_elems.div_ceil(n_threads * 2).max(65_536);
+    // Partition all parameter slices into bounded deterministic work chunks so even a single huge
+    // tensor (e.g. w_lm) saturates all CPU cores and stays bit-for-bit identical to disk mode.
     let mut slices: Vec<&[u16]> = Vec::new();
     for p in params {
         if p.is_empty() {
             continue;
         }
-        for ch in p.chunks(target_chunk) {
+        for ch in p.chunks(chunk_elems) {
             slices.push(ch);
         }
     }
@@ -780,14 +808,336 @@ impl F16ToF32ScaleKernel {
 }
 
 // ============================================================================
+// Portable Positioned File I/O Helpers & Backing Store
+// ============================================================================
+
+#[cfg(unix)]
+fn file_read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn file_read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+#[cfg(unix)]
+fn file_write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn file_write_all_at(mut file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write as IoWrite};
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(buf)
+}
+
+fn read_u16_slice_at(file: &File, offset: u64, dst: &mut [u16]) -> std::io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = dst.len() * 2;
+        // SAFETY: `u16` has no padding bits, `dst` is initialized, and little-endian memory
+        // layout matches our on-disk little-endian binary16 format.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, byte_len) };
+        file_read_exact_at(file, bytes, offset)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut raw = vec![0u8; dst.len() * 2];
+        file_read_exact_at(file, &mut raw, offset)?;
+        for (slot, pair) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+            *slot = u16::from_le_bytes([pair[0], pair[1]]);
+        }
+        Ok(())
+    }
+}
+
+fn write_u16_slice_at(file: &File, offset: u64, src: &[u16]) -> std::io::Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = src.len() * 2;
+        // SAFETY: `u16` has no padding bits and little-endian memory layout matches our on-disk
+        // little-endian binary16 format.
+        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, byte_len) };
+        file_write_all_at(file, bytes, offset)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut raw = Vec::with_capacity(src.len() * 2);
+        for &bits in src {
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+        file_write_all_at(file, &raw, offset)
+    }
+}
+
+/// Sparse-file-backed FP16 gradient storage with automatic unlink on [`Drop`].
+#[derive(Debug)]
+struct DiskGradBacking {
+    file: Option<File>,
+    path: PathBuf,
+    offsets: Vec<(u64, usize)>,
+    total_bytes: u64,
+    chunk_scratch: Vec<u16>,
+    written: Vec<bool>,
+}
+
+impl DiskGradBacking {
+    fn new(
+        path: &Path,
+        offsets: Vec<(u64, usize)>,
+        total_bytes: u64,
+        chunk_scratch_elems: usize,
+    ) -> Result<Self> {
+        if path.as_os_str().is_empty() {
+            return Err(CodegenError::InvalidConfig(
+                "HostFp16GradAccum backing_path must not be empty".into(),
+            ));
+        }
+        let chunk_scratch = vec![0u16; chunk_scratch_elems];
+        let written = vec![false; offsets.len()];
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+
+        let backing = Self {
+            file: Some(file),
+            path: path.to_path_buf(),
+            offsets,
+            total_bytes,
+            chunk_scratch,
+            written,
+        };
+        if total_bytes > 0 {
+            backing.file().set_len(total_bytes)?;
+        }
+        Ok(backing)
+    }
+
+    #[inline]
+    fn file(&self) -> &File {
+        self.file
+            .as_ref()
+            .expect("DiskGradBacking file remains open until Drop")
+    }
+
+    fn zero_grads(&mut self) -> Result<()> {
+        let file = self.file();
+        file.set_len(0)?;
+        if self.total_bytes > 0 {
+            file.set_len(self.total_bytes)?;
+        }
+        self.written.fill(false);
+        Ok(())
+    }
+
+    fn accumulate_le_bytes_slice(
+        &mut self,
+        param_id: usize,
+        elem_offset: usize,
+        incoming_le_bytes: &[u8],
+        is_fresh_param: bool,
+    ) -> Result<()> {
+        debug_assert_eq!(incoming_le_bytes.len() % 2, 0);
+        let n = incoming_le_bytes.len() / 2;
+        if n == 0 {
+            return Ok(());
+        }
+        let (param_byte_off, _param_numel) = self.offsets[param_id];
+        let chunk_byte_off = param_byte_off + (elem_offset as u64) * 2;
+        let file = self
+            .file
+            .as_ref()
+            .expect("DiskGradBacking file remains open until Drop");
+        let scratch = &mut self.chunk_scratch[..n];
+        if is_fresh_param {
+            scratch.fill(0);
+        } else {
+            read_u16_slice_at(file, chunk_byte_off, scratch)?;
+        }
+        accumulate_f16_le_bytes_into(scratch, incoming_le_bytes);
+        // Mark written before persisting so even a mid-call I/O failure never falsely treats
+        // already-written chunks as all-zero on a subsequent call.
+        self.written[param_id] = true;
+        write_u16_slice_at(file, chunk_byte_off, scratch)?;
+        Ok(())
+    }
+
+    fn read_le_bytes_slice(
+        &self,
+        param_id: usize,
+        elem_offset: usize,
+        dst_le_bytes: &mut [u8],
+    ) -> Result<()> {
+        debug_assert_eq!(dst_le_bytes.len() % 2, 0);
+        if dst_le_bytes.is_empty() {
+            return Ok(());
+        }
+        if !self.written[param_id] {
+            dst_le_bytes.fill(0);
+            return Ok(());
+        }
+        let (param_byte_off, _param_numel) = self.offsets[param_id];
+        let chunk_byte_off = param_byte_off + (elem_offset as u64) * 2;
+        file_read_exact_at(self.file(), dst_le_bytes, chunk_byte_off)?;
+        Ok(())
+    }
+
+    fn read_param_f16_bits(&self, param_id: usize) -> Result<Vec<u16>> {
+        let &(byte_off, numel) = self.offsets.get(param_id).ok_or_else(|| {
+            CodegenError::InvalidLaunch(format!(
+                "read_param_f16_bits: param_id {param_id} out of bounds (num_params={})",
+                self.offsets.len()
+            ))
+        })?;
+        let mut out = vec![0u16; numel];
+        if numel > 0 && self.written[param_id] {
+            read_u16_slice_at(self.file(), byte_off, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn try_global_l2_norm(&self) -> Result<f64> {
+        let total_elems: usize = self
+            .offsets
+            .iter()
+            .fold(0usize, |acc, &(_, n)| acc.saturating_add(n));
+        if total_elems == 0 {
+            return Ok(0.0);
+        }
+        let n_threads = host_accum_threads(total_elems);
+        let chunk_elems = norm_chunk_elems(total_elems, n_threads);
+
+        // Build the exact same chunk schedule `(byte_offset, elem_len, is_written)` as
+        // `global_l2_norm_f16_params` so FP64 summation order is bit-for-bit identical.
+        let mut chunks: Vec<(u64, usize, bool)> = Vec::new();
+        let mut max_chunk = 0usize;
+        for (pid, &(param_byte_off, numel)) in self.offsets.iter().enumerate() {
+            if numel == 0 {
+                continue;
+            }
+            let is_written = self.written[pid];
+            let mut off = 0usize;
+            while off < numel {
+                let n = (numel - off).min(chunk_elems);
+                let byte_off = param_byte_off + (off as u64) * 2;
+                chunks.push((byte_off, n, is_written));
+                if is_written && n > max_chunk {
+                    max_chunk = n;
+                }
+                off += n;
+            }
+        }
+        if max_chunk == 0 {
+            return Ok(0.0);
+        }
+
+        let file = self.file();
+
+        #[cfg(unix)]
+        if n_threads > 1 && chunks.len() > 1 {
+            let mut partials = vec![0.0_f64; chunks.len()];
+            let per_worker = chunks.len().div_ceil(n_threads);
+            let n_workers = chunks.len().div_ceil(per_worker);
+            let mut worker_errs: Vec<Option<std::io::Error>> =
+                (0..n_workers).map(|_| None).collect();
+            std::thread::scope(|s| {
+                for ((ch_group, out_group), err_slot) in chunks
+                    .chunks(per_worker)
+                    .zip(partials.chunks_mut(per_worker))
+                    .zip(worker_errs.iter_mut())
+                {
+                    s.spawn(move || {
+                        let worker_max = ch_group
+                            .iter()
+                            .filter(|c| c.2)
+                            .map(|c| c.1)
+                            .max()
+                            .unwrap_or(0);
+                        if worker_max == 0 {
+                            return;
+                        }
+                        let mut buf = vec![0u16; worker_max];
+                        for (&(byte_off, n, is_written), out) in
+                            ch_group.iter().zip(out_group.iter_mut())
+                        {
+                            if !is_written {
+                                *out = 0.0_f64;
+                                continue;
+                            }
+                            if let Err(e) = read_u16_slice_at(file, byte_off, &mut buf[..n]) {
+                                *err_slot = Some(e);
+                                return;
+                            }
+                            *out = sum_sq_f16_slice(&buf[..n]);
+                        }
+                    });
+                }
+            });
+            if let Some(err) = worker_errs.into_iter().flatten().next() {
+                return Err(err.into());
+            }
+            let total_sq_sum: f64 = partials.into_iter().sum();
+            return Ok(total_sq_sum.sqrt());
+        }
+
+        let mut buf = vec![0u16; max_chunk];
+        let mut total_sq_sum = 0.0_f64;
+        for &(byte_off, n, is_written) in &chunks {
+            if !is_written {
+                continue;
+            }
+            read_u16_slice_at(file, byte_off, &mut buf[..n])?;
+            total_sq_sum += sum_sq_f16_slice(&buf[..n]);
+        }
+        Ok(total_sq_sum.sqrt())
+    }
+}
+
+impl Drop for DiskGradBacking {
+    fn drop(&mut self) {
+        // Close the file handle before unlinking so cleanup also works on Windows.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Debug)]
+enum GradBacking {
+    Ram(Vec<Vec<u16>>),
+    Disk(DiskGradBacking),
+}
+
+// ============================================================================
 // Host FP16 Full-Parameter Gradient Accumulator
 // ============================================================================
 
-/// Host-resident IEEE-754 FP16 gradient accumulator with exact FP64 global L2 norm and
-/// chunked pinned-DMA GPU staging (`0 B` persistent `R1_grad` VRAM).
+/// Host-resident (or sparse-disk-backed) IEEE-754 FP16 gradient accumulator with exact FP64 global
+/// L2 norm and chunked pinned-DMA GPU staging (`0 B` persistent `R1_grad` VRAM).
 #[derive(Debug)]
 pub struct HostFp16GradAccum {
-    params: Vec<Vec<u16>>,
+    backing: GradBacking,
     total_host_bytes: usize,
     staging_bytes: usize,
     microbatch_count: usize,
@@ -799,7 +1149,7 @@ pub struct HostFp16GradAccum {
 }
 
 impl HostFp16GradAccum {
-    /// Creates a zero-initialized [`HostFp16GradAccum`] for `param_numels`.
+    /// Creates a zero-initialized RAM-backed [`HostFp16GradAccum`] for `param_numels`.
     ///
     /// Computes exact host bytes (`sum(numel) * 2 + staging_bytes`) up front and fails fast
     /// with [`CodegenError::InvalidConfig`] if it exceeds `max_host_bytes`, before allocating
@@ -810,15 +1160,50 @@ impl HostFp16GradAccum {
         param_numels: &[usize],
         max_host_bytes: Option<usize>,
     ) -> Result<Self> {
-        let mut params_bytes = 0usize;
+        Self::new_with_backing(ctx, target, param_numels, max_host_bytes, None)
+    }
+
+    /// Creates a zero-initialized [`HostFp16GradAccum`] for `param_numels`, backed either by
+    /// host DDR4 RAM (`backing_path = None`) or a sparse file on disk (`backing_path = Some(p)`).
+    ///
+    /// - In RAM mode, `total_host_bytes()` is `sum(numel) * 2 + staging_bytes`.
+    /// - In Disk mode, `total_host_bytes()` is `staging_bytes + chunk_scratch_bytes` (`<= 128 MiB`),
+    ///   while `disk_backing_bytes()` is `sum(numel) * 2`. The backing file is unlinked cleanly on
+    ///   [`Drop`].
+    /// - Fails fast with [`CodegenError::InvalidConfig`] if `total_host_bytes` exceeds
+    ///   `max_host_bytes` before compiling kernels, allocating pinned memory, or touching disk.
+    pub fn new_with_backing(
+        ctx: &DeviceContext,
+        target: TargetArch,
+        param_numels: &[usize],
+        max_host_bytes: Option<usize>,
+        backing_path: Option<&Path>,
+    ) -> Result<Self> {
+        if let Some(p) = backing_path {
+            if p.as_os_str().is_empty() {
+                return Err(CodegenError::InvalidConfig(
+                    "HostFp16GradAccum backing_path must not be empty".into(),
+                ));
+            }
+        }
+
+        let mut params_bytes_u64 = 0u64;
         let mut max_param_numel = 0usize;
+        let mut offsets = Vec::with_capacity(if backing_path.is_some() {
+            param_numels.len()
+        } else {
+            0
+        });
         for (pid, &numel) in param_numels.iter().enumerate() {
-            let p_bytes = numel.checked_mul(2).ok_or_else(|| {
+            let p_bytes_u64 = (numel as u64).checked_mul(2).ok_or_else(|| {
                 CodegenError::InvalidConfig(format!(
                     "HostFp16GradAccum param {pid} byte size overflow (numel={numel})"
                 ))
             })?;
-            params_bytes = params_bytes.checked_add(p_bytes).ok_or_else(|| {
+            if backing_path.is_some() {
+                offsets.push((params_bytes_u64, numel));
+            }
+            params_bytes_u64 = params_bytes_u64.checked_add(p_bytes_u64).ok_or_else(|| {
                 CodegenError::InvalidConfig("HostFp16GradAccum total params_bytes overflow".into())
             })?;
             if numel > max_param_numel {
@@ -827,30 +1212,62 @@ impl HostFp16GradAccum {
         }
 
         let staging_bytes = grad_accum_staging_bytes(max_param_numel);
-        let total_host_bytes = params_bytes.checked_add(staging_bytes).ok_or_else(|| {
-            CodegenError::InvalidConfig("HostFp16GradAccum total_host_bytes overflow".into())
-        })?;
-
-        if let Some(cap) = max_host_bytes {
-            if total_host_bytes > cap {
-                return Err(CodegenError::InvalidConfig(format!(
-                    "HostFp16GradAccum host RAM requirement ({total_host_bytes} bytes = {params_bytes} grads + {staging_bytes} staging) exceeds max_host_bytes cap ({cap} bytes)"
-                )));
+        let chunk_scratch_elems = staging_bytes / 2;
+        let total_host_bytes = if backing_path.is_some() {
+            let chunk_scratch_bytes = chunk_scratch_elems.checked_mul(2).ok_or_else(|| {
+                CodegenError::InvalidConfig("HostFp16GradAccum chunk_scratch_bytes overflow".into())
+            })?;
+            let host_bytes = staging_bytes.checked_add(chunk_scratch_bytes).ok_or_else(|| {
+                CodegenError::InvalidConfig("HostFp16GradAccum total_host_bytes overflow".into())
+            })?;
+            if let Some(cap) = max_host_bytes {
+                if host_bytes > cap {
+                    return Err(CodegenError::InvalidConfig(format!(
+                        "HostFp16GradAccum disk-backed host RAM requirement ({host_bytes} bytes = {staging_bytes} staging + {chunk_scratch_bytes} chunk scratch; disk backing = {params_bytes_u64} bytes) exceeds max_host_bytes cap ({cap} bytes)"
+                    )));
+                }
             }
-        }
+            host_bytes
+        } else {
+            let params_bytes = usize::try_from(params_bytes_u64).map_err(|_| {
+                CodegenError::InvalidConfig("HostFp16GradAccum total params_bytes overflow".into())
+            })?;
+            let host_bytes = params_bytes.checked_add(staging_bytes).ok_or_else(|| {
+                CodegenError::InvalidConfig("HostFp16GradAccum total_host_bytes overflow".into())
+            })?;
+            if let Some(cap) = max_host_bytes {
+                if host_bytes > cap {
+                    return Err(CodegenError::InvalidConfig(format!(
+                        "HostFp16GradAccum host RAM requirement ({host_bytes} bytes = {params_bytes} grads + {staging_bytes} staging) exceeds max_host_bytes cap ({cap} bytes)"
+                    )));
+                }
+            }
+            host_bytes
+        };
 
         let f32_to_f16_kernel = F32ToF16Kernel::compile(ctx, target)?;
         let f16_to_f32_scale_kernel = F16ToF32ScaleKernel::compile(ctx, target)?;
         let pinned_ready = ctx.create_event()?;
         let pinned = PinnedBuffer::new(ctx, staging_bytes)?;
 
-        let mut params = Vec::with_capacity(param_numels.len());
-        for &numel in param_numels {
-            params.push(vec![0u16; numel]);
-        }
+        let backing = match backing_path {
+            Some(path) => GradBacking::Disk(DiskGradBacking::new(
+                path,
+                offsets,
+                params_bytes_u64,
+                chunk_scratch_elems,
+            )?),
+            None => {
+                let mut params = Vec::with_capacity(param_numels.len());
+                for &numel in param_numels {
+                    params.push(vec![0u16; numel]);
+                }
+                GradBacking::Ram(params)
+            }
+        };
 
         Ok(Self {
-            params,
+            backing,
             total_host_bytes,
             staging_bytes,
             microbatch_count: 0,
@@ -862,10 +1279,36 @@ impl HostFp16GradAccum {
         })
     }
 
-    /// Exact total host bytes owned by this accumulator (`sum(param_numel) * 2 + staging_bytes`).
+    /// Exact total host RAM bytes owned by this accumulator:
+    /// - RAM mode: `sum(param_numel) * 2 + staging_bytes`.
+    /// - Disk mode: `staging_bytes + chunk_scratch_bytes` (`<= 128 MiB`).
     #[inline]
     pub fn total_host_bytes(&self) -> usize {
         self.total_host_bytes
+    }
+
+    /// Total backing file size in bytes when disk-backed (`sum(param_numel) * 2`), or `0` in RAM mode.
+    #[inline]
+    pub fn disk_backing_bytes(&self) -> u64 {
+        match &self.backing {
+            GradBacking::Ram(_) => 0,
+            GradBacking::Disk(d) => d.total_bytes,
+        }
+    }
+
+    /// Returns `true` if this accumulator is backed by a file on disk.
+    #[inline]
+    pub fn is_disk_backed(&self) -> bool {
+        matches!(self.backing, GradBacking::Disk(_))
+    }
+
+    /// Returns the backing file path when disk-backed, or `None` in RAM mode.
+    #[inline]
+    pub fn backing_path(&self) -> Option<&Path> {
+        match &self.backing {
+            GradBacking::Ram(_) => None,
+            GradBacking::Disk(d) => Some(d.path.as_path()),
+        }
     }
 
     /// Reusable pinned host DMA staging buffer size in bytes.
@@ -877,19 +1320,47 @@ impl HostFp16GradAccum {
     /// Number of parameter gradient buffers managed by this accumulator.
     #[inline]
     pub fn num_params(&self) -> usize {
-        self.params.len()
+        match &self.backing {
+            GradBacking::Ram(params) => params.len(),
+            GradBacking::Disk(d) => d.offsets.len(),
+        }
     }
 
     /// Element count of `param_id`, or `None` if out of bounds.
     #[inline]
     pub fn param_numel(&self, param_id: usize) -> Option<usize> {
-        self.params.get(param_id).map(Vec::len)
+        match &self.backing {
+            GradBacking::Ram(params) => params.get(param_id).map(Vec::len),
+            GradBacking::Disk(d) => d.offsets.get(param_id).map(|&(_, numel)| numel),
+        }
     }
 
-    /// Read-only view of the raw IEEE-754 FP16 bits accumulated for `param_id`.
+    /// Read-only view of the raw IEEE-754 FP16 bits accumulated for `param_id` in RAM mode,
+    /// or `None` when disk-backed or out of bounds. Use [`Self::read_param_f16_bits`] for a
+    /// backing-agnostic read.
     #[inline]
     pub fn param_f16_bits(&self, param_id: usize) -> Option<&[u16]> {
-        self.params.get(param_id).map(Vec::as_slice)
+        match &self.backing {
+            GradBacking::Ram(params) => params.get(param_id).map(Vec::as_slice),
+            GradBacking::Disk(_) => None,
+        }
+    }
+
+    /// Reads the accumulated raw IEEE-754 FP16 bits for `param_id` into an owned `Vec<u16>`.
+    /// Works identically for both RAM-backed and disk-backed accumulators.
+    pub fn read_param_f16_bits(&self, param_id: usize) -> Result<Vec<u16>> {
+        match &self.backing {
+            GradBacking::Ram(params) => {
+                let p = params.get(param_id).ok_or_else(|| {
+                    CodegenError::InvalidLaunch(format!(
+                        "read_param_f16_bits: param_id {param_id} out of bounds (num_params={})",
+                        params.len()
+                    ))
+                })?;
+                Ok(p.clone())
+            }
+            GradBacking::Disk(d) => d.read_param_f16_bits(param_id),
+        }
     }
 
     /// Number of microbatches accumulated since construction or the last [`Self::zero_grads`].
@@ -904,13 +1375,26 @@ impl HostFp16GradAccum {
         self.microbatch_count += 1;
     }
 
-    /// Zeroes all host FP16 gradient buffers in-place without reallocating and resets
-    /// `microbatch_count` to `0`.
-    pub fn zero_grads(&mut self) {
-        for p in &mut self.params {
-            p.fill(0);
+    /// Zeroes all FP16 gradient buffers in-place without reallocating (truncating and restoring
+    /// sparse length in Disk mode) and resets `microbatch_count` to `0`, propagating any I/O error.
+    pub fn try_zero_grads(&mut self) -> Result<()> {
+        match &mut self.backing {
+            GradBacking::Ram(params) => {
+                for p in params {
+                    p.fill(0);
+                }
+            }
+            GradBacking::Disk(d) => d.zero_grads()?,
         }
         self.microbatch_count = 0;
+        Ok(())
+    }
+
+    /// Zeroes all FP16 gradient buffers in-place without reallocating and resets
+    /// `microbatch_count` to `0`.
+    pub fn zero_grads(&mut self) {
+        self.try_zero_grads()
+            .expect("HostFp16GradAccum::zero_grads backing I/O failure");
     }
 
     /// Returns the compiled [`F32ToF16Kernel`].
@@ -959,10 +1443,10 @@ impl HostFp16GradAccum {
         elem_offset: usize,
         count: usize,
     ) -> Result<()> {
-        let param = self.params.get(param_id).ok_or_else(|| {
+        let param_len = self.param_numel(param_id).ok_or_else(|| {
             CodegenError::InvalidLaunch(format!(
                 "{op_name}: param_id {param_id} out of bounds (num_params={})",
-                self.params.len()
+                self.num_params()
             ))
         })?;
         let end = elem_offset.checked_add(count).ok_or_else(|| {
@@ -970,10 +1454,9 @@ impl HostFp16GradAccum {
                 "{op_name}: elem_offset ({elem_offset}) + count ({count}) overflow"
             ))
         })?;
-        if end > param.len() {
+        if end > param_len {
             return Err(CodegenError::InvalidLaunch(format!(
-                "{op_name}: slice [{elem_offset}..{end}) exceeds param {param_id} len ({})",
-                param.len()
+                "{op_name}: slice [{elem_offset}..{end}) exceeds param {param_id} len ({param_len})"
             )));
         }
         Ok(())
@@ -981,7 +1464,7 @@ impl HostFp16GradAccum {
 
     /// Downcasts `grad_f32[0..count]` to FP16 in `f16_scratch`, streams it D2H in chunks via
     /// the reusable pinned staging buffer, and accumulates into
-    /// `self.params[param_id][elem_offset .. elem_offset + count]` in FP32 with finite clamping
+    /// `param_id[elem_offset .. elem_offset + count]` in FP32 with finite clamping
     /// to `[-65504.0, 65504.0]`.
     #[allow(clippy::too_many_arguments)]
     pub fn accumulate_gpu_f32_slice(
@@ -1037,6 +1520,14 @@ impl HostFp16GradAccum {
         // Ensure any prior async H2D from `self.pinned` has finished before overwriting it.
         self.sync_pinned_if_in_flight()?;
 
+        // Snapshot whether `param_id` was completely untouched before this call. Chunks within a
+        // single call cover strictly disjoint ranges `[elem_offset + off .. elem_offset + off + n)`,
+        // so an untouched parameter is guaranteed all-zero on disk for every chunk in this call.
+        let is_fresh_param = match &self.backing {
+            GradBacking::Ram(_) => false,
+            GradBacking::Disk(disk) => !disk.written[param_id],
+        };
+
         let mut off = 0usize;
         while off < count {
             let n = (count - off).min(chunk_elems);
@@ -1057,9 +1548,21 @@ impl HostFp16GradAccum {
             }
             stream.synchronize()?;
 
-            // 3. Accumulate into host FP16 state in FP32 with finite [-65504, 65504] clamping.
-            let dst = &mut self.params[param_id][elem_offset + off..elem_offset + off + n];
-            accumulate_f16_le_bytes_into(dst, self.pinned.as_slice());
+            // 3. Accumulate into host/disk FP16 state in FP32 with finite [-65504, 65504] clamping.
+            match &mut self.backing {
+                GradBacking::Ram(params) => {
+                    let dst = &mut params[param_id][elem_offset + off..elem_offset + off + n];
+                    accumulate_f16_le_bytes_into(dst, self.pinned.as_slice());
+                }
+                GradBacking::Disk(disk) => {
+                    disk.accumulate_le_bytes_slice(
+                        param_id,
+                        elem_offset + off,
+                        self.pinned.as_slice(),
+                        is_fresh_param,
+                    )?;
+                }
+            }
 
             off += n;
         }
@@ -1068,12 +1571,22 @@ impl HostFp16GradAccum {
     }
 
     /// Computes the exact FP64 global L2 norm `sqrt(sum_all_params (f16_to_f32(g) as f64)^2)`
-    /// across all accumulated parameter gradients.
-    pub fn global_l2_norm(&self) -> f64 {
-        global_l2_norm_f16_params(&self.params)
+    /// across all accumulated parameter gradients, propagating any disk backing I/O error.
+    pub fn try_global_l2_norm(&self) -> Result<f64> {
+        match &self.backing {
+            GradBacking::Ram(params) => Ok(global_l2_norm_f16_params(params)),
+            GradBacking::Disk(disk) => disk.try_global_l2_norm(),
+        }
     }
 
-    /// Streams `self.params[param_id][elem_offset .. elem_offset + count]` in chunks through
+    /// Computes the exact FP64 global L2 norm `sqrt(sum_all_params (f16_to_f32(g) as f64)^2)`
+    /// across all accumulated parameter gradients.
+    pub fn global_l2_norm(&self) -> f64 {
+        self.try_global_l2_norm()
+            .expect("HostFp16GradAccum::global_l2_norm backing I/O failure")
+    }
+
+    /// Streams `param_id[elem_offset .. elem_offset + count]` in chunks through
     /// `self.pinned` -> H2D `f16_scratch` -> [`F16ToF32ScaleKernel`] (`* scale`) -> `dst_f32`.
     #[allow(clippy::too_many_arguments)]
     pub fn upload_scaled_to_gpu_f32(
@@ -1138,22 +1651,32 @@ impl HostFp16GradAccum {
             self.sync_pinned_if_in_flight()?;
 
             self.pinned.set_len(f16_bytes)?;
-            {
-                let src_u16 = &self.params[param_id][elem_offset + off..elem_offset + off + n];
-                #[cfg(target_endian = "little")]
-                {
-                    // SAFETY: `u16` has no padding and on little-endian hosts matches LE bytes.
-                    let src_bytes =
-                        unsafe { std::slice::from_raw_parts(src_u16.as_ptr() as *const u8, f16_bytes) };
-                    self.pinned.as_mut_slice().copy_from_slice(src_bytes);
-                }
-                #[cfg(not(target_endian = "little"))]
-                {
-                    let (pairs, rem) = self.pinned.as_mut_slice().as_chunks_mut::<2>();
-                    debug_assert!(rem.is_empty());
-                    for (pair, &bits) in pairs.iter_mut().zip(src_u16.iter()) {
-                        *pair = bits.to_le_bytes();
+            match &self.backing {
+                GradBacking::Ram(params) => {
+                    let src_u16 = &params[param_id][elem_offset + off..elem_offset + off + n];
+                    #[cfg(target_endian = "little")]
+                    {
+                        // SAFETY: `u16` has no padding and on little-endian hosts matches LE bytes.
+                        let src_bytes = unsafe {
+                            std::slice::from_raw_parts(src_u16.as_ptr() as *const u8, f16_bytes)
+                        };
+                        self.pinned.as_mut_slice().copy_from_slice(src_bytes);
                     }
+                    #[cfg(not(target_endian = "little"))]
+                    {
+                        let (pairs, rem) = self.pinned.as_mut_slice().as_chunks_mut::<2>();
+                        debug_assert!(rem.is_empty());
+                        for (pair, &bits) in pairs.iter_mut().zip(src_u16.iter()) {
+                            *pair = bits.to_le_bytes();
+                        }
+                    }
+                }
+                GradBacking::Disk(disk) => {
+                    disk.read_le_bytes_slice(
+                        param_id,
+                        elem_offset + off,
+                        self.pinned.as_mut_slice(),
+                    )?;
                 }
             }
 
@@ -1277,6 +1800,150 @@ pub mod cpu_tests {
         assert_eq!(
             grad_accum_host_bytes(&numels_3b),
             3_000_000_000usize * 2 + GRAD_ACCUM_MAX_STAGING_BYTES
+        );
+        // Disk-backed host RAM for the same 3B model is capped at 128 MiB (staging + scratch).
+        assert_eq!(grad_accum_disk_host_bytes(&[]), 0);
+        assert_eq!(grad_accum_disk_host_bytes(&[100, 250]), 250 * 2 * 2);
+        assert_eq!(
+            grad_accum_disk_host_bytes(&numels_3b),
+            GRAD_ACCUM_MAX_STAGING_BYTES * 2
+        );
+    }
+
+    #[test]
+    fn disk_backing_cpu_parity_multislice_zero_and_drop() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "xla1080_grad_accum_cpu_test_{nanos}_{}.bin",
+            std::process::id()
+        ));
+
+        // Include empty, small, medium, and large (>131_072 total elems so multithreaded norm runs).
+        let param_numels = [0usize, 7, 137_000, 19];
+        let mut offsets = Vec::with_capacity(param_numels.len());
+        let mut total_bytes = 0u64;
+        for &n in &param_numels {
+            offsets.push((total_bytes, n));
+            total_bytes += (n as u64) * 2;
+        }
+        let max_numel = param_numels.iter().copied().max().unwrap();
+
+        let mut ram: Vec<Vec<u16>> = param_numels.iter().map(|&n| vec![0u16; n]).collect();
+        let mut disk = DiskGradBacking::new(&path, offsets, total_bytes, max_numel).unwrap();
+        assert!(path.exists());
+        assert_eq!(disk.try_global_l2_norm().unwrap().to_bits(), 0.0_f64.to_bits());
+
+        // Overlapping sub-slices, -0.0, ±Inf, subnormals, and untouched param 3.
+        let ops: Vec<(usize, usize, Vec<u16>)> = vec![
+            // Param 1: first full pass with -0.0, +Inf, -Inf, subnormal
+            (
+                1,
+                0,
+                vec![
+                    0x8000, // -0.0 -> must normalize to +0.0 on fresh param
+                    0x7C00, // +Inf -> must clamp to +65504.0 (0x7BFF)
+                    0xFC00, // -Inf -> must clamp to -65504.0 (0xFBFF)
+                    0x0001, // smallest subnormal
+                    f32_to_f16_bits_clamped(1.5),
+                    f32_to_f16_bits_clamped(-2.25),
+                    f32_to_f16_bits_clamped(30_000.0),
+                ],
+            ),
+            // Param 1: overlapping sub-slice [2..7)
+            (
+                1,
+                2,
+                vec![
+                    f32_to_f16_bits_clamped(-10.0),
+                    0x0001,
+                    f32_to_f16_bits_clamped(-0.5),
+                    f32_to_f16_bits_clamped(1.25),
+                    f32_to_f16_bits_clamped(40_000.0),
+                ],
+            ),
+            // Param 2: first tiled pass [0..70_000) and [60_000..137_000) (overlapping!)
+            (
+                2,
+                0,
+                (0..70_000)
+                    .map(|i| f32_to_f16_bits_clamped((((i * 29) % 101) as f32 - 50.0) * 0.03125))
+                    .collect(),
+            ),
+            (
+                2,
+                60_000,
+                (0..77_000)
+                    .map(|i| f32_to_f16_bits_clamped((((i * 13 + 7) % 89) as f32 - 44.0) * 0.0625))
+                    .collect(),
+            ),
+        ];
+
+        for (pid, off, bits) in &ops {
+            let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+            let is_fresh = !disk.written[*pid];
+            accumulate_f16_le_bytes_into(&mut ram[*pid][*off..*off + bits.len()], &bytes);
+            disk.accumulate_le_bytes_slice(*pid, *off, &bytes, is_fresh)
+                .unwrap();
+        }
+
+        // Verify bit-for-bit equality of every param (including untouched param 3) & global L2 norm.
+        for (pid, expected) in ram.iter().enumerate() {
+            assert_eq!(
+                disk.read_param_f16_bits(pid).unwrap(),
+                *expected,
+                "param {pid} mismatch"
+            );
+        }
+        // Explicitly verify -0.0 normalized to +0.0 and +Inf clamped to 0x7BFF on fresh write.
+        assert_eq!(ram[1][0], 0x0000);
+        assert_eq!(ram[1][1], 0x7BFF);
+        assert_eq!(ram[1][6], 0x7BFF);
+
+        let ram_norm = global_l2_norm_f16_params(&ram);
+        let disk_norm = disk.try_global_l2_norm().unwrap();
+        assert_eq!(
+            disk_norm.to_bits(),
+            ram_norm.to_bits(),
+            "global L2 norm not bit-exact: disk={disk_norm} vs ram={ram_norm}"
+        );
+
+        // Verify read_le_bytes_slice on both written and untouched params.
+        let mut slice_bytes = vec![0xAAu8; 6];
+        disk.read_le_bytes_slice(3, 2, &mut slice_bytes).unwrap();
+        assert_eq!(slice_bytes, vec![0u8; 6]);
+        disk.read_le_bytes_slice(1, 3, &mut slice_bytes).unwrap();
+        let expected_bytes: Vec<u8> = ram[1][3..6].iter().flat_map(|b| b.to_le_bytes()).collect();
+        assert_eq!(slice_bytes, expected_bytes);
+
+        // Verify zero_grads resets sparse file + second-step accumulation matches RAM bit-for-bit.
+        for p in &mut ram {
+            p.fill(0);
+        }
+        disk.zero_grads().unwrap();
+        assert_eq!(disk.try_global_l2_norm().unwrap().to_bits(), 0.0_f64.to_bits());
+        let step2_bits = [f32_to_f16_bits_clamped(-3.5); 19];
+        let step2_bytes: Vec<u8> = step2_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        accumulate_f16_le_bytes_into(&mut ram[3], &step2_bytes);
+        let is_fresh = !disk.written[3];
+        disk.accumulate_le_bytes_slice(3, 0, &step2_bytes, is_fresh)
+            .unwrap();
+        for (pid, expected) in ram.iter().enumerate() {
+            assert_eq!(disk.read_param_f16_bits(pid).unwrap(), *expected);
+        }
+        assert_eq!(
+            disk.try_global_l2_norm().unwrap().to_bits(),
+            global_l2_norm_f16_params(&ram).to_bits()
+        );
+
+        // Verify Drop unlinks backing file cleanly.
+        drop(disk);
+        assert!(
+            !path.exists(),
+            "backing file {} should be unlinked on Drop",
+            path.display()
         );
     }
 
